@@ -1,0 +1,117 @@
+# roddare
+
+A cluster manager for a handful of machines on one network, operated by a single trusted person or group. It sits between Docker Compose and Kubernetes: declarative and multi-machine, with as few concepts as possible.
+
+## Language
+
+**Machine**:
+A host that belongs to the cluster and can run **Instances**.
+_Avoid_: Node, host, server
+
+**Service**:
+The one unit an operator declares: something to run, its configuration, and how it should run.
+_Avoid_: Deployment, pod, app, workload
+
+**Instance**:
+The running copy of a **Service** on a **Machine**; never created or managed directly by the operator.
+_Avoid_: Container, pod, replica
+
+**Container Service**:
+A **Service** whose **Instance** runs from an image, isolated from its **Machine**.
+_Avoid_: Docker service
+
+**Native Service**:
+A **Service** whose **Instance** is a command run directly on its **Machine**, using software already installed there, with no isolation and no enforced resource limits.
+_Avoid_: Process service, bare-metal service
+
+**Desired state**:
+The **Services**, **Tasks** and **Secrets** the cluster is asked to maintain, held by the cluster itself and exportable as a file at any time.
+_Avoid_: Spec, manifest, config
+
+**Placement constraint**:
+An operator-given restriction on which **Machines** may run a **Service**.
+_Avoid_: Affinity, node selector
+
+**Volume**:
+A named body of data on one **Machine**'s local disk, existing independently of whatever uses it.
+_Avoid_: Disk, mount, storage
+
+**Pinned Service**:
+A **Service** that uses a **Volume**, so it only ever runs on that **Volume**'s **Machine**.
+_Avoid_: StatefulSet, stateful service
+
+**Task**:
+A declared unit that is expected to run to completion rather than stay alive, started by hand or on a schedule.
+_Avoid_: Job, cron job, batch
+
+**Run**:
+One execution of a **Task**, with an outcome, start and end times, and logs.
+_Avoid_: Execution, job instance
+
+**Event**:
+A record of something the cluster did or observed about a **Machine**, **Service** or **Task**, and when.
+_Avoid_: Log entry, notification, alert
+
+**Stack**:
+A named group of **Services** and **Tasks** declared together in one file and submitted as a whole.
+_Avoid_: Project, namespace, group
+
+**Secret**:
+A sensitive value managed apart from **Service** declarations and referenced from them by name.
+_Avoid_: Credential, password, env var
+
+**Label**:
+A key-value fact about a **Machine** that **Placement constraints** can select on.
+_Avoid_: Tag, attribute
+
+**Drain**:
+Moving every non-pinned **Service** off a **Machine** and keeping new ones away from it, ahead of maintenance.
+_Avoid_: Cordon, evacuate
+
+**Access key**:
+A named credential that lets one person or automated system operate the cluster with full power, revocable on its own.
+_Avoid_: Token, account, user, role
+
+## Relationships
+
+- A **Service** runs as exactly one **Instance**
+- An **Instance** runs on exactly one **Machine**
+- A **Service** is either a **Container Service** or a **Native Service**; apart from isolation and resource limits the two behave alike
+- A **Machine** runs the kinds of **Service** it supports: a Linux **Machine** both kinds, a macOS **Machine** only **Native Services**
+- Which **Machines** have the software a **Native Service** needs is expressed with **Labels**
+- The cluster chooses the **Machine** for a **Service** unless a **Placement constraint** narrows the choice
+- A **Pinned Service** is bound to exactly one **Machine** and stops while that **Machine** is down
+- A **Service** belongs to at most one **Stack**; one started by a one-line command belongs to none
+- Submitting a **Stack** removes the **Services** that are no longer in its file and touches nothing outside that **Stack**
+- When a **Machine** fails, its non-pinned **Services** are started on other **Machines**, with no promised recovery time
+- A **Service** name is unique across the whole cluster and is the name other **Services** reach it by
+- Any **Service** can reach any other **Service**; **Stacks** do not isolate
+- A **Service** that no **Machine** can take stays declared and waits, showing why, until one can
+- A **Service** moved off a failed **Machine** stays where it landed when that **Machine** returns
+- A **Volume** outlives the **Services** and **Tasks** that use it; removing it is a separate, explicit act
+- Several **Services** and **Tasks** may use the same **Volume**; each is thereby bound to its **Machine**
+- A **Machine** that still holds **Volumes** is not removed from the cluster unless the operator forces it
+- A **Task** follows the same rules as a **Service** (container or native, **Placement constraints**, **Secrets**, **Stack** membership) except that it is not kept alive
+- A **Task** produces one **Run** per start; a scheduled start is skipped while the previous **Run** is still going or the cluster cannot start it, and is never made up later
+- A failed **Run** is not retried unless the **Task** declares a retry count
+- Changing a **Secret** restarts the **Services** that reference it
+- Automatic actions such as restarts and moves leave **Events**; nothing is pushed to the operator
+- Every **Access key** grants the same full power; an **Event** caused by an operator names the **Access key** used
+- A **Secret**'s value can be set and replaced but never read back
+- The command line, the web interface and the programmatic interface can each do everything the others can
+- Whatever was submitted last wins, whichever way it came in; a **Stack** file overrides changes made to its **Services** elsewhere
+- A declaration file and a one-line command are two ways of changing the same **Desired state**
+
+## Example dialogue
+
+> **Dev:** "If I start a single thing with the one-line command, is that something different from a **Service**?"
+> **Domain expert:** "No — it is a **Service** like any other. It lands in the **Desired state**, and you can export it to a file later."
+> **Dev:** "And if the **Machine** running a **Pinned Service** dies?"
+> **Domain expert:** "The **Service** stays down until that **Machine** returns. Its **Volume** does not move."
+> **Dev:** "So a nightly backup of that database is a second **Service**?"
+> **Domain expert:** "No, a **Task** — it should finish, not stay alive. It uses the same **Volume**, so it runs on the same **Machine**, and each night leaves a **Run** you can inspect."
+
+## Flagged ambiguities
+
+- "container" and "service" were both named as things to manage — resolved: only **Service** is declared, and its running copy is an **Instance**. "Container" is not a core term, because a **Service** may run natively on a **Machine** without one.
+- "stateful service" was used for both the data and the thing using it — resolved: the data is a **Volume**; a **Service** using one is a **Pinned Service**.
