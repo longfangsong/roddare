@@ -36,6 +36,10 @@ _Avoid_: Process service, bare-metal service
 The **Services**, **Tasks** and **Secrets** the cluster is asked to maintain, held by the cluster itself and exportable as a file at any time.
 _Avoid_: Spec, manifest, config
 
+**Observed state**:
+What the **Keepers** report about the cluster's **Machines** and **Instances**: each **Machine**'s last heartbeat and its **Instances**' current phases. The cluster keeps reality matching the **Desired state** by closing the gap from the **Observed state** to it.
+_Avoid_: Actual state, current state, reality
+
 **Placement constraint**:
 An operator-given restriction on which **Machines** may run a **Service**.
 _Avoid_: Affinity, node selector
@@ -71,6 +75,10 @@ _Avoid_: Credential, password, env var
 **Label**:
 A key-value fact about a **Machine** that **Placement constraints** can select on.
 _Avoid_: Tag, attribute
+
+**LAN address**:
+A **Machine**'s address on the operator's network, as reported by its **Keeper**; peers route to a **Machine**'s subnet through it. Distinct from the **Machine**'s bridge address and from its **Instances**' bridge IPs.
+_Avoid_: Host IP, node IP, external IP
 
 **Drain**:
 Moving every non-pinned **Service** off a **Machine** and keeping new ones away from it, ahead of maintenance.

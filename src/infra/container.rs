@@ -11,7 +11,7 @@
 //! is "runc accepts our bundles", not full spec conformance (ADR 0005).
 //!
 //! Lifecycle model: `runc create` + `runc start` launch the container detached
-//! and return immediately; [`observe`] then reports its state by parsing
+//! and return immediately; [`state`] then reports its state by parsing
 //! `runc list --format json`. The Keeper drives restarts from those
 //! observations. Nothing here blocks or supervises — one short-lived command
 //! per action, which also means a Keeper restart loses no state: runc's own
@@ -19,7 +19,7 @@
 //!
 //! Known gap: runc does not persist the init process's exit code anywhere
 //! readable after the fact (`state.json` has no status field; `list` reports
-//! only running/stopped). [`observe`] therefore reports exits without a code;
+//! only running/stopped). [`state`] therefore reports exits without a code;
 //! exact codes for restart accounting are a follow-up (the proto and PoC both
 //! surfaced this — Docker gave them for free, runc does not).
 
@@ -30,7 +30,7 @@ use std::process::Command;
 /// Where runc keeps its per-container state. Survives Keeper restarts.
 const RUNC_ROOT: &str = "/run/roddare/runc";
 
-/// What [`observe`] found out about one container.
+/// What [`state`] found out about one container.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContainerState {
     /// The container exists and its init process is running.
@@ -64,14 +64,17 @@ pub struct ContainerSpec<'a> {
 }
 
 /// Create and start one Instance detached. Fails if a container with this id
-/// already exists — the caller observes or removes first (the Keeper's
+/// already exists — the caller checks or removes first (the Keeper's
 /// reconcile loop does exactly that).
 pub fn create_and_start(spec: &ContainerSpec<'_>) -> Result<()> {
     let bundle = prepare_bundle(spec)?;
 
     let config = generate_spec(spec, &bundle.join("resolv.conf"));
-    std::fs::write(bundle.join("config.json"), serde_json::to_string_pretty(&config)?)
-        .context("writing OCI config.json")?;
+    std::fs::write(
+        bundle.join("config.json"),
+        serde_json::to_string_pretty(&config)?,
+    )
+    .context("writing OCI config.json")?;
 
     run_runc(&["create", spec.service], &bundle)?;
     run_runc(&["start", spec.service], &bundle)?;
@@ -79,7 +82,7 @@ pub fn create_and_start(spec: &ContainerSpec<'_>) -> Result<()> {
 }
 
 /// What happened to the container's init process, read from `runc list`.
-pub fn observe(service: &str) -> Result<ContainerState> {
+pub fn state(service: &str) -> Result<ContainerState> {
     let output = Command::new("runc")
         .args(["--root", RUNC_ROOT, "list", "--format", "json"])
         .output()
@@ -90,8 +93,8 @@ pub fn observe(service: &str) -> Result<ContainerState> {
             String::from_utf8_lossy(&output.stderr).trim()
         );
     }
-    let entries: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout)
-        .context("parsing runc list output")?;
+    let entries: Vec<serde_json::Value> =
+        serde_json::from_slice(&output.stdout).context("parsing runc list output")?;
 
     for entry in entries {
         if entry["id"].as_str() == Some(service) {
@@ -150,9 +153,7 @@ fn prepare_bundle(spec: &ContainerSpec<'_>) -> Result<PathBuf> {
         // A previous run may have left the rootfs mounted; unmount first so
         // remove_dir_all cannot touch image data through the mount point.
         if bundle.join("rootfs").exists() {
-            let _ = Command::new("umount")
-                .arg(bundle.join("rootfs"))
-                .status();
+            let _ = Command::new("umount").arg(bundle.join("rootfs")).status();
         }
         std::fs::remove_dir_all(&bundle)
             .with_context(|| format!("clearing stale bundle {}", bundle.display()))?;
@@ -168,15 +169,15 @@ fn prepare_bundle(spec: &ContainerSpec<'_>) -> Result<PathBuf> {
         .status()
         .context("spawning mount --bind")?;
     if !status.success() {
-        bail!(
-            "mount --bind {} failed",
-            spec.rootfs.display()
-        );
+        bail!("mount --bind {} failed", spec.rootfs.display());
     }
 
     std::fs::write(
         bundle.join("resolv.conf"),
-        format!("nameserver {}\nsearch roddare\noptions ndots:5\n", spec.dns_server),
+        format!(
+            "nameserver {}\nsearch roddare\noptions ndots:5\n",
+            spec.dns_server
+        ),
     )
     .context("writing resolv.conf")?;
 
@@ -255,11 +256,7 @@ fn run_runc(args: &[&str], bundle: &Path) -> Result<()> {
         .status()
         .context("spawning runc (is it installed?)")?;
     if !status.success() {
-        bail!(
-            "`runc {}` exited with {:?}",
-            args.join(" "),
-            status.code()
-        );
+        bail!("`runc {}` exited with {:?}", args.join(" "), status.code());
     }
     Ok(())
 }
@@ -336,12 +333,13 @@ mod tests {
         let s = spec(None, &env);
         let config = generate_spec(&s, Path::new("/x/resolv.conf"));
         let args = config["process"]["args"].as_array().unwrap();
-        assert!(args
-            .iter()
-            .any(|a| a.as_str().is_some_and(|s| s.contains("sleep"))));
+        assert!(
+            args.iter()
+                .any(|a| a.as_str().is_some_and(|s| s.contains("sleep")))
+        );
     }
 
-    // observe() shells out to runc and is exercised end-to-end on the target
+    // state() shells out to runc and is exercised end-to-end on the target
     // Machines (see scripts/e2e.sh); unit-testing it here would only test that
     // this dev machine happens to have runc installed.
 }

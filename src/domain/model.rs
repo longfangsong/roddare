@@ -75,6 +75,17 @@ pub struct DnsEntry {
     pub ip: String,
 }
 
+/// Another Machine a Keeper must be able to route to: which subnet, and the LAN
+/// address that subnet is reached through. Crosses the heartbeat boundary, so it
+/// serialises.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutingPeer {
+    /// The peer's subnet index; its Instances live on `10.<index>.0/24`.
+    pub subnet_index: u8,
+    /// The peer's LAN address, the next hop for that subnet.
+    pub lan_ip: String,
+}
+
 /// What an Instance is doing right now, as seen by its Keeper.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

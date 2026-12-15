@@ -39,8 +39,6 @@ pub struct Config {
     pub state_dir: PathBuf,
 }
 
-
-
 #[derive(Default)]
 struct KeeperState {
     /// Services assigned by the Coordinator, from the last heartbeat.
@@ -75,21 +73,22 @@ pub async fn run(cfg: Config) -> Result<()> {
     let http = reqwest::Client::new();
     join(&http, &cfg, &detected).await?;
 
-    // Detect this Machine's IP address so the Coordinator can map Services to
-    // reachable addresses. We connect a UDP socket to a non-routable address
-    // to learn which local interface the network stack would use; no packet is
-    // actually sent.
-    let local_ip = detect_local_ip().await.unwrap_or_else(|| {
-        eprintln!("roddare: WARNING: could not detect local IP; DNS entries will be empty");
+    // Detect this Machine's LAN address so peers can route to its subnet (ADR
+    // 0006). We connect a UDP socket to a non-routable address to learn which
+    // local interface the network stack would use; no packet is actually sent.
+    let lan_ip = detect_lan_ip().await.unwrap_or_else(|| {
+        eprintln!(
+            "roddare: WARNING: could not detect LAN address; peers cannot route to this Machine"
+        );
         String::from("127.0.0.1")
     });
 
     eprintln!(
-        "roddare: Keeper for Machine '{}' joined {} (labels: {}, ip: {})",
+        "roddare: Keeper for Machine '{}' joined {} (labels: {}, lan_ip: {})",
         cfg.machine,
         cfg.coordinator,
         format_labels(&detected),
-        local_ip
+        lan_ip
     );
 
     let shared: SharedKeeperState = Arc::new(tokio::sync::Mutex::new(KeeperState::default()));
@@ -110,11 +109,11 @@ pub async fn run(cfg: Config) -> Result<()> {
         };
         let detected = detected.clone();
         let shared = shared.clone();
-        let local_ip = local_ip.clone();
+        let lan_ip = lan_ip.clone();
         let dns_entries = dns_entries.clone();
         tokio::spawn(async move {
             loop {
-                heartbeat_once(&http, &cfg, &detected, &shared, &local_ip, &dns_entries).await;
+                heartbeat_once(&http, &cfg, &detected, &shared, &lan_ip, &dns_entries).await;
                 tokio::time::sleep(HEARTBEAT_INTERVAL).await;
             }
         });
@@ -154,10 +153,7 @@ pub async fn run(cfg: Config) -> Result<()> {
             }
             first_heartbeat_done = true;
         }
-        if let Err(e) = keeper
-            .apply_network(&shared, &mut applied_network)
-            .await
-        {
+        if let Err(e) = keeper.apply_network(&shared, &mut applied_network).await {
             eprintln!("roddare: network error on {}: {e:#}", keeper.machine);
         }
         // The responder binds the bridge gateway, which only exists once
@@ -190,14 +186,14 @@ async fn heartbeat_once(
     cfg: &Config,
     detected: &BTreeMap<String, String>,
     shared: &SharedKeeperState,
-    local_ip: &str,
+    lan_ip: &str,
     dns_entries: &dns::Entries,
 ) {
     let reports = shared.lock().await.instances.values().cloned().collect();
     let body = HeartbeatRequest {
         labels: detected.clone(),
         instances: reports,
-        ip: Some(local_ip.to_string()),
+        lan_ip: Some(lan_ip.to_string()),
     };
     let url = format!(
         "{}/api/v1/machines/{}/heartbeat",
@@ -217,10 +213,8 @@ async fn heartbeat_once(
             }) => {
                 // Replace the responder's mapping in one go: it is sent in full
                 // every heartbeat, so a missed response is harmless (ADR 0001).
-                *dns_entries.write().unwrap() = entries
-                    .into_iter()
-                    .map(|e| (e.name, e.ip))
-                    .collect();
+                *dns_entries.write().unwrap() =
+                    entries.into_iter().map(|e| (e.name, e.ip)).collect();
                 let mut state = shared.lock().await;
                 state.assigned = services;
                 // The subnet index arrives with every heartbeat but is assigned
@@ -284,13 +278,13 @@ fn format_labels(labels: &BTreeMap<String, String>) -> String {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct HeartbeatRequest {
-    /// Labels detected from the Docker daemon (`os`, `arch`). Operator-set
+    /// Labels detected from the kernel (`os`, `arch`). Operator-set
     /// labels are not sent here, so they survive across heartbeats.
     pub labels: BTreeMap<String, String>,
     pub instances: Vec<InstanceReport>,
-    /// This Machine's IP address as seen by the Coordinator.
-    #[serde(default)]
-    pub ip: Option<String>,
+    /// This Machine's LAN address, as detected by its Keeper.
+    #[serde(default, alias = "ip")]
+    pub lan_ip: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -361,9 +355,8 @@ impl Keeper {
                 )
             })?;
         }
-        network::ensure_nat(network.subnet_index, &network.peers).with_context(|| {
-            format!("configuring NAT for subnet {}", network.subnet_index)
-        })?;
+        network::ensure_nat(network.subnet_index, &network.peers)
+            .with_context(|| format!("configuring NAT for subnet {}", network.subnet_index))?;
         network::ensure_dns_reachable(network.subnet_index).with_context(|| {
             format!(
                 "allowing Instances to reach the DNS responder on subnet {}",
@@ -456,8 +449,7 @@ impl Keeper {
             if !entry.path().is_dir() {
                 continue;
             }
-            let stamp = std::fs::read_to_string(entry.path().join("spec.json"))
-                .unwrap_or_default();
+            let stamp = std::fs::read_to_string(entry.path().join("spec.json")).unwrap_or_default();
             observed.insert(name, stamp);
         }
         Ok(observed)
@@ -472,7 +464,7 @@ impl Keeper {
         shared: &SharedKeeperState,
         trackers: &mut HashMap<String, RestartTracker>,
     ) -> Result<()> {
-        match container::observe(svc_name)? {
+        match container::state(svc_name)? {
             container::ContainerState::Running => {
                 let tracker = trackers.entry(svc_name.to_string()).or_default();
                 let action = tracker.observe_running(Instant::now());
@@ -514,8 +506,7 @@ impl Keeper {
                                 container::remove(svc_name)?;
                                 // create_instance takes &mut trackers; the
                                 // entry borrow above must end first.
-                                self.create_instance(&spec, shared, trackers)
-                                    .await?;
+                                self.create_instance(&spec, shared, trackers).await?;
                             }
                             attempts
                         }
@@ -527,14 +518,8 @@ impl Keeper {
                         }
                     }
                 };
-                self.report(
-                    shared,
-                    svc_name,
-                    InstancePhase::Exited,
-                    attempts,
-                    None,
-                )
-                .await;
+                self.report(shared, svc_name, InstancePhase::Exited, attempts, None)
+                    .await;
             }
             container::ContainerState::Missing => {
                 // The record says we own this Service but runc has no trace of
@@ -624,7 +609,11 @@ impl Keeper {
             "roddare: creating Instance '{}' on {} ({})",
             spec.name, self.machine, net.ip
         );
-        let env: Vec<(String, String)> = spec.env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        let env: Vec<(String, String)> = spec
+            .env
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
         let container_spec = container::ContainerSpec {
             service: &spec.name,
             rootfs: &rootfs,
@@ -706,11 +695,11 @@ fn detect_arch() -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
-// ---- Local IP detection ----------------------------------------------------
+// ---- LAN address detection ------------------------------------------------
 
-/// Detect this Machine's primary outbound IP by connecting a UDP socket to a
+/// Detect this Machine's LAN address by connecting a UDP socket to a
 /// non-routable address. No packet is sent; the OS picks the source interface.
-async fn detect_local_ip() -> Option<String> {
+async fn detect_lan_ip() -> Option<String> {
     let socket = tokio::net::UdpSocket::bind("0.0.0.0:0").await.ok()?;
     socket.connect("8.8.8.8:80").await.ok()?;
     let addr = socket.local_addr().ok()?;
@@ -727,6 +716,9 @@ mod tests {
         // only compares these values for equality.
         let arch = detect_arch();
         assert!(!arch.is_empty());
-        assert_ne!(arch, "unknown", "uname -m should work on any supported Machine");
+        assert_ne!(
+            arch, "unknown",
+            "uname -m should work on any supported Machine"
+        );
     }
 }

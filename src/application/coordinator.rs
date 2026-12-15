@@ -93,10 +93,10 @@ impl CoordinatorAppService {
         let now = SystemTime::now();
         let mut observed = self.observed.lock().await;
         observed.record_heartbeat(name.clone(), instances, lan_ip, now);
-        let dns_entries = observed.dns_entries(&desired);
+        let dns_entries = domain::dns_entries(&desired, &observed);
         // Peers are computed after recording this heartbeat so a Machine that has
-        // just reported its LAN IP becomes a route target immediately.
-        let peers = observed.routing_peers(&desired, &name);
+        // just reported its LAN address becomes a route target immediately.
+        let peers = domain::routing_peers(&desired, &observed, &name);
         Ok(Some(HeartbeatReply {
             services,
             dns_entries,
@@ -196,9 +196,9 @@ impl CoordinatorAppService {
             .map(|name| MachineView {
                 name: name.clone(),
                 labels: desired.machines[name].labels.clone(),
-                heartbeat_age_secs: desired.heartbeat_age_secs(name, &observed, now),
-                stale: desired.machine_is_stale(name, &observed, now),
-                services: desired.service_names_on(name),
+                heartbeat_age_secs: observed.heartbeat_age_secs(name, now),
+                stale: observed.machine_is_stale(name, now),
+                services: desired.service_names_assigned_to(name),
                 subnet_index: desired.machines[name].subnet_index,
             })
             .collect()
@@ -220,7 +220,7 @@ impl CoordinatorAppService {
         observed: &ObservedState,
     ) -> ServiceView {
         let spec = &desired.services[name].spec;
-        let state = match desired.service_status(name, observed) {
+        let state = match domain::service_status(desired, observed, name) {
             Some(ServiceStatus::Waiting { reason }) => ServiceStateView::Waiting { reason },
             Some(ServiceStatus::Starting) => ServiceStateView::Starting,
             Some(ServiceStatus::Pulling) => ServiceStateView::Pulling,
@@ -231,7 +231,7 @@ impl CoordinatorAppService {
             None => ServiceStateView::Starting, // unreachable: name comes from the state
         };
         // The count outlives the exit: it stays visible while the Instance runs.
-        let restarts = desired.restart_count(name, observed).unwrap_or(0);
+        let restarts = domain::restart_count(desired, observed, name).unwrap_or(0);
         ServiceView {
             name: spec.name.clone(),
             image: spec.image.clone(),
@@ -392,7 +392,10 @@ async fn handle_heartbeat(
     Path(name): Path<String>,
     Json(req): Json<HeartbeatRequest>,
 ) -> Result<Json<HeartbeatResponse>, ApiError> {
-    let reply = match c.handle_heartbeat(name, req.labels, req.instances, req.ip).await? {
+    let reply = match c
+        .handle_heartbeat(name, req.labels, req.instances, req.lan_ip)
+        .await?
+    {
         Some(r) => r,
         None => return Err(ApiError::not_found("Machine has not joined")),
     };

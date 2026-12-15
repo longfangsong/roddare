@@ -93,7 +93,7 @@ enum Cmd {
 
 #[derive(Subcommand)]
 enum ContainerCmd {
-    /// Create, start and observe one container; prints its state.
+    /// Create, start and check one container; prints its state.
     Run {
         /// Service name (also the runc id).
         service: String,
@@ -283,7 +283,11 @@ async fn main() -> Result<()> {
                 );
                 Ok(())
             }
-            NetworkCmd::InstanceUp { service, subnet_index, state_dir } => {
+            NetworkCmd::InstanceUp {
+                service,
+                subnet_index,
+                state_dir,
+            } => {
                 let net = infra::network::setup_instance(&service, &state_dir, subnet_index)?;
                 println!("{}", serde_json::to_string(&net)?);
                 Ok(())
@@ -305,17 +309,21 @@ async fn main() -> Result<()> {
                 let spec = infra::container::ContainerSpec {
                     service: &service,
                     rootfs: &rootfs,
-                    command: if command.is_empty() { None } else { Some(&command) },
+                    command: if command.is_empty() {
+                        None
+                    } else {
+                        Some(&command)
+                    },
                     env: &[],
                     netns_path: &netns_path,
                     dns_server: &dns_server,
                 };
                 infra::container::create_and_start(&spec)?;
-                println!("{:?}", infra::container::observe(&service)?);
+                println!("{:?}", infra::container::state(&service)?);
                 Ok(())
             }
             ContainerCmd::State { service } => {
-                println!("{:?}", infra::container::observe(&service)?);
+                println!("{:?}", infra::container::state(&service)?);
                 Ok(())
             }
             ContainerCmd::Rm { service } => {

@@ -59,9 +59,7 @@ pub struct InstanceNetwork {
 /// the same allocation file [`setup_instance`] writes, so callers report the
 /// address that is actually in use rather than a remembered copy.
 pub fn instance_ip(service: &str, state_dir: &Path) -> Option<String> {
-    load_allocations(state_dir)
-        .ok()?
-        .remove(service)
+    load_allocations(state_dir).ok()?.remove(service)
 }
 
 /// Bring the Machine's bridge up on its assigned subnet (idempotent), and make
@@ -73,13 +71,7 @@ pub fn ensure_bridge(subnet_index: u8) -> Result<()> {
     let gateway = gateway_for(subnet_index);
     if !device_exists(BRIDGE_NAME)? {
         run_ip(&["link", "add", BRIDGE_NAME, "type", "bridge"])?;
-        run_ip(&[
-            "addr",
-            "add",
-            &format!("{gateway}/24"),
-            "dev",
-            BRIDGE_NAME,
-        ])?;
+        run_ip(&["addr", "add", &format!("{gateway}/24"), "dev", BRIDGE_NAME])?;
     } else if !bridge_has_address(BRIDGE_NAME, &gateway)? {
         // The bridge exists but on another subnet: this happens when a Machine
         // is re-indexed after its state was rebuilt. Flush rather than fail —
@@ -87,13 +79,7 @@ pub fn ensure_bridge(subnet_index: u8) -> Result<()> {
         let _ = Command::new("ip")
             .args(["addr", "flush", "dev", BRIDGE_NAME])
             .status();
-        run_ip(&[
-            "addr",
-            "add",
-            &format!("{gateway}/24"),
-            "dev",
-            BRIDGE_NAME,
-        ])?;
+        run_ip(&["addr", "add", &format!("{gateway}/24"), "dev", BRIDGE_NAME])?;
     }
     run_ip(&["link", "set", BRIDGE_NAME, "up"])?;
 
@@ -173,7 +159,9 @@ pub fn ensure_nat(subnet_index: u8, peers: &[crate::domain::RoutingPeer]) -> Res
         // matters, and that shows up as a non-zero exit we cannot distinguish
         // here, so warn rather than fail: Instances keep working for inbound
         // name resolution even without outbound NAT.
-        eprintln!("roddare: WARNING: iptables MASQUERADE rule failed; Instances may not reach outside networks");
+        eprintln!(
+            "roddare: WARNING: iptables MASQUERADE rule failed; Instances may not reach outside networks"
+        );
     }
     Ok(())
 }
@@ -183,18 +171,13 @@ pub fn ensure_nat(subnet_index: u8, peers: &[crate::domain::RoutingPeer]) -> Res
 /// Idempotent: an already-correct route is left alone.
 pub fn ensure_route(peer: &crate::domain::RoutingPeer) -> Result<()> {
     let dest = subnet_cidr(peer.subnet_index);
-    if let Ok(out) = Command::new("ip")
-        .args(["route", "get", &dest])
-        .output()
-    {
+    if let Ok(out) = Command::new("ip").args(["route", "get", &dest]).output() {
         let text = String::from_utf8_lossy(&out.stdout);
         if text.contains(&format!("via {}", peer.lan_ip)) {
             return Ok(());
         }
     }
-    let _ = Command::new("ip")
-        .args(["route", "del", &dest])
-        .status();
+    let _ = Command::new("ip").args(["route", "del", &dest]).status();
     run_ip(&["route", "add", &dest, "via", &peer.lan_ip])
 }
 
@@ -204,16 +187,7 @@ pub fn ensure_route(peer: &crate::domain::RoutingPeer) -> Result<()> {
 pub fn ensure_dns_reachable(subnet_index: u8) -> Result<()> {
     let cidr = subnet_cidr(subnet_index);
     for proto in ["udp", "tcp"] {
-        let rule = [
-            "-s",
-            &cidr,
-            "-p",
-            proto,
-            "--dport",
-            "53",
-            "-j",
-            "ACCEPT",
-        ];
+        let rule = ["-s", &cidr, "-p", proto, "--dport", "53", "-j", "ACCEPT"];
         let present = Command::new("iptables")
             .args(["-C", "INPUT"])
             .args(rule)
@@ -262,9 +236,7 @@ pub fn setup_instance(
     // Instances, and the address must stay stable (the allocation file keeps
     // it) while the veth/namespace are rebuilt fresh.
     if netns_exists(&netns)? {
-        let _ = Command::new("ip")
-            .args(["netns", "del", &netns])
-            .status();
+        let _ = Command::new("ip").args(["netns", "del", &netns]).status();
     }
     if device_exists(&veth_host)? {
         let _ = Command::new("ip")
@@ -276,14 +248,7 @@ pub fn setup_instance(
     // Create the pair with its temporary peer name, move the peer into the
     // namespace, then rename it to eth0 there.
     run_ip(&[
-        "link",
-        "add",
-        &veth_host,
-        "type",
-        "veth",
-        "peer",
-        "name",
-        &peer_tmp,
+        "link", "add", &veth_host, "type", "veth", "peer", "name", &peer_tmp,
     ])?;
     run_ip(&["link", "set", &veth_host, "master", BRIDGE_NAME])?;
     run_ip(&["link", "set", &veth_host, "up"])?;
@@ -293,11 +258,27 @@ pub fn setup_instance(
         "netns", "exec", &netns, "ip", "link", "set", &peer_tmp, "name", "eth0",
     ])?;
     run_ip(&[
-        "netns", "exec", &netns, "ip", "addr", "add", &format!("{ip}/24"), "dev", "eth0",
+        "netns",
+        "exec",
+        &netns,
+        "ip",
+        "addr",
+        "add",
+        &format!("{ip}/24"),
+        "dev",
+        "eth0",
     ])?;
     run_ip(&["netns", "exec", &netns, "ip", "link", "set", "eth0", "up"])?;
     run_ip(&[
-        "netns", "exec", &netns, "ip", "route", "add", "default", "via", &gateway_for(subnet_index),
+        "netns",
+        "exec",
+        &netns,
+        "ip",
+        "route",
+        "add",
+        "default",
+        "via",
+        &gateway_for(subnet_index),
     ])?;
 
     allocations.insert(service.to_string(), ip.clone());
@@ -313,9 +294,7 @@ pub fn teardown_instance(service: &str, state_dir: &Path) -> Result<()> {
     let netns = format!("roddare-{service}");
     let (veth_host, _) = veth_names(service);
     if netns_exists(&netns)? {
-        let _ = Command::new("ip")
-            .args(["netns", "del", &netns])
-            .status();
+        let _ = Command::new("ip").args(["netns", "del", &netns]).status();
     }
     // Deleting the namespace already removed its end of the veth pair; only
     // the host-side name can linger (e.g. if a previous teardown was killed
@@ -367,7 +346,10 @@ fn next_free_ip(allocations: &BTreeMap<String, String>, subnet_index: u8) -> Res
         }
         return Ok(candidate);
     }
-    bail!("no free addresses left in {}/24", subnet_prefix(subnet_index))
+    bail!(
+        "no free addresses left in {}/24",
+        subnet_prefix(subnet_index)
+    )
 }
 
 fn allocations_path(state_dir: &Path) -> PathBuf {
@@ -377,8 +359,9 @@ fn allocations_path(state_dir: &Path) -> PathBuf {
 fn load_allocations(state_dir: &Path) -> Result<BTreeMap<String, String>> {
     let path = allocations_path(state_dir);
     match std::fs::read_to_string(&path) {
-        Ok(text) => serde_json::from_str(&text)
-            .with_context(|| format!("parsing {}", path.display())),
+        Ok(text) => {
+            serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
         Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
     }
@@ -432,11 +415,7 @@ fn run_ip(args: &[&str]) -> Result<()> {
         .status()
         .with_context(|| format!("spawning `ip {}`", args.join(" ")))?;
     if !status.success() {
-        bail!(
-            "`ip {}` exited with {:?}",
-            args.join(" "),
-            status.code()
-        );
+        bail!("`ip {}` exited with {:?}", args.join(" "), status.code());
     }
     Ok(())
 }

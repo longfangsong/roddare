@@ -1,0 +1,228 @@
+//! The Desired state: what the cluster is asked to maintain, the rules over it
+//! that concern declarations alone (service validation, label changes, subnet
+//! indices), and its persistence on disk. Questions that need the observed
+//! state too live in [`super`].
+
+use super::placement::{machine_satisfies, validate_spec};
+use crate::domain::{MachineRecord, Service, ServiceSpec};
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+/// Why a label change was refused. The application layer maps each variant
+/// to an HTTP status; the domain never sees one.
+#[derive(Debug)]
+pub enum LabelChangeError {
+    /// The Machine has not joined, so it has no labels to change.
+    NotJoined,
+    /// `os` and `arch` are detected from the Docker daemon and cannot be
+    /// set by hand; the rejected keys are listed here.
+    DetectedKeys(Vec<String>),
+    /// The Desired state could not be persisted. Carries the cause.
+    SaveFailed(anyhow::Error),
+}
+
+impl std::fmt::Display for LabelChangeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LabelChangeError::NotJoined => write!(f, "Machine has not joined"),
+            LabelChangeError::DetectedKeys(keys) => write!(
+                f,
+                "{} detected from the Docker daemon and cannot be set by hand",
+                keys.join(", ")
+            ),
+            LabelChangeError::SaveFailed(e) => write!(f, "{e:#}"),
+        }
+    }
+}
+
+impl std::error::Error for LabelChangeError {}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DesiredState {
+    pub services: BTreeMap<String, Service>,
+    pub machines: BTreeMap<String, MachineRecord>,
+}
+
+impl DesiredState {
+    /// A Keeper joins under its Machine name. Rejoining under an existing
+    /// name is the same Machine reconnecting; labels merge, so operator-set
+    /// ones survive a Keeper restart.
+    pub fn join_machine(&mut self, name: String, labels: BTreeMap<String, String>) {
+        let needs_index = match self.machines.get(&name) {
+            Some(m) => m.subnet_index.is_none(),
+            None => true,
+        };
+        // Computed before any mutable borrow of `machines` is live:
+        // `next_free_subnet_index` reads every Machine's index.
+        let index = if needs_index {
+            next_free_subnet_index(&self.machines)
+        } else {
+            None
+        };
+
+        // The entry is created under the Machine's own name; `or_insert_with`
+        // cannot see it, so the name is filled in here rather than left empty.
+        let machine = self
+            .machines
+            .entry(name.clone())
+            .or_insert_with(|| MachineRecord {
+                name: String::new(),
+                labels: BTreeMap::new(),
+                subnet_index: None,
+            });
+        machine.name = name;
+        for (k, v) in labels {
+            machine.labels.insert(k, v);
+        }
+        if needs_index {
+            machine.subnet_index = index;
+        }
+    }
+
+    /// Declare a Service. A duplicate name is rejected (story 19). The new
+    /// Service starts unassigned; `place_unassigned_services` gives it a
+    /// Machine if one qualifies.
+    pub fn create_service(&mut self, spec: ServiceSpec) -> Result<(), String> {
+        validate_spec(&spec)?;
+        if self.services.contains_key(&spec.name) {
+            return Err(format!("service '{}' already exists", spec.name));
+        }
+        let name = spec.name.clone();
+        self.services.insert(
+            name,
+            Service {
+                spec,
+                machine: None,
+            },
+        );
+        Ok(())
+    }
+
+    /// Replace a Service's declaration. If the new constraints no longer fit
+    /// the current Machine, the assignment is cleared so the Service is
+    /// placed again (story 20). Returns whether the Service exists.
+    pub fn update_service(&mut self, name: &str, spec: ServiceSpec) -> Result<bool, String> {
+        validate_spec(&spec)?;
+        let Some(svc) = self.services.get_mut(name) else {
+            return Ok(false);
+        };
+        let still_fits = svc.machine.as_ref().is_none_or(|m| {
+            self.machines
+                .get(m)
+                .is_some_and(|machine| machine_satisfies(machine, &spec))
+        });
+        if !still_fits {
+            svc.machine = None;
+        }
+        svc.spec = spec;
+        Ok(true)
+    }
+
+    /// Remove a Service. Returns whether it existed. Its Instance is removed
+    /// by its Keeper at the next heartbeat, when it stops being assigned.
+    pub fn delete_service(&mut self, name: &str) -> bool {
+        self.services.remove(name).is_some()
+    }
+
+    /// Add or remove operator-set labels on a Machine. `os` and `arch` are
+    /// detected from the Docker daemon and cannot be set by hand. Returns
+    /// whether the Machine exists.
+    pub fn apply_label_changes(
+        &mut self,
+        name: &str,
+        add: BTreeMap<String, String>,
+        remove: Vec<String>,
+    ) -> Result<bool, LabelChangeError> {
+        let mut rejected = Vec::new();
+        for key in add.keys().chain(remove.iter()) {
+            if key == "os" || key == "arch" {
+                rejected.push(key.clone());
+            }
+        }
+        if !rejected.is_empty() {
+            return Err(LabelChangeError::DetectedKeys(rejected));
+        }
+        let Some(machine) = self.machines.get_mut(name) else {
+            return Ok(false);
+        };
+        for (k, v) in add {
+            machine.labels.insert(k, v);
+        }
+        for k in remove {
+            machine.labels.remove(&k);
+        }
+        Ok(true)
+    }
+
+    /// Merge the labels a Keeper detects (`os`, `arch`) into its Machine.
+    /// Operator-set labels are not sent by Keepers, so they survive. Returns
+    /// whether the Machine exists.
+    pub fn merge_detected_labels(&mut self, name: &str, labels: BTreeMap<String, String>) -> bool {
+        let Some(machine) = self.machines.get_mut(name) else {
+            return false;
+        };
+        for (k, v) in labels {
+            machine.labels.insert(k, v);
+        }
+        true
+    }
+
+    /// The full assignment for one Machine: every Service assigned to it.
+    pub fn services_assigned_to(&self, machine: &str) -> Vec<ServiceSpec> {
+        self.assigned_to(machine).map(|s| s.spec.clone()).collect()
+    }
+
+    /// The names of the Services assigned to one Machine.
+    pub fn service_names_assigned_to(&self, machine: &str) -> Vec<String> {
+        self.assigned_to(machine)
+            .map(|s| s.spec.name.clone())
+            .collect()
+    }
+
+    /// Services assigned to one Machine, in name order. Assignment is
+    /// `Service.machine`, not the operator's `--on` constraint: a constraint
+    /// narrows placement, this is where placement landed.
+    fn assigned_to<'a>(&'a self, machine: &'a str) -> impl Iterator<Item = &'a Service> + 'a {
+        self.services
+            .values()
+            .filter(move |s| s.machine.as_deref() == Some(machine))
+    }
+}
+
+/// The lowest subnet index (1–254) no Machine holds yet, or `None` when the
+/// space is exhausted. Index 0 is skipped: `10.0.0.0/24` would read as a network
+/// address rather than a usable one.
+fn next_free_subnet_index(machines: &BTreeMap<String, MachineRecord>) -> Option<u8> {
+    let taken: BTreeSet<u8> = machines.values().filter_map(|m| m.subnet_index).collect();
+    (1..=254u8).find(|i| !taken.contains(i))
+}
+
+/// Load the state file; a missing file means an empty cluster. A corrupt file
+/// is an error rather than a silent reset: losing the Desired state is only
+/// ever an explicit act.
+pub async fn load(path: &Path) -> Result<DesiredState> {
+    match tokio::fs::read(path).await {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .with_context(|| format!("state file {} is corrupt", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(DesiredState::default()),
+        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+/// Write atomically: temporary file in the same directory, then rename.
+pub async fn save_atomic(path: &Path, state: &DesiredState) -> Result<()> {
+    let json = serde_json::to_string_pretty(state)?;
+    let mut tmp = path.to_path_buf();
+    let name = format!(
+        ".{}.tmp",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("roddare-state")
+    );
+    tmp.set_file_name(name);
+    tokio::fs::write(&tmp, json).await?;
+    tokio::fs::rename(&tmp, path).await?;
+    Ok(())
+}
