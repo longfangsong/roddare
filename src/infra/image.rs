@@ -5,6 +5,11 @@
 //! and the extracted filesystem lives in `rootfs/` inside it. A second pull of
 //! the same digest is a no-op.
 //!
+//! Publishing is atomic: layers are staged in a temporary directory beside the
+//! final one and renamed into place only after every layer has extracted, so an
+//! interrupted pull never leaves a half-built image that later pulls would hand
+//! out as complete.
+//!
 //! Extraction is sequential tar-into-one-directory (no overlay filesystem yet):
 //! layers are applied in order, later layers overwrite earlier ones, which is
 //! exactly what an overlay's upper layer would produce for a fresh container.
@@ -64,12 +69,19 @@ pub async fn pull(image_ref: &str, store_dir: &Path) -> Result<PathBuf> {
         .as_deref()
         .context("registry returned no manifest digest")?;
     let dir = image_dir(store_dir, digest);
-    std::fs::create_dir_all(dir.join("rootfs"))
+    // Layers are staged in a temporary directory beside the final one and only
+    // renamed into place once every layer has extracted successfully — the same
+    // write-then-rename discipline `save_atomic` uses for the Desired state. An
+    // interrupted pull therefore leaves at most an incomplete staging directory,
+    // which `find_for_reference` never returns; it is cleared when this image is
+    // pulled again.
+    let tmp = staging_dir(&dir);
+    if tmp.exists() {
+        std::fs::remove_dir_all(&tmp)
+            .with_context(|| format!("clearing stale staging directory {}", tmp.display()))?;
+    }
+    std::fs::create_dir_all(tmp.join("rootfs"))
         .with_context(|| format!("creating store directory {}", dir.display()))?;
-    // Marker naming the reference this directory was pulled for, so a later
-    // pull of the same tag can skip without contacting the registry.
-    std::fs::write(dir.join("roddare.reference"), image_ref)
-        .with_context(|| format!("writing reference marker in {}", dir.display()))?;
 
     // Verify each layer against the digest its manifest descriptor promises,
     // before unpacking anything from it. The pull implementation downloads
@@ -107,9 +119,39 @@ pub async fn pull(image_ref: &str, store_dir: &Path) -> Result<PathBuf> {
             i + 1,
             image_data.layers.len()
         );
-        extract_layer(&layer.data, &dir.join("rootfs"))
+        extract_layer(&layer.data, &tmp.join("rootfs"))
             .with_context(|| format!("extracting layer {}/{}", i + 1, image_data.layers.len()))?;
     }
+
+    // If this digest was already published while we were downloading — a
+    // concurrent pull, or two tags sharing one manifest — keep the existing
+    // rootfs (its contents are byte-identical for the same digest), point its
+    // marker at this reference, and discard our staging copy. A final directory
+    // without a marker is garbage from an interrupted run; replace it outright.
+    if dir.join("roddare.reference").exists() {
+        std::fs::remove_dir_all(&tmp)
+            .with_context(|| format!("discarding staging directory {}", tmp.display()))?;
+        std::fs::write(dir.join("roddare.reference"), image_ref)
+            .with_context(|| format!("writing reference marker in {}", dir.display()))?;
+        return Ok(dir.join("rootfs"));
+    }
+
+    // The marker naming the reference this directory was pulled for is written
+    // only after every layer has extracted, and before the rename: a store
+    // directory under its final name always carries both a complete rootfs and
+    // this marker, so a later pull of the same tag can skip without contacting
+    // the registry.
+    std::fs::write(tmp.join("roddare.reference"), image_ref)
+        .with_context(|| format!("writing reference marker in {}", dir.display()))?;
+
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir)
+            .with_context(|| format!("replacing store directory {}", dir.display()))?;
+    }
+    // Publish: rename the staging directory into its final name only now that
+    // every layer has extracted and the marker is in place.
+    std::fs::rename(&tmp, &dir)
+        .with_context(|| format!("publishing store directory {}", dir.display()))?;
 
     Ok(dir.join("rootfs"))
 }
@@ -117,6 +159,9 @@ pub async fn pull(image_ref: &str, store_dir: &Path) -> Result<PathBuf> {
 /// If any store directory was extracted for `image_ref`, return its rootfs.
 ///
 /// Scans the store's top-level directories for a matching reference marker.
+/// Staging directories (`.…tmp`, see [`staging_dir`]) are skipped: they hold
+/// in-flight or interrupted extractions and are never complete images, so a
+/// directory without a published marker is re-pulled rather than returned.
 /// The store is small (one directory per distinct image on one Machine), so a
 /// linear scan beats maintaining an index that could drift out of sync with
 /// what is actually on disk.
@@ -124,6 +169,15 @@ fn find_for_reference(store_dir: &Path, image_ref: &str) -> Option<PathBuf> {
     let entries = std::fs::read_dir(store_dir).ok()?;
     for entry in entries.flatten() {
         let dir = entry.path();
+        // Staging directories are dot-prefixed and only ever hold partial or
+        // unpublished extractions; never hand one out as a complete image.
+        if dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| name.starts_with('.'))
+        {
+            continue;
+        }
         if !dir.join("rootfs").exists() {
             continue;
         }
@@ -145,6 +199,23 @@ fn image_dir(store_dir: &Path, digest: &str) -> PathBuf {
     let (algo, hex) = digest.split_once(':').unwrap_or(("sha256", digest));
     let short = &hex[..12.min(hex.len())];
     store_dir.join(format!("{algo}-{short}"))
+}
+
+/// The staging directory for one image directory: a dot-prefixed sibling that
+/// [`find_for_reference`] never returns, so an extraction in progress (or left
+/// behind by an interrupted pull) is invisible to later pulls until it is
+/// renamed into place. Mirrors the `.name.tmp` convention `save_atomic` uses
+/// for the Desired state file.
+fn staging_dir(dir: &Path) -> PathBuf {
+    let mut tmp = dir.to_path_buf();
+    let name = format!(
+        ".{}.tmp",
+        dir.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("roddare-image")
+    );
+    tmp.set_file_name(name);
+    tmp
 }
 
 /// Check that `data` hashes to the algorithm:hex value in `digest`.
@@ -328,6 +399,63 @@ mod tests {
     fn sanitize_rejects_empty_result() {
         assert!(sanitize_entry_path(Path::new(".")).is_err());
         assert!(sanitize_entry_path(Path::new("./")).is_err());
+    }
+
+    #[test]
+    fn staging_dir_is_a_dot_prefixed_sibling() {
+        assert_eq!(
+            staging_dir(Path::new("/store/sha256-abcdef123456")),
+            Path::new("/store/.sha256-abcdef123456.tmp")
+        );
+    }
+
+    /// A fresh store directory for one test; the caller removes it when done.
+    fn temp_store(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("roddare-image-test-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Lay down a published image directory: `rootfs/` plus a reference marker.
+    fn publish(store: &Path, digest_dir: &str, image_ref: &str) {
+        let dir = store.join(digest_dir);
+        std::fs::create_dir_all(dir.join("rootfs")).unwrap();
+        std::fs::write(dir.join("roddare.reference"), image_ref).unwrap();
+    }
+
+    #[test]
+    fn find_for_reference_returns_a_published_image() {
+        let store = temp_store("published");
+        publish(&store, "sha256-aaa", "alpine:latest");
+        assert_eq!(
+            find_for_reference(&store, "alpine:latest"),
+            Some(store.join("sha256-aaa/rootfs"))
+        );
+        std::fs::remove_dir_all(&store).unwrap();
+    }
+
+    #[test]
+    fn find_for_reference_ignores_a_directory_without_a_marker() {
+        // A rootfs with no reference marker: an interrupted pull (or garbage).
+        // Never returned, so the next pull re-extracts instead of reusing it.
+        let store = temp_store("no-marker");
+        std::fs::create_dir_all(store.join("sha256-aaa/rootfs")).unwrap();
+        assert_eq!(find_for_reference(&store, "alpine:latest"), None);
+        std::fs::remove_dir_all(&store).unwrap();
+    }
+
+    #[test]
+    fn find_for_reference_ignores_staging_directories() {
+        // A staging directory that got as far as writing its marker before the
+        // pull was interrupted: still not a published image, so it must not be
+        // returned even though rootfs/ and the marker are both there.
+        let store = temp_store("staged");
+        let tmp = staging_dir(&store.join("sha256-aaa"));
+        std::fs::create_dir_all(tmp.join("rootfs")).unwrap();
+        std::fs::write(tmp.join("roddare.reference"), "alpine:latest").unwrap();
+        assert_eq!(find_for_reference(&store, "alpine:latest"), None);
+        std::fs::remove_dir_all(&store).unwrap();
     }
 
     // Extraction is exercised end-to-end in the e2e script (a real layer from a
