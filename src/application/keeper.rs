@@ -14,7 +14,9 @@
 
 use crate::domain::reconcile::{self, Decision};
 use crate::domain::restart::{RestartAction, RestartTracker};
-use crate::domain::{DnsEntry, InstancePhase, InstanceReport, RoutingPeer, ServiceSpec};
+use crate::domain::{
+    DnsEntry, InstancePhase, InstanceReport, MachinePort, RoutingPeer, ServiceSpec,
+};
 use crate::infra::{container, dns, network};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -139,6 +141,10 @@ pub async fn run(cfg: Config) -> Result<()> {
     // only touches them when this differs from what the Coordinator now says, so
     // a steady cluster runs no iptables commands at all.
     let mut applied_network: Option<MachineNetwork> = None;
+    // The Machine ports currently forwarded, by Service: (Instance IP, ports).
+    // Reconciling them only when this differs keeps a steady cluster off
+    // iptables entirely (PRD 0002).
+    let mut applied_ports: Option<BTreeMap<String, (String, Vec<MachinePort>)>> = None;
     let mut dns_started = false;
     loop {
         if !first_heartbeat_done {
@@ -174,7 +180,10 @@ pub async fn run(cfg: Config) -> Result<()> {
                 dns_started = true;
             }
         }
-        if let Err(e) = keeper.reconcile(&shared, &mut trackers).await {
+        if let Err(e) = keeper
+            .reconcile(&shared, &mut trackers, &mut applied_ports)
+            .await
+        {
             eprintln!("roddare: reconcile error on {}: {e:#}", keeper.machine);
         }
         tokio::time::sleep(RECONCILE_INTERVAL).await;
@@ -380,6 +389,7 @@ impl Keeper {
         &self,
         shared: &SharedKeeperState,
         trackers: &mut HashMap<String, RestartTracker>,
+        applied_ports: &mut Option<BTreeMap<String, (String, Vec<MachinePort>)>>,
     ) -> Result<()> {
         let assigned = shared.lock().await.assigned.clone();
 
@@ -429,6 +439,60 @@ impl Keeper {
             .await
             .instances
             .retain(|name, _| observed.contains_key(name.as_str()));
+
+        // Machine ports follow the Instances that now exist: an Instance that
+        // was just created has an address and its ports open; one that was
+        // removed has neither.
+        if let Err(e) = self.apply_machine_ports(&assigned, applied_ports) {
+            eprintln!("roddare: Machine port error on {}: {e:#}", self.machine);
+        }
+        Ok(())
+    }
+
+    /// Bring the Machine's Machine-port forwarding in line with the assignment.
+    ///
+    /// Only a Service that declares Machine ports *and* has an address (its
+    /// Instance's network exists) is forwarded: while an image is pulling, or
+    /// after its Instance is removed, nothing answers on the Machine — which is
+    /// what makes a closed port read as connection refused rather than as a
+    /// black hole (PRD 0002).
+    fn apply_machine_ports(
+        &self,
+        assigned: &[ServiceSpec],
+        applied: &mut Option<BTreeMap<String, (String, Vec<MachinePort>)>>,
+    ) -> Result<()> {
+        let desired: BTreeMap<String, (String, Vec<MachinePort>)> = assigned
+            .iter()
+            .filter(|spec| !spec.ports.is_empty())
+            .filter_map(|spec| {
+                let ip = network::instance_ip(&spec.name, &self.state_dir)?;
+                Some((spec.name.clone(), (ip, spec.ports.clone())))
+            })
+            .collect();
+        if applied.as_ref() == Some(&desired) {
+            return Ok(());
+        }
+        if let Some(previous) = applied.as_ref() {
+            for (service, (ip, ports)) in previous {
+                network::remove_machine_ports(service, ip, ports);
+            }
+        }
+        for (service, (ip, ports)) in &desired {
+            network::ensure_machine_ports(service, ip, ports).with_context(|| {
+                format!(
+                    "opening the Machine ports of '{service}' on {}",
+                    self.machine
+                )
+            })?;
+        }
+        let count: usize = desired.values().map(|(_, ports)| ports.len()).sum();
+        if count > 0 {
+            eprintln!(
+                "roddare: {} Machine port(s) forwarded on {}",
+                count, self.machine
+            );
+        }
+        *applied = Some(desired);
         Ok(())
     }
 

@@ -54,7 +54,7 @@ pub fn service_status(
     let svc = desired.services.get(name)?;
     Some(match &svc.machine {
         None => ServiceStatus::Waiting {
-            reason: waiting_reason(&svc.spec, &desired.machines),
+            reason: waiting_reason(&svc.spec, desired),
         },
         Some(m) => match observed.instances_of(m).get(name) {
             None => ServiceStatus::Starting,

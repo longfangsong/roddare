@@ -118,13 +118,22 @@ pub async fn service_ls(coordinator: &str, json: bool) -> Result<()> {
         return Ok(());
     }
     // ServiceView is Serialize-only on the server; deserialize via Value.
-    let header = ["NAME", "IMAGE", "MACHINE", "STATE", "RESTARTS"];
+    let header = ["NAME", "IMAGE", "PORTS", "MACHINE", "STATE", "RESTARTS"];
     let rows: Vec<Vec<String>> = views
         .iter()
         .map(|v| {
             vec![
                 v.name.clone(),
                 v.image.clone(),
+                if v.ports.is_empty() {
+                    "-".into()
+                } else {
+                    v.ports
+                        .iter()
+                        .map(|p| p.label())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                },
                 v.machine.clone().unwrap_or_else(|| "-".into()),
                 state_text(&v.state),
                 v.restarts.to_string(),

@@ -29,11 +29,16 @@ roddare join <coordinator addr> --name m2
 Then declare Services from anywhere that can reach the Coordinator:
 
 ```sh
-roddare service run web --image nginx:alpine
+roddare service run web --image nginx:alpine --port 8080
 roddare service ls
 roddare machine ls
 roddare service rm web
 ```
+
+`--port` opens a **Machine port** on the Machine running the Service: the port
+answers at the Machine's address and forwards to the Instance, so a client
+outside the cluster reaches it (`--port 127.0.0.1:3430` keeps it on the Machine
+itself). See `docs/prd/0002-machine-ports.md`.
 
 The command line is only a client of the Coordinator's HTTP/JSON API, so everything it does is available programmatically from day one. Point clients at a remote cluster with `--coordinator <addr>` or `RODDARE_COORDINATOR`.
 

@@ -13,6 +13,72 @@ pub struct LabelConstraint {
     pub value: String,
 }
 
+/// The transport a Machine port carries. TCP unless the operator says UDP.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PortProtocol {
+    #[default]
+    Tcp,
+    Udp,
+}
+
+impl PortProtocol {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            PortProtocol::Tcp => "tcp",
+            PortProtocol::Udp => "udp",
+        }
+    }
+}
+
+/// Which of the Machine's addresses a Machine port answers on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PortBind {
+    /// Every address of the Machine: its LAN address and its loopback.
+    #[default]
+    Any,
+    /// The Machine's loopback address only: only the Machine itself reaches it.
+    Loopback,
+}
+
+/// A port on the Machine that runs the Service, forwarded to its Instance.
+///
+/// The number is the Service's own port: the Instance listens on it and the
+/// Machine answers on it, so the operator keeps one number in mind (PRD 0002).
+/// A Machine port is a declaration of its Service, so it follows the Service
+/// when it is placed or moved.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MachinePort {
+    /// The Service's port, and the number the Machine answers on. Never 0.
+    pub port: u16,
+    #[serde(default)]
+    pub protocol: PortProtocol,
+    #[serde(default)]
+    pub bind: PortBind,
+}
+
+impl MachinePort {
+    /// How the operator writes it: `3425`, `3425/udp`, `127.0.0.1:3430`.
+    pub fn label(&self) -> String {
+        let mut out = String::new();
+        if self.bind == PortBind::Loopback {
+            out.push_str("127.0.0.1:");
+        }
+        out.push_str(&self.port.to_string());
+        if self.protocol == PortProtocol::Udp {
+            out.push_str("/udp");
+        }
+        out
+    }
+}
+
+impl std::fmt::Display for MachinePort {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.label())
+    }
+}
+
 /// A Container Service as declared by the operator.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ServiceSpec {
@@ -31,6 +97,10 @@ pub struct ServiceSpec {
     /// Placement constraints: label equalities the Machine must have.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub constraints: Vec<LabelConstraint>,
+    /// Machine ports: ports on the Machine running the Service, forwarded to
+    /// its Instance, for clients outside the cluster (PRD 0002).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ports: Vec<MachinePort>,
 }
 
 impl ServiceSpec {

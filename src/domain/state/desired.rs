@@ -3,7 +3,7 @@
 //! indices), and its persistence on disk. Questions that need the observed
 //! state too live in [`super`].
 
-use super::placement::{machine_satisfies, validate_spec};
+use super::placement::{machine_satisfies, port_conflict_on, validate_spec};
 use crate::domain::{MachineRecord, Service, ServiceSpec};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -89,6 +89,15 @@ impl DesiredState {
         if self.services.contains_key(&spec.name) {
             return Err(format!("service '{}' already exists", spec.name));
         }
+        // Pinned to a Machine that already answers on one of these ports: the
+        // conflict is knowable now, so it is refused rather than left to wait.
+        if let Some(on) = &spec.on
+            && let Some((port, holder)) = port_conflict_on(&self.services, on, &spec, &spec.name)
+        {
+            return Err(format!(
+                "Machine port {port} on {on} is already a Machine port of '{holder}'"
+            ));
+        }
         let name = spec.name.clone();
         self.services.insert(
             name,
@@ -105,14 +114,29 @@ impl DesiredState {
     /// placed again (story 20). Returns whether the Service exists.
     pub fn update_service(&mut self, name: &str, spec: ServiceSpec) -> Result<bool, String> {
         validate_spec(&spec)?;
-        let Some(svc) = self.services.get_mut(name) else {
+        let Some(current) = self.services.get(name) else {
             return Ok(false);
         };
-        let still_fits = svc.machine.as_ref().is_none_or(|m| {
+        let machine = current.machine.clone();
+        // A declaration pinned to a Machine that already answers on one of
+        // these ports is refused here, as on creation.
+        if let Some(on) = &spec.on
+            && let Some((port, holder)) = port_conflict_on(&self.services, on, &spec, name)
+        {
+            return Err(format!(
+                "Machine port {port} on {on} is already a Machine port of '{holder}'"
+            ));
+        }
+        // The current assignment survives only if the Machine still fits the
+        // new declaration — including its Machine ports, which another Service
+        // there may already claim.
+        let still_fits = machine.as_ref().is_none_or(|m| {
             self.machines
                 .get(m)
                 .is_some_and(|machine| machine_satisfies(machine, &spec))
+                && port_conflict_on(&self.services, m, &spec, name).is_none()
         });
+        let svc = self.services.get_mut(name).expect("looked up just above");
         if !still_fits {
             svc.machine = None;
         }

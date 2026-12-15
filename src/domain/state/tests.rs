@@ -5,8 +5,8 @@
 use super::placement::{machine_satisfies, validate_spec, waiting_reason};
 use super::*;
 use crate::domain::{
-    InstancePhase, InstanceReport, LabelConstraint, MachineRecord, RoutingPeer, Service,
-    ServiceSpec,
+    InstancePhase, InstanceReport, LabelConstraint, MachinePort, MachineRecord, PortBind,
+    PortProtocol, RoutingPeer, Service, ServiceSpec,
 };
 use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime};
@@ -17,6 +17,7 @@ fn sample_state() -> DesiredState {
         "web".to_string(),
         Service {
             spec: ServiceSpec {
+                ports: Vec::new(),
                 name: "web".into(),
                 image: "nginx:alpine".into(),
                 command: Some(vec!["nginx".into(), "-g".into(), "daemon off;".into()]),
@@ -66,6 +67,7 @@ async fn missing_file_is_an_empty_cluster() {
 #[test]
 fn validation_rejects_bad_names_and_images() {
     let mut spec = ServiceSpec {
+        ports: Vec::new(),
         name: "web-1".into(),
         image: "nginx:alpine".into(),
         command: None,
@@ -102,6 +104,7 @@ fn machine(name: &str, labels: &[(&str, &str)]) -> MachineRecord {
 
 fn spec(name: &str) -> ServiceSpec {
     ServiceSpec {
+        ports: Vec::new(),
         name: name.into(),
         image: "nginx:alpine".into(),
         command: None,
@@ -167,6 +170,7 @@ fn least_loaded_qualifying_machine_wins() {
         "g2".into(),
         Service {
             spec: ServiceSpec {
+                ports: Vec::new(),
                 constraints: gpu.constraints.clone(),
                 ..spec("g2")
             },
@@ -231,7 +235,7 @@ fn unplaceable_service_waits_with_a_reason() {
     place_unassigned_services(&mut state);
     assert_eq!(state.services["g"].machine, None);
     assert_eq!(
-        waiting_reason(&gpu, &state.machines),
+        waiting_reason(&gpu, &state),
         "no Machine with label gpu=true"
     );
 
@@ -251,7 +255,7 @@ fn waiting_reasons_name_the_missing_machine_or_label() {
         ..spec("x")
     };
     assert_eq!(
-        waiting_reason(&missing_machine, &state.machines),
+        waiting_reason(&missing_machine, &state),
         "no Machine named m9"
     );
 
@@ -266,7 +270,7 @@ fn waiting_reasons_name_the_missing_machine_or_label() {
     };
     m1.labels.clear();
     assert_eq!(
-        waiting_reason(&lacks_label, &state.machines),
+        waiting_reason(&lacks_label, &state),
         "Machine m1 does not have label gpu=true"
     );
 }
@@ -581,5 +585,235 @@ fn routing_peers_list_every_other_machine_that_has_reported_an_ip() {
                 lan_ip: "192.168.1.11".into(),
             },
         ]
+    );
+}
+
+// ---- Machine ports (PRD 0002) ---------------------------------------------
+
+fn port(number: u16) -> MachinePort {
+    MachinePort {
+        port: number,
+        protocol: PortProtocol::Tcp,
+        bind: PortBind::Any,
+    }
+}
+
+fn with_ports(mut spec: ServiceSpec, ports: Vec<MachinePort>) -> ServiceSpec {
+    spec.ports = ports;
+    spec
+}
+
+#[test]
+fn machine_ports_must_be_usable_and_declared_once() {
+    assert!(validate_spec(&with_ports(spec("a"), vec![port(3425)])).is_ok());
+
+    let zero = with_ports(spec("a"), vec![port(0)]);
+    assert!(
+        validate_spec(&zero)
+            .unwrap_err()
+            .contains("between 1 and 65535")
+    );
+
+    let twice = with_ports(spec("a"), vec![port(3425), port(3425)]);
+    assert!(
+        validate_spec(&twice)
+            .unwrap_err()
+            .contains("declared twice")
+    );
+
+    // One number, two protocols, is two Machine ports, not a duplicate.
+    let both = with_ports(
+        spec("a"),
+        vec![
+            port(3425),
+            MachinePort {
+                protocol: PortProtocol::Udp,
+                ..port(3425)
+            },
+        ],
+    );
+    assert!(validate_spec(&both).is_ok());
+}
+
+#[test]
+fn a_machine_port_keeps_a_service_off_the_machine_that_claims_it() {
+    let mut state = state_with_machines(&["m1", "m2"]);
+    state.services.insert(
+        "a".into(),
+        Service {
+            spec: with_ports(
+                ServiceSpec {
+                    on: Some("m1".into()),
+                    ..spec("a")
+                },
+                vec![port(3425)],
+            ),
+            machine: Some("m1".into()),
+        },
+    );
+    state.services.insert(
+        "b".into(),
+        Service {
+            spec: with_ports(spec("b"), vec![port(3425)]),
+            machine: None,
+        },
+    );
+    place_unassigned_services(&mut state);
+    // m1 already answers on 3425/tcp, so b lands on m2 instead.
+    assert_eq!(state.services["b"].machine.as_deref(), Some("m2"));
+}
+
+#[test]
+fn a_service_waiting_for_a_machine_port_says_which_one() {
+    let mut state = state_with_machines(&["m1"]);
+    state.services.insert(
+        "a".into(),
+        Service {
+            spec: with_ports(spec("a"), vec![port(3425)]),
+            machine: Some("m1".into()),
+        },
+    );
+    state.services.insert(
+        "b".into(),
+        Service {
+            spec: with_ports(spec("b"), vec![port(3425)]),
+            machine: None,
+        },
+    );
+    place_unassigned_services(&mut state);
+    assert_eq!(state.services["b"].machine, None);
+    let reason = waiting_reason(&state.services["b"].spec, &state);
+    assert!(reason.contains("3425"), "{reason}");
+    assert!(reason.contains('a'), "{reason}");
+}
+
+#[test]
+fn tcp_and_udp_on_one_number_do_not_conflict() {
+    let mut state = state_with_machines(&["m1"]);
+    state.services.insert(
+        "a".into(),
+        Service {
+            spec: with_ports(spec("a"), vec![port(3425)]),
+            machine: Some("m1".into()),
+        },
+    );
+    state.services.insert(
+        "b".into(),
+        Service {
+            spec: with_ports(
+                spec("b"),
+                vec![MachinePort {
+                    protocol: PortProtocol::Udp,
+                    ..port(3425)
+                }],
+            ),
+            machine: None,
+        },
+    );
+    place_unassigned_services(&mut state);
+    assert_eq!(state.services["b"].machine.as_deref(), Some("m1"));
+}
+
+#[test]
+fn a_pinned_machine_port_conflict_is_rejected_at_submission() {
+    let mut state = state_with_machines(&["m1"]);
+    state.services.insert(
+        "a".into(),
+        Service {
+            spec: with_ports(spec("a"), vec![port(3425)]),
+            machine: Some("m1".into()),
+        },
+    );
+    let pinned = with_ports(
+        ServiceSpec {
+            on: Some("m1".into()),
+            ..spec("b")
+        },
+        vec![port(3425)],
+    );
+    let err = state.create_service(pinned).unwrap_err();
+    assert!(
+        err.contains("3425") && err.contains("already a Machine port of 'a'"),
+        "{err}"
+    );
+
+    // Nothing was inserted by the rejected submission.
+    assert!(!state.services.contains_key("b"));
+}
+
+#[test]
+fn updating_a_service_into_a_claimed_port_moves_it_off_that_machine() {
+    let mut state = state_with_machines(&["m1", "m2"]);
+    state.services.insert(
+        "a".into(),
+        Service {
+            spec: with_ports(
+                ServiceSpec {
+                    on: Some("m1".into()),
+                    ..spec("a")
+                },
+                vec![port(3425)],
+            ),
+            machine: Some("m1".into()),
+        },
+    );
+    state.services.insert(
+        "b".into(),
+        Service {
+            spec: spec("b"),
+            machine: Some("m1".into()),
+        },
+    );
+    // b now claims the port a already has on m1: b's assignment is cleared and
+    // placement puts it on the other Machine.
+    state
+        .update_service("b", with_ports(spec("b"), vec![port(3425)]))
+        .unwrap();
+    assert_eq!(state.services["b"].machine, None);
+    place_unassigned_services(&mut state);
+    assert_eq!(state.services["b"].machine.as_deref(), Some("m2"));
+}
+
+#[test]
+fn a_machine_port_does_not_pin_its_service() {
+    // A Service with a Machine port is placed by the normal rules, and moves
+    // when its Machine does: declaring a port costs no failover.
+    let mut state = state_with_machines(&["m1", "m2"]);
+    state.services.insert(
+        "a".into(),
+        Service {
+            spec: with_ports(spec("a"), vec![port(3425)]),
+            machine: None,
+        },
+    );
+    place_unassigned_services(&mut state);
+    assert_eq!(state.services["a"].machine.as_deref(), Some("m1"));
+
+    // Its Machine goes away: clearing the assignment is enough to place it on
+    // the surviving one, port and all.
+    state.services.get_mut("a").unwrap().machine = None;
+    state.machines.remove("m1");
+    place_unassigned_services(&mut state);
+    assert_eq!(state.services["a"].machine.as_deref(), Some("m2"));
+}
+
+#[test]
+fn machine_port_labels_read_as_the_operator_writes_them() {
+    assert_eq!(port(3425).label(), "3425");
+    assert_eq!(
+        MachinePort {
+            protocol: PortProtocol::Udp,
+            ..port(3425)
+        }
+        .label(),
+        "3425/udp"
+    );
+    assert_eq!(
+        MachinePort {
+            bind: PortBind::Loopback,
+            ..port(3430)
+        }
+        .label(),
+        "127.0.0.1:3430"
     );
 }

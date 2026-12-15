@@ -59,6 +59,7 @@ mod tests {
 
     fn spec(name: &str, image: &str) -> ServiceSpec {
         ServiceSpec {
+            ports: Vec::new(),
             name: name.to_string(),
             image: image.to_string(),
             command: None,

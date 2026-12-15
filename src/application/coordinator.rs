@@ -20,7 +20,9 @@
 
 use super::keeper::{HeartbeatRequest, HeartbeatResponse, JoinRequest};
 use crate::domain::{self, DesiredState, LabelChangeError, ObservedState, ServiceStatus};
-use crate::domain::{DnsEntry, InstanceReport, LabelConstraint, RoutingPeer, ServiceSpec};
+use crate::domain::{
+    DnsEntry, InstanceReport, LabelConstraint, MachinePort, RoutingPeer, ServiceSpec,
+};
 use anyhow::Result;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -239,6 +241,7 @@ impl CoordinatorAppService {
             env: spec.env.clone(),
             on: spec.on.clone(),
             constraints: spec.constraints.clone(),
+            ports: spec.ports.clone(),
             machine: desired.services[name].machine.clone(),
             state,
             restarts,
@@ -259,6 +262,9 @@ pub struct ServiceView {
     pub env: BTreeMap<String, String>,
     pub on: Option<String>,
     pub constraints: Vec<LabelConstraint>,
+    /// Machine ports: ports on the Machine running the Service, forwarded to
+    /// its Instance (PRD 0002).
+    pub ports: Vec<MachinePort>,
     /// The Machine this Service is assigned to.
     pub machine: Option<String>,
     pub state: ServiceStateView,

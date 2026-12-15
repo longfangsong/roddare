@@ -12,6 +12,7 @@
 //! the dependency surface small, and every operation is observable with
 //! standard tools when something goes wrong on an operator's Machine.
 
+use crate::domain::{MachinePort, PortBind};
 use anyhow::{Context, Result, bail};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -92,6 +93,46 @@ pub fn ensure_bridge(subnet_index: u8) -> Result<()> {
     // have picked, so strict mode drops the return packets (ADR 0006).
     std::fs::write("/proc/sys/net/ipv4/conf/all/rp_filter", "2")
         .context("setting rp_filter to loose mode")?;
+    // Lets a packet whose destination is the Machine's own loopback (the reply
+    // to a Machine port bound to 127.0.0.1) arrive on the bridge instead of
+    // being dropped as a martian. Best-effort: the bridge may not be up yet on
+    // an unusual host, and nothing else here depends on it.
+    let _ = std::fs::write(
+        format!("/proc/sys/net/ipv4/conf/{BRIDGE_NAME}/route_localnet"),
+        "1",
+    );
+    ensure_loopback_nat()?;
+    Ok(())
+}
+
+/// Let a connection the Machine itself makes to a Machine port work: the
+/// packet leaves with the Machine's loopback as its source, which an Instance
+/// would drop as a martian arriving on its `eth0`. Masquerading such packets to
+/// the bridge gateway is what Docker does for `-p 127.0.0.1:…`. Idempotent, and
+/// harmless when no Machine port exists.
+fn ensure_loopback_nat() -> Result<()> {
+    let rule = [
+        "-s",
+        "127.0.0.0/8",
+        "!",
+        "-d",
+        "127.0.0.0/8",
+        "-j",
+        "MASQUERADE",
+    ];
+    let present = Command::new("iptables")
+        .args(["-t", "nat", "-C", "POSTROUTING"])
+        .args(rule)
+        .status()
+        .is_ok_and(|s| s.success());
+    if present {
+        return Ok(());
+    }
+    Command::new("iptables")
+        .args(["-t", "nat", "-A", "POSTROUTING"])
+        .args(rule)
+        .status()
+        .context("masquerading loopback-sourced traffic to Instances")?;
     Ok(())
 }
 
@@ -202,6 +243,101 @@ pub fn ensure_dns_reachable(subnet_index: u8) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Forward one Service's Machine ports to its Instance (PRD 0002): DNAT rules
+/// in the Machine's `nat` table, so a client outside the cluster reaches the
+/// Instance at the Machine's address and the Service's own port.
+///
+/// Idempotent: a rule already present is left alone, so this costs one
+/// `iptables -C` per rule and no changes once the port is open.
+///
+/// A port bound to `Any` answers on every address of the Machine (its LAN
+/// address and its loopback), so it needs the `OUTPUT` chain as well as
+/// `PREROUTING` — a connection the Machine itself makes never traverses
+/// `PREROUTING`. A port bound to `Loopback` gets only the `OUTPUT` rule, which
+/// is what keeps the LAN out.
+pub fn ensure_machine_ports(service: &str, instance_ip: &str, ports: &[MachinePort]) -> Result<()> {
+    for port in ports {
+        for rule in machine_port_rules(service, instance_ip, port) {
+            let present = Command::new("iptables")
+                .args(["-t", "nat", "-C"])
+                .args(&rule)
+                .status()
+                .is_ok_and(|s| s.success());
+            if present {
+                continue;
+            }
+            let out = Command::new("iptables")
+                .args(["-t", "nat", "-A"])
+                .args(&rule)
+                .output()
+                .context("spawning iptables for a Machine port")?;
+            if !out.status.success() {
+                bail!(
+                    "opening Machine port {port} of '{service}' failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Close one Service's Machine ports: the exact rules
+/// [`ensure_machine_ports`] added, so nothing else on the Machine is touched.
+/// Best-effort — a rule that is already gone is not an error.
+pub fn remove_machine_ports(service: &str, instance_ip: &str, ports: &[MachinePort]) {
+    for port in ports {
+        for rule in machine_port_rules(service, instance_ip, port) {
+            let _ = Command::new("iptables")
+                .args(["-t", "nat", "-D"])
+                .args(&rule)
+                .status();
+        }
+    }
+}
+
+/// The `nat` rules behind one Machine port, each a full rule spec after the
+/// chain (so `-A` adds it and `-D` removes exactly it). The comment tags the
+/// rule as roddare's, which is what an operator sees in `iptables -t nat -S`.
+fn machine_port_rules(service: &str, instance_ip: &str, port: &MachinePort) -> Vec<Vec<String>> {
+    let destination = format!("{instance_ip}:{}", port.port);
+    let number = port.port.to_string();
+    let protocol = port.protocol.as_str();
+    let tag = format!("roddare-{service}-{protocol}-{number}");
+    let to_destination = ["-j", "DNAT", "--to-destination", destination.as_str()];
+    let comment = ["-m", "comment", "--comment", tag.as_str()];
+    let port_match = ["-p", protocol, "--dport", number.as_str()];
+
+    let mut rules = Vec::new();
+    match port.bind {
+        PortBind::Any => {
+            for chain in ["PREROUTING", "OUTPUT"] {
+                let mut rule: Vec<String> = vec![chain.to_string()];
+                rule.extend(port_match.iter().map(|s| s.to_string()));
+                rule.extend(
+                    ["-m", "addrtype", "--dst-type", "LOCAL"]
+                        .iter()
+                        .map(|s| s.to_string()),
+                );
+                rule.extend(comment.iter().map(|s| s.to_string()));
+                rule.extend(to_destination.iter().map(|s| s.to_string()));
+                rules.push(rule);
+            }
+        }
+        PortBind::Loopback => {
+            // `-d 127.0.0.1` is the whole point: traffic from the LAN arrives
+            // with the Machine's LAN address as its destination and is left alone.
+            let mut rule: Vec<String> = vec!["OUTPUT".to_string()];
+            rule.extend(port_match.iter().map(|s| s.to_string()));
+            rule.extend(["-d", "127.0.0.1"].iter().map(|s| s.to_string()));
+            rule.extend(comment.iter().map(|s| s.to_string()));
+            rule.extend(to_destination.iter().map(|s| s.to_string()));
+            rules.push(rule);
+        }
+    }
+    rules
 }
 
 /// Allocate a network namespace and bridge address for one Instance, wiring up
@@ -423,6 +559,49 @@ fn run_ip(args: &[&str]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::PortProtocol;
+
+    fn rules(port: MachinePort) -> Vec<String> {
+        machine_port_rules("web", "10.1.0.2", &port)
+            .into_iter()
+            .map(|r| r.join(" "))
+            .collect()
+    }
+
+    #[test]
+    fn an_any_bound_machine_port_is_forwarded_for_remote_and_local_clients() {
+        let got = rules(MachinePort {
+            port: 3425,
+            protocol: PortProtocol::Tcp,
+            bind: PortBind::Any,
+        });
+        // PREROUTING catches clients on the LAN; a connection the Machine
+        // itself makes never traverses PREROUTING, so OUTPUT is needed too.
+        assert_eq!(got.len(), 2);
+        assert_eq!(
+            got[0],
+            "PREROUTING -p tcp --dport 3425 -m addrtype --dst-type LOCAL \
+             -m comment --comment roddare-web-tcp-3425 -j DNAT --to-destination 10.1.0.2:3425"
+        );
+        assert!(got[1].starts_with("OUTPUT -p tcp --dport 3425 -m addrtype --dst-type LOCAL"));
+        assert!(got[1].ends_with("-j DNAT --to-destination 10.1.0.2:3425"));
+    }
+
+    #[test]
+    fn a_loopback_bound_machine_port_only_answers_the_machine_itself() {
+        let got = rules(MachinePort {
+            port: 3430,
+            protocol: PortProtocol::Udp,
+            bind: PortBind::Loopback,
+        });
+        assert_eq!(
+            got,
+            vec![
+                "OUTPUT -p udp --dport 3430 -d 127.0.0.1 -m comment --comment roddare-web-udp-3430 \
+                 -j DNAT --to-destination 10.1.0.2:3430"
+            ]
+        );
+    }
 
     #[test]
     fn interface_names_fit_the_kernel_limit_for_long_service_names() {

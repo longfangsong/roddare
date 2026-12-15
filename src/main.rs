@@ -11,7 +11,7 @@ mod infra;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use domain::{LabelConstraint, ServiceSpec};
+use domain::{LabelConstraint, MachinePort, PortBind, PortProtocol, ServiceSpec};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -173,6 +173,11 @@ enum ServiceCmd {
         /// Placement constraint: label equality (k=v), repeatable.
         #[arg(long = "constraint")]
         constraints: Vec<String>,
+        /// Machine port to open on the Machine running the Service:
+        /// PORT[/tcp|udp], or 127.0.0.1:PORT[/proto] for the Machine alone.
+        /// Repeatable.
+        #[arg(long = "port")]
+        ports: Vec<String>,
         /// Command for the container, after `--`.
         #[arg(last = true, allow_hyphen_values = true)]
         command: Vec<String>,
@@ -240,6 +245,7 @@ async fn main() -> Result<()> {
                 env,
                 on,
                 constraints,
+                ports,
                 command,
             } => {
                 let spec = ServiceSpec {
@@ -253,6 +259,7 @@ async fn main() -> Result<()> {
                     env: parse_key_values(&env)?,
                     on,
                     constraints: parse_constraints(&constraints)?,
+                    ports: parse_machine_ports(&ports)?,
                 };
                 client::service_run(&cli.coordinator, &spec).await
             }
@@ -436,6 +443,37 @@ fn parse_key_values(items: &[String]) -> Result<BTreeMap<String, String>> {
     Ok(map)
 }
 
+/// Parse `--port` items: `PORT[/tcp|udp]`, optionally prefixed with the
+/// Machine's loopback address (`127.0.0.1:PORT[/proto]`) to keep the port on
+/// the Machine itself. The number is the Service's own port (PRD 0002).
+fn parse_machine_ports(items: &[String]) -> Result<Vec<MachinePort>> {
+    let mut ports = Vec::new();
+    for item in items {
+        let (rest, protocol) = match item.rsplit_once('/') {
+            Some((rest, "tcp")) => (rest, PortProtocol::Tcp),
+            Some((rest, "udp")) => (rest, PortProtocol::Udp),
+            Some((_, other)) => bail!("unknown protocol {other:?} in port {item:?}"),
+            None => (item.as_str(), PortProtocol::Tcp),
+        };
+        let (bind, number) = match rest.split_once(':') {
+            Some(("127.0.0.1", number)) => (PortBind::Loopback, number),
+            Some((addr, _)) => bail!(
+                "port {item:?}: bind address {addr:?} is not supported; use 127.0.0.1 (the Machine alone) or omit it"
+            ),
+            None => (PortBind::Any, rest),
+        };
+        let port: u16 = number
+            .parse()
+            .with_context(|| format!("port number in {item:?}"))?;
+        ports.push(MachinePort {
+            port,
+            protocol,
+            bind,
+        });
+    }
+    Ok(ports)
+}
+
 fn parse_constraints(items: &[String]) -> Result<Vec<LabelConstraint>> {
     items
         .iter()
@@ -493,6 +531,48 @@ mod tests {
         assert_eq!(remove, vec!["disk".to_string()]);
         assert!(parse_label_changes(&items[2..3]).is_err());
         assert!(parse_label_changes(&items[3..]).is_err());
+    }
+
+    #[test]
+    fn machine_ports_parse_from_the_command_line() {
+        let parsed = parse_machine_ports(&[
+            "3425".to_string(),
+            "3425/udp".to_string(),
+            "127.0.0.1:3430".to_string(),
+            "127.0.0.1:3430/udp".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(
+            parsed,
+            vec![
+                MachinePort {
+                    port: 3425,
+                    protocol: PortProtocol::Tcp,
+                    bind: PortBind::Any
+                },
+                MachinePort {
+                    port: 3425,
+                    protocol: PortProtocol::Udp,
+                    bind: PortBind::Any
+                },
+                MachinePort {
+                    port: 3430,
+                    protocol: PortProtocol::Tcp,
+                    bind: PortBind::Loopback
+                },
+                MachinePort {
+                    port: 3430,
+                    protocol: PortProtocol::Udp,
+                    bind: PortBind::Loopback
+                },
+            ]
+        );
+        for bad in ["192.168.1.20:3425", "3425/sctp", "http", "70000"] {
+            assert!(
+                parse_machine_ports(&[bad.to_string()]).is_err(),
+                "{bad} should be rejected"
+            );
+        }
     }
 
     #[test]
