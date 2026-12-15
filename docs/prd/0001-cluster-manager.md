@@ -24,7 +24,7 @@ roddare is a cluster manager with a deliberately small vocabulary. The operator 
 - A **Service** or **Task** is either container-based (**Container Service**) or a command run directly on the **Machine** (**Native Service**), so macOS-native software is managed the same way as containers.
 - The cluster picks the **Machine**, guided by **Labels**, **Placement constraints** and optional resource declarations, and moves non-pinned **Services** off a failed **Machine** on a best-effort basis.
 - Data is a named **Volume** on one **Machine**. Whatever uses it is bound to that **Machine**; data never moves.
-- **Services** reach each other by name across **Machines**. Reaching a **Service** from outside the cluster is the operator's concern, typically a proxy they deploy as an ordinary **Service**.
+- **Services** reach each other by name across **Machines**.
 - The **Desired state** lives in the cluster and can be changed through four equally capable entry points: **Stack** files, one-line commands, a web interface, and a programmatic interface. It can be exported as a file at any time.
 - Setting up is one command for the first **Machine** and one command for each additional **Machine**.
 
@@ -106,52 +106,50 @@ roddare is a cluster manager with a deliberately small vocabulary. The operator 
 54. As a **Service** author, I want to reach another **Service** by its name regardless of which **Machine** it runs on, so that configuration does not contain machine addresses.
 55. As a **Service** author, I want that name to keep working after the other **Service** moves to a different **Machine**, so that failover is invisible to callers.
 56. As an operator, I want every **Service** to be able to reach every other **Service**, so that there is no network policy to configure.
-57. As an operator, I want a **Service** to declare a **Machine port** on the **Machine** that runs it, so that a client outside the cluster reaches it without knowing its bridge address. Whether that port fronts the **Service** itself or a proxy **Service** in front of others is my configuration. *Struck out 2026-12-13 (a proxy deployed as a Service was to be the whole answer); restored 2026-12-16, narrower: the proxy needs a port on its Machine too, so publishing is roddare's job — on the **Service**'s own **Machine**, not on every **Machine**.*
-58. As an operator, I want two **Services** on the same **Machine** claiming the same **Machine port** to be rejected, so that a conflict surfaces instead of one silently taking the other's traffic. *Restored with story 57.*
 
 ### Secrets
 
-59. As an operator, I want to store a **Secret** separately from **Service** declarations and reference it by name, so that my **Stack** files are safe to commit.
-60. As an operator, I want a **Secret**'s value to be impossible to read back through any entry point, so that an unlocked browser or leaked **Access key** does not expose passwords directly.
-61. As an operator, I want to replace a **Secret**'s value and have the **Services** that reference it restarted automatically, so that rotation takes one step.
-62. As an operator, I want to list **Secrets** by name with the **Services** and **Tasks** that reference them, so that I know what a rotation affects.
-63. As an operator, I want a **Service** that references a missing **Secret** to wait with a clear reason, so that the mistake is obvious.
+57. As an operator, I want to store a **Secret** separately from **Service** declarations and reference it by name, so that my **Stack** files are safe to commit.
+58. As an operator, I want a **Secret**'s value to be impossible to read back through any entry point, so that an unlocked browser or leaked **Access key** does not expose passwords directly.
+59. As an operator, I want to replace a **Secret**'s value and have the **Services** that reference it restarted automatically, so that rotation takes one step.
+60. As an operator, I want to list **Secrets** by name with the **Services** and **Tasks** that reference them, so that I know what a rotation affects.
+61. As an operator, I want a **Service** that references a missing **Secret** to wait with a clear reason, so that the mistake is obvious.
 
 ### Tasks
 
-64. As an operator, I want to declare a **Task** that runs to completion and is not restarted on success, so that jobs are not treated as crashed services.
-65. As an operator, I want a **Task** to be container-based or native, with the same **Placement constraints**, **Secrets**, **Volumes** and **Stack** membership as a **Service**, so that there is nothing new to learn.
-66. As an operator, I want to start a **Task** by hand, so that I can run a job on demand.
-67. As an operator, I want to give a **Task** a schedule, so that it runs periodically without me.
-68. As an operator, I want a scheduled start skipped while the previous **Run** is still going, so that **Runs** never overlap.
-69. As an operator, I want a scheduled start that could not happen on time to be skipped rather than made up later, so that a recovery does not trigger a burst of stale jobs.
-70. As an operator, I want a failed **Run** left as failed by default, so that non-idempotent jobs are not repeated blindly.
-71. As an operator, I want to declare a retry count for a **Task**, so that flaky jobs can recover by themselves.
-72. As an operator, I want a **Run** interrupted by a **Machine** failure to count as a failed **Run**, so that the outcome is never ambiguous.
-73. As an operator, I want the outcome, start and end times and logs of each **Task**'s most recent **Runs** kept, so that I can investigate a failure I discover days later.
+62. As an operator, I want to declare a **Task** that runs to completion and is not restarted on success, so that jobs are not treated as crashed services.
+63. As an operator, I want a **Task** to be container-based or native, with the same **Placement constraints**, **Secrets**, **Volumes** and **Stack** membership as a **Service**, so that there is nothing new to learn.
+64. As an operator, I want to start a **Task** by hand, so that I can run a job on demand.
+65. As an operator, I want to give a **Task** a schedule, so that it runs periodically without me.
+66. As an operator, I want a scheduled start skipped while the previous **Run** is still going, so that **Runs** never overlap.
+67. As an operator, I want a scheduled start that could not happen on time to be skipped rather than made up later, so that a recovery does not trigger a burst of stale jobs.
+68. As an operator, I want a failed **Run** left as failed by default, so that non-idempotent jobs are not repeated blindly.
+69. As an operator, I want to declare a retry count for a **Task**, so that flaky jobs can recover by themselves.
+70. As an operator, I want a **Run** interrupted by a **Machine** failure to count as a failed **Run**, so that the outcome is never ambiguous.
+71. As an operator, I want the outcome, start and end times and logs of each **Task**'s most recent **Runs** kept, so that I can investigate a failure I discover days later.
 
 ### Observing and operating
 
-74. As an operator, I want to see the status of every **Service**, **Task** and **Machine** from one place, so that I never have to log in to individual **Machines**.
-75. As an operator, I want to read a **Service**'s logs without knowing which **Machine** it runs on, so that location stays the cluster's concern.
-76. As an operator, I want the logs of the previous **Instance** as well as the current one, so that I can see why something crashed and restarted.
-77. As an operator, I want logs capped by size, so that they never fill a **Machine**'s disk.
-78. As an operator, I want to run a command inside a running **Instance** without knowing its **Machine**, so that I can debug in place.
-79. As an operator, I want an **Event** history of what the cluster did and observed (restarts, moves, failed **Runs**, **Machines** lost and returned), so that self-healing does not hide recurring problems.
-80. As an operator, I want each **Event** caused by an operator action to name the **Access key** used, so that I can tell who or what changed something.
-81. As an operator, I want to upgrade roddare itself without any running **Instance** being restarted, so that I am never reluctant to upgrade.
+72. As an operator, I want to see the status of every **Service**, **Task** and **Machine** from one place, so that I never have to log in to individual **Machines**.
+73. As an operator, I want to read a **Service**'s logs without knowing which **Machine** it runs on, so that location stays the cluster's concern.
+74. As an operator, I want the logs of the previous **Instance** as well as the current one, so that I can see why something crashed and restarted.
+75. As an operator, I want logs capped by size, so that they never fill a **Machine**'s disk.
+76. As an operator, I want to run a command inside a running **Instance** without knowing its **Machine**, so that I can debug in place.
+77. As an operator, I want an **Event** history of what the cluster did and observed (restarts, moves, failed **Runs**, **Machines** lost and returned), so that self-healing does not hide recurring problems.
+78. As an operator, I want each **Event** caused by an operator action to name the **Access key** used, so that I can tell who or what changed something.
+79. As an operator, I want to upgrade roddare itself without any running **Instance** being restarted, so that I am never reluctant to upgrade.
 
 ### Entry points and access
 
-82. As an operator, I want a command-line tool that runs on Linux and macOS, so that I can operate the cluster from my own computer.
-83. As an operator, I want a web interface that can do everything the command line can, so that I can choose whichever is convenient.
-84. As an integrator, I want a documented, stable programmatic interface with the same capabilities, so that scripts, CI and my own **Services** can operate the cluster.
-85. As an integrator, I want to read **Events** through the programmatic interface, so that I can build my own notifications.
-86. As an operator, I want every entry point to require an **Access key** and all communication to be encrypted, so that another device on the network cannot take over the cluster.
-87. As an operator, I want joining a **Machine** to require proof of authorization, so that an unknown machine cannot attach itself.
-88. As an operator, I want to create multiple named **Access keys**, one per person or automated system, so that access is attributable.
-89. As an operator, I want to revoke one **Access key** without affecting the others, so that a lost laptop or leaked CI credential is a small incident.
-90. As an operator, I want every **Access key** to grant the same full power, so that there is no permission model to maintain.
+80. As an operator, I want a command-line tool that runs on Linux and macOS, so that I can operate the cluster from my own computer.
+81. As an operator, I want a web interface that can do everything the command line can, so that I can choose whichever is convenient.
+82. As an integrator, I want a documented, stable programmatic interface with the same capabilities, so that scripts, CI and my own **Services** can operate the cluster.
+83. As an integrator, I want to read **Events** through the programmatic interface, so that I can build my own notifications.
+84. As an operator, I want every entry point to require an **Access key** and all communication to be encrypted, so that another device on the network cannot take over the cluster.
+85. As an operator, I want joining a **Machine** to require proof of authorization, so that an unknown machine cannot attach itself.
+86. As an operator, I want to create multiple named **Access keys**, one per person or automated system, so that access is attributable.
+87. As an operator, I want to revoke one **Access key** without affecting the others, so that a lost laptop or leaked CI credential is a small incident.
+88. As an operator, I want every **Access key** to grant the same full power, so that there is no permission model to maintain.
 
 ## Testing Plans
 
