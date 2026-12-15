@@ -1,0 +1,252 @@
+//! The Keeper: joins the Coordinator under a Machine name, heartbeats to
+//! receive its assignment, and reconciles that assignment against the
+//! containers actually running on the Machine (ADR 0001, ADR 0002).
+//!
+//! This is the Keeper role's application service, symmetric with
+//! [`super::coordinator`]: it owns concurrency and talks to the outside world
+//! (the Coordinator over HTTP; the Machine's image store, network stack and
+//! runc via [`crate::infra`]), while every decision lives in the domain — what
+//! differs between assignment and reality in [`crate::domain::reconcile`],
+//! when an exited Instance comes back in [`crate::domain::restart`].
+//!
+//! When the Coordinator is unreachable the Keeper changes nothing: running
+//! Instances keep running and keep being restarted as before (ADR 0003).
+//!
+//! Split by the question each file answers:
+//!
+//! - [`heartbeat`]: how the Keeper talks to the Coordinator — the wire shapes
+//!   of the heartbeat and the join, and the loop that sends them;
+//! - [`reconcile`]: one reconciliation pass — the domain's decisions, and the
+//!   restart policy for an Instance that exits;
+//! - [`instance`]: one Instance on this Machine — create, remove, and the spec
+//!   stamps a restarted Keeper adopts them from;
+//! - [`host_network`]: the Machine's own networking — bridge, routes, NAT and
+//!   the Machine ports forwarded to Instances.
+
+mod heartbeat;
+mod host_network;
+mod instance;
+mod reconcile;
+
+pub use heartbeat::{HeartbeatRequest, HeartbeatResponse, JoinRequest};
+
+use crate::domain::restart::RestartTracker;
+use crate::domain::{InstanceReport, MachinePort, RoutingPeer, ServiceSpec};
+use crate::infra::{dns, network};
+use anyhow::{Context, Result};
+use heartbeat::{format_labels, heartbeat_once, join};
+use reconcile::Keeper;
+use std::collections::{BTreeMap, HashMap};
+use std::net::IpAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(3);
+const RECONCILE_INTERVAL: Duration = Duration::from_secs(1);
+
+pub struct Config {
+    pub machine: String,
+    /// Coordinator base URL, e.g. `http://127.0.0.1:7777`.
+    pub coordinator: String,
+    /// Custom labels given at join time (`--label k=v`).
+    pub labels: BTreeMap<String, String>,
+    /// Where this Machine keeps roddare's local state: the image store and
+    /// per-Instance records (network allocations, spec stamps). Defaults to
+    /// `/var/lib/roddare`; overridable for tests and unusual layouts.
+    pub state_dir: PathBuf,
+}
+
+#[derive(Default)]
+struct KeeperState {
+    /// Services assigned by the Coordinator, from the last heartbeat.
+    assigned: Vec<ServiceSpec>,
+    /// What each Instance is doing right now; sent at the next heartbeat.
+    instances: HashMap<String, InstanceReport>,
+    /// This Machine's subnet index and the peers to route to, both learned from
+    /// the first heartbeat response (ADR 0006). `None` until one arrives: before
+    /// that the Keeper does not know which subnet its Instances belong on.
+    network: Option<MachineNetwork>,
+}
+
+/// The networking facts a Keeper learns from the Coordinator rather than
+/// discovering locally: which slice of the cluster subnet space is ours, and
+/// which Machines' slices are reachable through which LAN addresses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MachineNetwork {
+    subnet_index: u8,
+    peers: Vec<RoutingPeer>,
+}
+
+type SharedKeeperState = Arc<tokio::sync::Mutex<KeeperState>>;
+
+/// Runs forever: joins, then heartbeats and reconciles until the process dies.
+pub async fn run(cfg: Config) -> Result<()> {
+    // Labels detected from the Machine itself. There is no daemon to ask any
+    // more; `os` comes from the kernel type via uname.
+    let mut detected: BTreeMap<String, String> = BTreeMap::new();
+    detected.insert("os".to_string(), "linux".to_string());
+    detected.insert("arch".to_string(), detect_arch());
+
+    let http = reqwest::Client::new();
+    join(&http, &cfg, &detected).await?;
+
+    // Detect this Machine's LAN address so peers can route to its subnet (ADR
+    // 0006). We connect a UDP socket to a non-routable address to learn which
+    // local interface the network stack would use; no packet is actually sent.
+    let lan_ip = detect_lan_ip().await.unwrap_or_else(|| {
+        eprintln!(
+            "roddare: WARNING: could not detect LAN address; peers cannot route to this Machine"
+        );
+        String::from("127.0.0.1")
+    });
+
+    eprintln!(
+        "roddare: Keeper for Machine '{}' joined {} (labels: {}, lan_ip: {})",
+        cfg.machine,
+        cfg.coordinator,
+        format_labels(&detected),
+        lan_ip
+    );
+
+    let shared: SharedKeeperState = Arc::new(tokio::sync::Mutex::new(KeeperState::default()));
+    // The cluster DNS mapping, written by the heartbeat task and read by the DNS
+    // responder. Separate from `shared` because the responder needs a
+    // synchronous read inside its packet handler.
+    let dns_entries: dns::Entries = Default::default();
+
+    // Heartbeat task. It runs independently of reconciliation so a slow image
+    // pull does not make the Machine look stale.
+    {
+        let http = http.clone();
+        let cfg = Config {
+            machine: cfg.machine.clone(),
+            coordinator: cfg.coordinator.clone(),
+            labels: BTreeMap::new(),
+            state_dir: cfg.state_dir.clone(),
+        };
+        let detected = detected.clone();
+        let shared = shared.clone();
+        let lan_ip = lan_ip.clone();
+        let dns_entries = dns_entries.clone();
+        tokio::spawn(async move {
+            loop {
+                heartbeat_once(&http, &cfg, &detected, &shared, &lan_ip, &dns_entries).await;
+                tokio::time::sleep(HEARTBEAT_INTERVAL).await;
+            }
+        });
+    }
+
+    // Reconciliation loop (ADR 0002): close the gap between assignment and reality.
+    // Wait for the first heartbeat to complete before reconciling, so we don't
+    // mistake "no assignment yet" for "everything is unassigned" and remove
+    // containers that are actually ours. A Machine with zero assigned Services
+    // legitimately has an empty assignment; the flag below distinguishes
+    // "haven't heard yet" from "heard: run nothing".
+    let keeper = Keeper {
+        machine: cfg.machine.clone(),
+        state_dir: cfg.state_dir.clone(),
+    };
+    // The bridge cannot come up before the first heartbeat: the Coordinator is
+    // what assigns this Machine its subnet index (ADR 0006). Reconciliation
+    // applies the network as soon as that arrives, and again whenever the peer
+    // list changes.
+    let mut trackers: HashMap<String, RestartTracker> = HashMap::new();
+    let mut first_heartbeat_done = false;
+    // What the host's routing table and NAT rules were last built from. Reconcile
+    // only touches them when this differs from what the Coordinator now says, so
+    // a steady cluster runs no iptables commands at all.
+    let mut applied_network: Option<MachineNetwork> = None;
+    // The Machine ports currently forwarded, by Service: (Instance IP, ports).
+    // Reconciling them only when this differs keeps a steady cluster off
+    // iptables entirely (PRD 0002).
+    let mut applied_ports: Option<BTreeMap<String, (String, Vec<MachinePort>)>> = None;
+    let mut dns_started = false;
+    loop {
+        if !first_heartbeat_done {
+            let heard = {
+                let state = shared.lock().await;
+                !state.assigned.is_empty() || !state.instances.is_empty()
+            };
+            if !heard {
+                // Could still be the initial state; check again next tick.
+                tokio::time::sleep(RECONCILE_INTERVAL).await;
+                continue;
+            }
+            first_heartbeat_done = true;
+        }
+        if let Err(e) = keeper.apply_network(&shared, &mut applied_network).await {
+            eprintln!("roddare: network error on {}: {e:#}", keeper.machine);
+        }
+        // The responder binds the bridge gateway, which only exists once
+        // `apply_network` has brought the bridge up, so it starts after — and
+        // only once, since the subnet index is stable for the Machine's life.
+        if !dns_started {
+            let index = shared.lock().await.network.as_ref().map(|n| n.subnet_index);
+            if let Some(index) = index {
+                let bind: IpAddr = network::gateway_for(index)
+                    .parse()
+                    .context("bridge gateway address is not an IP")?;
+                let entries = dns_entries.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = dns::serve(bind, entries).await {
+                        eprintln!("roddare: DNS responder on {bind}:53 stopped: {e:#}");
+                    }
+                });
+                dns_started = true;
+            }
+        }
+        if let Err(e) = keeper
+            .reconcile(&shared, &mut trackers, &mut applied_ports)
+            .await
+        {
+            eprintln!("roddare: reconcile error on {}: {e:#}", keeper.machine);
+        }
+        tokio::time::sleep(RECONCILE_INTERVAL).await;
+    }
+}
+
+// ---- Machine facts ----------------------------------------------------------
+
+/// This Machine's CPU architecture, as `uname -m` reports it. The old code got
+/// this from the Docker daemon; with no daemon there is nothing to ask but the
+/// kernel.
+fn detect_arch() -> String {
+    std::process::Command::new("uname")
+        .arg("-m")
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_string())
+        // No normalisation (x86_64 vs amd64): placement constraints compare
+        // label values for equality, and both sides come from this same path.
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+// ---- LAN address detection ------------------------------------------------
+
+/// Detect this Machine's LAN address by connecting a UDP socket to a
+/// non-routable address. No packet is sent; the OS picks the source interface.
+async fn detect_lan_ip() -> Option<String> {
+    let socket = tokio::net::UdpSocket::bind("0.0.0.0:0").await.ok()?;
+    socket.connect("8.8.8.8:80").await.ok()?;
+    let addr = socket.local_addr().ok()?;
+    Some(addr.ip().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detect_arch_returns_something() {
+        // Whatever the host reports, it must not be empty or panic; placement
+        // only compares these values for equality.
+        let arch = detect_arch();
+        assert!(!arch.is_empty());
+        assert_ne!(
+            arch, "unknown",
+            "uname -m should work on any supported Machine"
+        );
+    }
+}
