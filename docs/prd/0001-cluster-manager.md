@@ -106,8 +106,8 @@ roddare is a cluster manager with a deliberately small vocabulary. The operator 
 54. As a **Service** author, I want to reach another **Service** by its name regardless of which **Machine** it runs on, so that configuration does not contain machine addresses.
 55. As a **Service** author, I want that name to keep working after the other **Service** moves to a different **Machine**, so that failover is invisible to callers.
 56. As an operator, I want every **Service** to be able to reach every other **Service**, so that there is no network policy to configure.
-57. As an operator, I want a **Service** to declare a **Published port** on the **Machine** that runs it, so that a client outside the cluster reaches it without knowing its bridge address. Whether that port fronts the **Service** itself or a proxy **Service** in front of others is my configuration. *Struck out 2026-12-13 (a proxy deployed as a Service was to be the whole answer); restored 2026-12-16, narrower: the proxy needs a port on its Machine too, so publishing is roddare's job — on the **Service**'s own **Machine**, not on every **Machine**.*
-58. As an operator, I want two **Services** on the same **Machine** claiming the same **Published port** to be rejected, so that a conflict surfaces instead of one silently taking the other's traffic. *Restored with story 57.*
+57. As an operator, I want a **Service** to declare a **Machine port** on the **Machine** that runs it, so that a client outside the cluster reaches it without knowing its bridge address. Whether that port fronts the **Service** itself or a proxy **Service** in front of others is my configuration. *Struck out 2026-12-13 (a proxy deployed as a Service was to be the whole answer); restored 2026-12-16, narrower: the proxy needs a port on its Machine too, so publishing is roddare's job — on the **Service**'s own **Machine**, not on every **Machine**.*
+58. As an operator, I want two **Services** on the same **Machine** claiming the same **Machine port** to be rejected, so that a conflict surfaces instead of one silently taking the other's traffic. *Restored with story 57.*
 
 ### Secrets
 

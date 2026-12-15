@@ -84,9 +84,9 @@ _Avoid_: Host IP, node IP, external IP
 Moving every non-pinned **Service** off a **Machine** and keeping new ones away from it, ahead of maintenance.
 _Avoid_: Cordon, evacuate
 
-**Published port**:
-A port on a **Machine** that the cluster forwards to one **Service**'s **Instance**, so that a client outside the cluster reaches it without knowing the **Instance**'s bridge address. Whether it fronts the **Service** itself or a proxy **Service** is the operator's configuration.
-_Avoid_: Exposed port, host port, port mapping
+**Machine port**:
+A port on a **Machine** that a **Service** declares and that the cluster forwards to that **Service**'s **Instance**; a client outside the cluster reaches the **Service** at the **Machine**'s address and this port. It exists only on the **Machine** running the **Service**, and moves with it. Whether it fronts the **Service** itself or a proxy **Service** is the operator's configuration.
+_Avoid_: Published port, exposed port, host port, NodePort, port mapping
 
 **Access key**:
 A named credential that lets one person or automated system operate the cluster with full power, revocable on its own.
