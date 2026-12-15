@@ -48,7 +48,11 @@ pub async fn pull(image_ref: &str, store_dir: &Path) -> Result<PathBuf> {
     }
 
     let image_data = client
-        .pull(&reference, &RegistryAuth::Anonymous, LAYER_MEDIA_TYPES.to_vec())
+        .pull(
+            &reference,
+            &RegistryAuth::Anonymous,
+            LAYER_MEDIA_TYPES.to_vec(),
+        )
         .await
         .with_context(|| format!("pulling image '{image_ref}'"))?;
 
@@ -91,7 +95,10 @@ pub async fn pull(image_ref: &str, store_dir: &Path) -> Result<PathBuf> {
             // hashing the bytes we received. Weaker — it only catches corruption
             // if something re-hashes later — but never a false rejection.
             None => {
-                eprintln!("roddare: WARNING: no manifest descriptor matches layer {} by size; skipping digest verification", i + 1);
+                eprintln!(
+                    "roddare: WARNING: no manifest descriptor matches layer {} by size; skipping digest verification",
+                    i + 1
+                );
             }
         }
 
@@ -100,9 +107,8 @@ pub async fn pull(image_ref: &str, store_dir: &Path) -> Result<PathBuf> {
             i + 1,
             image_data.layers.len()
         );
-        extract_layer(&layer.data, &dir.join("rootfs")).with_context(|| {
-            format!("extracting layer {}/{}", i + 1, image_data.layers.len())
-        })?;
+        extract_layer(&layer.data, &dir.join("rootfs"))
+            .with_context(|| format!("extracting layer {}/{}", i + 1, image_data.layers.len()))?;
     }
 
     Ok(dir.join("rootfs"))
@@ -180,9 +186,9 @@ fn extract_layer(data: &[u8], target: &Path) -> Result<()> {
         // link ourselves keeps the semantics explicit and the failure local.
         let entry_type = entry.header().entry_type();
         if matches!(entry_type, tar::EntryType::Link | tar::EntryType::Symlink) {
-            let link_target = entry
-                .link_name()?
-                .ok_or_else(|| anyhow::anyhow!("link entry without a target: {}", safe_path.display()))?;
+            let link_target = entry.link_name()?.ok_or_else(|| {
+                anyhow::anyhow!("link entry without a target: {}", safe_path.display())
+            })?;
             match entry_type {
                 tar::EntryType::Link => {
                     // A hard link may only point inside this rootfs. The tar
@@ -204,9 +210,8 @@ fn extract_layer(data: &[u8], target: &Path) -> Result<()> {
                     // absolute paths like /etc/alternatives); the traversal guard
                     // on *entry paths* is what protects the rootfs, not link targets.
                     std::fs::remove_file(&dest).ok();
-                    std::os::unix::fs::symlink(&link_target, &dest).with_context(|| {
-                        format!("creating symlink {}", dest.display())
-                    })?;
+                    std::os::unix::fs::symlink(&link_target, &dest)
+                        .with_context(|| format!("creating symlink {}", dest.display()))?;
                 }
             }
         } else {
@@ -252,7 +257,10 @@ mod tests {
             Path::new("/var/lib/roddare/images"),
             "sha256:abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890",
         );
-        assert_eq!(dir, Path::new("/var/lib/roddare/images/sha256-abcdef123456"));
+        assert_eq!(
+            dir,
+            Path::new("/var/lib/roddare/images/sha256-abcdef123456")
+        );
     }
 
     #[test]
@@ -282,7 +290,10 @@ mod tests {
     #[test]
     fn verify_layer_rejects_unknown_algorithm() {
         let err = verify_layer(b"x", "sha512:abc").unwrap_err();
-        assert!(err.to_string().contains("unsupported layer digest algorithm"));
+        assert!(
+            err.to_string()
+                .contains("unsupported layer digest algorithm")
+        );
     }
 
     #[test]
@@ -300,7 +311,12 @@ mod tests {
 
     #[test]
     fn sanitize_rejects_traversal_and_absolute() {
-        for bad in ["../escape", "usr/../../escape", "/etc/passwd", "a/../../../b"] {
+        for bad in [
+            "../escape",
+            "usr/../../escape",
+            "/etc/passwd",
+            "a/../../../b",
+        ] {
             assert!(
                 sanitize_entry_path(Path::new(bad)).is_err(),
                 "path {bad:?} should be rejected"
