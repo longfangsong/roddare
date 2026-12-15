@@ -163,7 +163,10 @@ async fn heartbeat_once(
             let _ = join(http, cfg, detected).await;
         }
         Ok(resp) if resp.status().is_success() => match resp.json::<HeartbeatResponse>().await {
-            Ok(HeartbeatResponse { services, dns_entries }) => {
+            Ok(HeartbeatResponse {
+                services,
+                dns_entries,
+            }) => {
                 let mut state = shared.lock().await;
                 state.assigned = services;
                 state.dns_entries = dns_entries;

@@ -368,7 +368,10 @@ async fn handle_heartbeat(
     Path(name): Path<String>,
     Json(req): Json<HeartbeatRequest>,
 ) -> Result<Json<HeartbeatResponse>, ApiError> {
-    let result = match c.handle_heartbeat(name, req.labels, req.instances, req.ip).await? {
+    let result = match c
+        .handle_heartbeat(name, req.labels, req.instances, req.ip)
+        .await?
+    {
         Some(r) => r,
         None => return Err(ApiError::not_found("Machine has not joined")),
     };
