@@ -51,12 +51,14 @@
   .dash { display: inline-block; width: 22px; height: 0; border-top: 2px dashed var(--pink); vertical-align: 4px; margin-right: 5px; }
   .solid { display: inline-block; width: 22px; height: 0; border-top: 2px solid #475569; vertical-align: 4px; margin-right: 5px; }
   .note { font-size: 12px; color: var(--muted); margin-top: 10px; }
+  h2.sec { font-size: 17px; margin: 34px auto 6px; max-width: 1440px; letter-spacing: .2px; }
+  p.secsub { color: var(--muted); font-size: 13px; margin: 0 auto 16px; max-width: 1440px; }
 </style>
 </head>
 <body>
 
 <h1>roddare 网络方案</h1>
-<p class="sub">每台 Machine 一个 /24 子网 + bridge + netns，Keeper 进程内 DNS 应答器；路由与 NAT 例外经心跳下发（ADR 0005 · ADR 0006）</p>
+<p class="sub">每台 Machine 一个 /24 子网 + bridge + netns，Keeper 进程内 DNS 应答器；路由与 NAT 例外经心跳下发（ADR 0005 · ADR 0006）<br>Machine 端口：Service 声明的端口开在它所在的 Machine 上，DNAT 进 Instance（PRD 0002 · ADR 0007）</p>
 
 <svg viewBox="0 0 1440 752" role="img" aria-label="roddare 网络示意图">
   <defs>
@@ -248,6 +250,138 @@
       <span><span class="dash"></span>DNS 查询</span>
     </div>
     <p class="note">地址空间约定：每机 <code>10.&lt;subnet_index&gt;.0/24</code>，index 1–254 由 Coordinator 在 join 时分配并持久化，重连保持；容器地址因此集群唯一、可直接路由。</p>
+  </div>
+</div>
+
+<h2 class="sec">Machine 端口：外部流量怎么进到 Service 里</h2>
+<p class="secsub">客户端连 Machine 的 LAN 地址 + Service 自己声明的端口号；Keeper 在 Machine 上装 DNAT，把目的地址换成 Instance 的 bridge IP（PRD 0002 · ADR 0007）</p>
+
+<svg viewBox="0 0 1440 520" role="img" aria-label="Machine 端口 DNAT 路径示意图">
+  <defs>
+    <marker id="ah2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#475569"/>
+    </marker>
+    <marker id="ah2g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#0d9488"/>
+    </marker>
+    <marker id="ah2o" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#b45309"/>
+    </marker>
+  </defs>
+
+  <!-- outside client -->
+  <rect x="24" y="150" width="270" height="116" rx="10" fill="#f1f5f9" stroke="#94a3b8" stroke-width="1.5"/>
+  <text x="40" y="176" font-size="13.5" font-weight="700" fill="#0f172a">LAN 上的客户端</text>
+  <text x="40" y="198" font-size="11.5" fill="#334155" class="mono">192.168.139.50:54321</text>
+  <text x="40" y="218" font-size="11.5" fill="#334155">笔记本 / 另一台机器 / 任何</text>
+  <text x="40" y="234" font-size="11.5" fill="#334155">不是 roddare 的设备</text>
+  <text x="40" y="254" font-size="11.5" fill="#0f172a">连 <tspan class="mono">192.168.139.99:8080</tspan></text>
+
+  <!-- Machine box -->
+  <rect x="360" y="30" width="1056" height="410" rx="14" fill="#ffffff" stroke="#94a3b8" stroke-width="1.5"/>
+  <text x="380" y="58" font-size="15.5" font-weight="700">Machine m1 · <tspan class="mono" font-size="13.5" font-weight="600">192.168.139.99</tspan>（跑 web 的那台）</text>
+  <text x="380" y="80" font-size="11.5" fill="#0f766e" class="mono">eth0 192.168.139.99 · 这条连接的目的地址就是它</text>
+
+  <!-- nat table -->
+  <rect x="380" y="94" width="1016" height="122" rx="10" fill="#ecfdf5" stroke="#6ee7b7" stroke-width="1.5"/>
+  <text x="396" y="117" font-size="13" font-weight="700" fill="#047857">iptables -t nat（Keeper 装，注释 <tspan class="mono" font-size="11.5">roddare-web-tcp-8080</tspan>）</text>
+  <text x="396" y="140" font-size="11.5" fill="#065f46" class="mono">PREROUTING  -p tcp --dport 8080 -m addrtype --dst-type LOCAL -j DNAT --to 10.1.0.2:8080</text>
+  <text x="396" y="158" font-size="11.5" fill="#065f46" class="mono">OUTPUT      -p tcp --dport 8080 -m addrtype --dst-type LOCAL -j DNAT --to 10.1.0.2:8080</text>
+  <text x="396" y="176" font-size="11.5" fill="#065f46" class="mono">OUTPUT      -p tcp -d 127.0.0.1 --dport 3430 -j DNAT --to 10.1.0.2:3430   ← 只绑 loopback 的端口</text>
+  <text x="396" y="194" font-size="11.5" fill="#065f46" class="mono">POSTROUTING -s 127.0.0.0/8 ! -d 127.0.0.0/8 -j MASQUERADE（配合 route_localnet=1）</text>
+  <text x="396" y="210" font-size="10.5" fill="#64748b">前两条在 Instance 有地址时才有；删 Service / 迁走时被删掉</text>
+
+  <!-- bridge -->
+  <rect x="380" y="252" width="560" height="60" rx="8" fill="#ecfdf5" stroke="#6ee7b7" stroke-width="1.5"/>
+  <text x="396" y="275" font-size="12.5" font-weight="700" fill="#047857">bridge roddare0 · <tspan class="mono" font-size="11.5">10.1.0.1/24</tspan></text>
+  <text x="396" y="295" font-size="11" fill="#065f46">10.1.0.2 是直连网段：不用路由查找，直接经 bridge 进 netns</text>
+
+  <!-- netns -->
+  <rect x="380" y="340" width="560" height="86" rx="8" fill="#fff7ed" stroke="#fdba74" stroke-width="1.5"/>
+  <text x="396" y="363" font-size="12.5" font-weight="700" fill="#b45309">netns <tspan class="mono" font-size="11.5">roddare-web</tspan></text>
+  <text x="396" y="382" font-size="11" fill="#7c2d12" class="mono">eth0 10.1.0.2/24 · gw 10.1.0.1</text>
+  <text x="396" y="400" font-size="11" fill="#7c2d12">进程在听 <tspan class="mono">:8080</tspan> —— 端口号和 Machine 端口是同一个数字</text>
+  <text x="396" y="417" font-size="10.5" fill="#7c2d12">对它来说只是一次普通的入站连接，不知道有人在前面做 DNAT</text>
+
+  <!-- local process (loopback bind) -->
+  <rect x="960" y="330" width="436" height="106" rx="10" fill="#f1f5f9" stroke="#94a3b8" stroke-width="1.5"/>
+  <text x="976" y="354" font-size="12.5" font-weight="700" fill="#0f172a">本机进程（例如 <tspan class="mono" font-size="11.5">ssh -L 3430:127.0.0.1:3430</tspan> 的隧道）</text>
+  <text x="976" y="376" font-size="11.5" fill="#334155">连 <tspan class="mono">127.0.0.1:3430</tspan>，只走 OUTPUT 那条规则</text>
+  <text x="976" y="396" font-size="11.5" fill="#334155">LAN 上的流量到不了它：目的地址不是 127.0.0.1，</text>
+  <text x="976" y="412" font-size="11.5" fill="#334155">PREROUTING 里也没有这个端口的规则</text>
+  <text x="976" y="430" font-size="10.5" fill="#64748b">声明为 <tspan class="mono">--port 127.0.0.1:3430</tspan> 的 Machine 端口</text>
+
+  <!-- arrows -->
+  <!-- 1 client -> machine -->
+  <line x1="294" y1="208" x2="356" y2="208" stroke="#475569" stroke-width="2.5" marker-end="url(#ah2)"/>
+  <text x="300" y="200" font-size="11" font-weight="600" fill="#334155">① :8080</text>
+
+  <!-- 2 prerouting -> bridge -->
+  <line x1="660" y1="216" x2="660" y2="248" stroke="#475569" stroke-width="2.5" marker-end="url(#ah2)"/>
+  <text x="672" y="238" font-size="11" fill="#334155">② DNAT：目的 10.1.0.2:8080</text>
+
+  <!-- 3 bridge -> netns -->
+  <line x1="660" y1="312" x2="660" y2="336" stroke="#475569" stroke-width="2.5" marker-end="url(#ah2)"/>
+  <text x="672" y="330" font-size="11" fill="#334155">③ 经 veth 交付 netns</text>
+
+  <!-- 4 return path -->
+  <path d="M 660 426 L 660 472 C 660 480, 654 484, 646 484 L 200 484 C 168 484, 160 474, 160 452 L 160 272"
+        fill="none" stroke="#0d9488" stroke-width="2" stroke-dasharray="7 4" marker-end="url(#ah2g)"/>
+  <text x="200" y="504" font-size="11" fill="#0f766e">④ 回包：conntrack 把源地址换回 192.168.139.99:8080 —— 客户端全程只认识这个地址</text>
+
+  <!-- 5 local process -> OUTPUT rule -->
+  <line x1="1200" y1="324" x2="1200" y2="222" stroke="#b45309" stroke-width="2" marker-end="url(#ah2o)"/>
+  <text x="1000" y="272" font-size="10.5" fill="#b45309">⑤ 本机进程连 127.0.0.1:3430</text>
+  <text x="1000" y="288" font-size="10.5" fill="#b45309">只走 OUTPUT 链 DNAT</text>
+  <text x="1000" y="304" font-size="10.5" fill="#64748b">（LAN 的包不经过 OUTPUT）</text>
+</svg>
+
+<div class="panels">
+  <div class="card">
+    <h2>一次从 LAN 到 web:8080 的请求</h2>
+    <ol>
+      <li><b>客户端只知道 Machine 地址和端口号。</b><code>192.168.139.99:8080</code>——端口号就是 <code>web</code> 自己监听的 <code>8080</code>，没有两个数字要记。</li>
+      <li><b>包进 Machine，先过 <code>nat</code> 的 PREROUTING。</b>规则匹配 <code>-m addrtype --dst-type LOCAL</code>（目的是本机某个地址）和 <code>--dport 8080</code>，DNAT 把目的地址改成 <code>10.1.0.2:8080</code>。只匹配 LOCAL 是必要的：否则任何经过这台 Machine、目的端口恰好是 8080 的包都会被劫走。</li>
+      <li><b>改完目的地址再查路由。</b><code>10.1.0.2</code> 在 <code>roddare0</code> 的直连网段里，包经 veth 进 <code>web</code> 的 netns；进程看到的是一次普通的入站连接。</li>
+      <li><b>回包靠 conntrack 认出来。</b>源地址 <code>10.1.0.2</code> 被换回 <code>192.168.139.99:8080</code>；POSTROUTING 那条 <code>-s 10.1.0.0/24 MASQUERADE</code> 即使也命中，SNAT 到的就是同一个地址，客户端无感。</li>
+      <li><b>本机进程走的是 OUTPUT 那条。</b>自己连自己的 LAN 地址（或 <code>127.0.0.1</code>）不经过 PREROUTING，所以要另有一条 OUTPUT 规则；否则 Machine 自己反而不通。</li>
+      <li><b>只绑 loopback 的端口只装 OUTPUT 一条</b>（<code>-d 127.0.0.1</code>），所以 LAN 打不进来。回包的目的地址是 <code>127.0.0.1</code>，所以 bridge 上开了 <code>route_localnet=1</code>，并且把 <code>127/8</code> 源地址 MASQUERADE 成网关地址，netns 才不会把包当 martian 丢掉。</li>
+      <li><b>端口跟着 Instance 的存在走。</b>Instance 还没有地址（正在拉镜像）或已被删除，就没有规则 → 客户端拿到 connection refused；Instance 退出/重启时规则还在，指向没有监听者的 netns → 也是 refused，起来就好。</li>
+      <li><b>每台 Machine 自己编号。</b>同样的 8080 可以在 m2 上给另一个 Service 用；只有同一台 Machine 上两个 Service 抢同一个 (端口, 协议) 才算冲突，后来的那个等待并显示原因。</li>
+    </ol>
+    <p class="note">规则带 <code>-m comment --comment roddare-&lt;service&gt;-&lt;proto&gt;-&lt;port&gt;</code>：<code>iptables -t nat -S</code> 一眼看出哪条是 roddare 装的、属于哪个 Service；Keeper 只在「应有的端口集合」变化时才动 iptables，稳态集群一条命令都不跑。</p>
+  </div>
+
+  <div class="card">
+    <h2>两种绑定，以及谁能连进来</h2>
+    <table>
+      <thead><tr><th>声明</th><th>装的规则</th><th>谁能连</th></tr></thead>
+      <tbody>
+        <tr>
+          <td class="m">--port 8080</td>
+          <td>PREROUTING + OUTPUT（<code>addrtype LOCAL</code>）</td>
+          <td>LAN 上的设备、其他 Machine、本机（LAN 地址和 <code>127.0.0.1</code>）</td>
+        </tr>
+        <tr>
+          <td class="m">--port 127.0.0.1:3430</td>
+          <td>只有 OUTPUT（<code>-d 127.0.0.1</code>）</td>
+          <td>只有这台 Machine 自己（含 SSH 隧道）</td>
+        </tr>
+        <tr>
+          <td class="m">--port 3425/udp</td>
+          <td>同上，<code>-p udp</code></td>
+          <td>同 TCP；同一端口号上 TCP 与 UDP 互不冲突</td>
+        </tr>
+      </tbody>
+    </table>
+    <div class="legend">
+      <span><span class="sw green"></span>宿主机内核网络（bridge / 路由 / iptables / DNAT）</span>
+      <span><span class="sw orange"></span>实例 netns（runc 容器）</span>
+      <span><span class="solid"></span>请求路径</span>
+      <span><span class="dash"></span>回包（conntrack 反变换）</span>
+    </div>
+    <p class="note">DNAT 的目的地址就是 Instance 的 bridge IP（<code>10.&lt;index&gt;.0.x</code>），所以「哪台 Machine 在跑这个 Service」由集群的 placement 决定，端口随之一起搬：Service 迁到另一台 Machine，旧 Machine 的规则被删、新 Machine 装上同样的规则，客户端要换的是地址，不是端口号。</p>
+    <p class="note">roddare 只转发，不代理：端口后面是 Service 自己，还是一个 nginx Service 转发到其他 Service，是 operator 的配置——两种都用同一个 <code>--port</code> 声明。</p>
   </div>
 </div>
 
