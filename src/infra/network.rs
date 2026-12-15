@@ -198,6 +198,38 @@ pub fn ensure_route(peer: &crate::domain::RoutingPeer) -> Result<()> {
     run_ip(&["route", "add", &dest, "via", &peer.lan_ip])
 }
 
+/// Let Instances query the in-Machine DNS responder, which listens on the bridge
+/// gateway's port 53: a container's query arrives on the host's INPUT chain, so
+/// a host firewall with a DROP policy would otherwise swallow it. Idempotent.
+pub fn ensure_dns_reachable(subnet_index: u8) -> Result<()> {
+    let cidr = subnet_cidr(subnet_index);
+    for proto in ["udp", "tcp"] {
+        let rule = [
+            "-s",
+            &cidr,
+            "-p",
+            proto,
+            "--dport",
+            "53",
+            "-j",
+            "ACCEPT",
+        ];
+        let present = Command::new("iptables")
+            .args(["-C", "INPUT"])
+            .args(rule)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !present {
+            // A missing rule is not fatal: most hosts accept INPUT by default.
+            let _ = Command::new("iptables")
+                .args(["-I", "INPUT", "1"])
+                .args(rule)
+                .status();
+        }
+    }
+    Ok(())
+}
+
 /// Allocate a network namespace and bridge address for one Instance, wiring up
 /// its veth pair. Returns the assigned [`InstanceNetwork`].
 ///

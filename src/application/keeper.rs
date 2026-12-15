@@ -15,10 +15,11 @@
 use crate::domain::reconcile::{self, Decision};
 use crate::domain::restart::{RestartAction, RestartTracker};
 use crate::domain::{DnsEntry, InstancePhase, InstanceReport, RoutingPeer, ServiceSpec};
-use crate::infra::{container, network};
+use crate::infra::{container, dns, network};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -46,8 +47,6 @@ struct KeeperState {
     assigned: Vec<ServiceSpec>,
     /// What each Instance is doing right now; sent at the next heartbeat.
     instances: HashMap<String, InstanceReport>,
-    /// The cluster-wide DNS mapping received from the Coordinator.
-    dns_entries: Vec<DnsEntry>,
     /// This Machine's subnet index and the peers to route to, both learned from
     /// the first heartbeat response (ADR 0006). `None` until one arrives: before
     /// that the Keeper does not know which subnet its Instances belong on.
@@ -94,6 +93,10 @@ pub async fn run(cfg: Config) -> Result<()> {
     );
 
     let shared: SharedKeeperState = Arc::new(tokio::sync::Mutex::new(KeeperState::default()));
+    // The cluster DNS mapping, written by the heartbeat task and read by the DNS
+    // responder. Separate from `shared` because the responder needs a
+    // synchronous read inside its packet handler.
+    let dns_entries: dns::Entries = Default::default();
 
     // Heartbeat task. It runs independently of reconciliation so a slow image
     // pull does not make the Machine look stale.
@@ -108,9 +111,10 @@ pub async fn run(cfg: Config) -> Result<()> {
         let detected = detected.clone();
         let shared = shared.clone();
         let local_ip = local_ip.clone();
+        let dns_entries = dns_entries.clone();
         tokio::spawn(async move {
             loop {
-                heartbeat_once(&http, &cfg, &detected, &shared, &local_ip).await;
+                heartbeat_once(&http, &cfg, &detected, &shared, &local_ip, &dns_entries).await;
                 tokio::time::sleep(HEARTBEAT_INTERVAL).await;
             }
         });
@@ -136,6 +140,7 @@ pub async fn run(cfg: Config) -> Result<()> {
     // only touches them when this differs from what the Coordinator now says, so
     // a steady cluster runs no iptables commands at all.
     let mut applied_network: Option<MachineNetwork> = None;
+    let mut dns_started = false;
     loop {
         if !first_heartbeat_done {
             let heard = {
@@ -155,6 +160,24 @@ pub async fn run(cfg: Config) -> Result<()> {
         {
             eprintln!("roddare: network error on {}: {e:#}", keeper.machine);
         }
+        // The responder binds the bridge gateway, which only exists once
+        // `apply_network` has brought the bridge up, so it starts after — and
+        // only once, since the subnet index is stable for the Machine's life.
+        if !dns_started {
+            let index = shared.lock().await.network.as_ref().map(|n| n.subnet_index);
+            if let Some(index) = index {
+                let bind: IpAddr = network::gateway_for(index)
+                    .parse()
+                    .context("bridge gateway address is not an IP")?;
+                let entries = dns_entries.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = dns::serve(bind, entries).await {
+                        eprintln!("roddare: DNS responder on {bind}:53 stopped: {e:#}");
+                    }
+                });
+                dns_started = true;
+            }
+        }
         if let Err(e) = keeper.reconcile(&shared, &mut trackers).await {
             eprintln!("roddare: reconcile error on {}: {e:#}", keeper.machine);
         }
@@ -168,6 +191,7 @@ async fn heartbeat_once(
     detected: &BTreeMap<String, String>,
     shared: &SharedKeeperState,
     local_ip: &str,
+    dns_entries: &dns::Entries,
 ) {
     let reports = shared.lock().await.instances.values().cloned().collect();
     let body = HeartbeatRequest {
@@ -187,13 +211,18 @@ async fn heartbeat_once(
         Ok(resp) if resp.status().is_success() => match resp.json::<HeartbeatResponse>().await {
             Ok(HeartbeatResponse {
                 services,
-                dns_entries,
+                dns_entries: entries,
                 subnet_index,
                 peers,
             }) => {
+                // Replace the responder's mapping in one go: it is sent in full
+                // every heartbeat, so a missed response is harmless (ADR 0001).
+                *dns_entries.write().unwrap() = entries
+                    .into_iter()
+                    .map(|e| (e.name, e.ip))
+                    .collect();
                 let mut state = shared.lock().await;
                 state.assigned = services;
-                state.dns_entries = dns_entries;
                 // The subnet index arrives with every heartbeat but is assigned
                 // once at join, so this only ever fills in the first time; the
                 // peer list does change as Machines join and report IPs.
@@ -334,6 +363,12 @@ impl Keeper {
         }
         network::ensure_nat(network.subnet_index, &network.peers).with_context(|| {
             format!("configuring NAT for subnet {}", network.subnet_index)
+        })?;
+        network::ensure_dns_reachable(network.subnet_index).with_context(|| {
+            format!(
+                "allowing Instances to reach the DNS responder on subnet {}",
+                network.subnet_index
+            )
         })?;
 
         eprintln!(

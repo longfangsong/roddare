@@ -4,6 +4,9 @@
 //! Submodules:
 //! - [`image`]: pull OCI images from a registry and extract them into a local
 //!   rootfs directory.
+//! - [`network`]: bridge, netns, veth, routes and NAT for Instances.
+//! - [`container`]: runc lifecycle.
+//! - [`dns`]: the in-Machine responder for `*.roddare` names.
 //!
 //! This layer holds *mechanism*, not *policy*. It answers "how do I get this
 //! image onto disk / how do I wire up a veth pair / how do I exec runc", never
@@ -19,5 +22,6 @@
 //! can be extracted when a second consumer appears.
 
 pub mod container;
+pub mod dns;
 pub mod image;
 pub mod network;

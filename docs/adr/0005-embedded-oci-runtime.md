@@ -48,9 +48,9 @@ The Keeper gains three new subsystems:
 
 An earlier design ran a per-Machine DNS server on port 5353 and pointed containers at it via Docker's `--dns`. That cannot work: neither `--dns` nor `/etc/resolv.conf` supports non-standard ports, so containers would never reach the server. The new design:
 
-- Each Keeper runs a DNS proxy inside its own network namespace, bound to `127.0.0.1:53` (or a private bridge IP).
+- Each Keeper runs a DNS proxy inside its own network namespace, bound to the bridge gateway `10.<index>.0.1:53` — one socket for every Instance on the Machine, reached through the default gateway each Instance already has (a netns-local `127.0.0.1` would need one listener per namespace).
 - Container `/etc/resolv.conf` points at this address. No conflict with operator DNS on the host's port 53.
-- The proxy answers `.roddare` queries from heartbeat-delivered dns_entries; forwards everything else to the Machine's existing resolver (read from the host's resolv.conf before roddare started).
+- The proxy answers `.roddare` queries from heartbeat-delivered dns_entries; forwards everything else to the Machine's existing resolver (read from the host's resolv.conf). It lives in the Keeper process, which already holds the mapping and the bridge address — no separate daemon.
 - Cross-Machine resolution works because the proxy has the full cluster mapping. The entries map a Service to its **container** bridge IP, not its Machine's LAN IP: a container's port is only reachable at its own namespace address, so resolving to the Machine IP would hand callers an address nothing listens on. Making those addresses cluster-unique and routable is ADR 0006's job.
 
 ### OCI spec compliance
