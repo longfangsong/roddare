@@ -1,0 +1,255 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>roddare 网络方案示意</title>
+<style>
+  :root {
+    --ink: #0f172a;
+    --muted: #64748b;
+    --line: #cbd5e1;
+    --bg: #ffffff;
+    --card: #f8fafc;
+    --blue: #0369a1;   --blue-bg: #f0f9ff;   --blue-bd: #7dd3fc;
+    --indigo: #4338ca; --indigo-bg: #eef2ff; --indigo-bd: #a5b4fc;
+    --green: #047857;  --green-bg: #ecfdf5;  --green-bd: #6ee7b7;
+    --orange: #b45309; --orange-bg: #fff7ed; --orange-bd: #fdba74;
+    --pink: #be185d;   --pink-bg: #fdf2f8;   --pink-bd: #f9a8d4;
+    --gray-bg: #f1f5f9; --gray-bd: #cbd5e1;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 28px 32px 60px;
+    font: 14px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+          "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    color: var(--ink); background: var(--bg);
+  }
+  h1 { font-size: 22px; margin: 0 0 4px; letter-spacing: .2px; }
+  .sub { color: var(--muted); font-size: 13px; margin: 0 0 22px; }
+  code, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; }
+  code { background: #f1f5f9; padding: 1px 5px; border-radius: 4px; }
+  svg { display: block; width: 100%; height: auto; max-width: 1440px; margin: 0 auto 26px; }
+  svg text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }
+  svg text.mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  .panels { display: grid; grid-template-columns: 1.25fr 1fr; gap: 18px; max-width: 1440px; margin: 0 auto; }
+  .card { border: 1px solid var(--line); border-radius: 12px; background: var(--card); padding: 16px 18px; }
+  .card h2 { font-size: 14px; margin: 0 0 10px; letter-spacing: .2px; }
+  .card ol { margin: 0; padding-left: 20px; }
+  .card li { margin: 6px 0; font-size: 13px; }
+  .card li b { font-weight: 600; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th, td { text-align: left; padding: 5px 8px; border-bottom: 1px solid #e2e8f0; vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; font-size: 11.5px; text-transform: uppercase; letter-spacing: .4px; }
+  td.m { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: nowrap; }
+  .legend { display: flex; flex-wrap: wrap; gap: 8px 16px; margin-top: 12px; font-size: 12px; color: #334155; }
+  .sw { display: inline-block; width: 14px; height: 14px; border-radius: 4px; border: 1.5px solid; vertical-align: -2px; margin-right: 5px; }
+  .sw.blue   { background: var(--blue-bg);   border-color: var(--blue-bd); }
+  .sw.indigo { background: var(--indigo-bg); border-color: var(--indigo-bd); }
+  .sw.green  { background: var(--green-bg);  border-color: var(--green-bd); }
+  .sw.orange { background: var(--orange-bg); border-color: var(--orange-bd); }
+  .sw.pink   { background: var(--pink-bg);   border-color: var(--pink-bd); }
+  .dash { display: inline-block; width: 22px; height: 0; border-top: 2px dashed var(--pink); vertical-align: 4px; margin-right: 5px; }
+  .solid { display: inline-block; width: 22px; height: 0; border-top: 2px solid #475569; vertical-align: 4px; margin-right: 5px; }
+  .note { font-size: 12px; color: var(--muted); margin-top: 10px; }
+</style>
+</head>
+<body>
+
+<h1>roddare 网络方案</h1>
+<p class="sub">每台 Machine 一个 /24 子网 + bridge + netns，Keeper 进程内 DNS 应答器；路由与 NAT 例外经心跳下发（ADR 0005 · ADR 0006）</p>
+
+<svg viewBox="0 0 1440 752" role="img" aria-label="roddare 网络示意图">
+  <defs>
+    <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#475569"/>
+    </marker>
+    <marker id="ahp" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#db2777"/>
+    </marker>
+    <marker id="ahg" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#0d9488"/>
+    </marker>
+  </defs>
+
+  <!-- ================= LAN band ================= -->
+  <rect x="30" y="24" width="1380" height="58" rx="10" fill="#f1f5f9" stroke="#cbd5e1"/>
+  <text x="52" y="47" font-size="15" font-weight="700" fill="#0f172a">LAN 192.168.139.0/24</text>
+  <text x="52" y="68" font-size="11.5" fill="#475569">
+    <tspan class="mono">default via 192.168.139.1</tspan>（出网走 MASQUERADE）· 上游 DNS <tspan class="mono">0.250.250.200</tspan>（读自宿主机 /etc/resolv.conf）· 两台 Machine 在同一网段
+  </text>
+
+  <!-- LAN links -->
+  <line x1="300" y1="82" x2="300" y2="110" stroke="#475569" stroke-width="2" marker-end="url(#ah)"/>
+  <text x="308" y="101" font-size="11" fill="#475569" class="mono">eth0 192.168.139.99</text>
+  <line x1="1110" y1="82" x2="1110" y2="110" stroke="#475569" stroke-width="2" marker-end="url(#ah)"/>
+  <text x="1118" y="101" font-size="11" fill="#475569" class="mono">eth0 192.168.139.108</text>
+
+  <!-- ================= Machine m1 ================= -->
+  <rect x="30" y="110" width="570" height="620" rx="14" fill="#ffffff" stroke="#94a3b8" stroke-width="1.5"/>
+  <text x="50" y="140" font-size="16" font-weight="700">Machine m1 · <tspan class="mono" font-size="14" font-weight="600">192.168.139.99</tspan></text>
+  <text x="50" y="162" font-size="12" fill="#0f766e" class="mono">subnet_index = 1 → 10.1.0.0/24</text>
+
+  <!-- Coordinator -->
+  <rect x="50" y="180" width="530" height="86" rx="10" fill="#f0f9ff" stroke="#7dd3fc" stroke-width="1.5"/>
+  <text x="66" y="203" font-size="14" font-weight="700" fill="#0369a1">Coordinator（<tspan class="mono" font-size="12">:7777</tspan>）</text>
+  <text x="66" y="224" font-size="11.5" fill="#334155">desired-state.json（期望状态，原子写）· placement</text>
+  <text x="66" y="243" font-size="11.5" fill="#334155">心跳应答：<tspan class="mono" font-size="11">services · dns_entries · subnet_index · peers</tspan></text>
+  <text x="66" y="259" font-size="11" fill="#64748b">从不主动连 Keeper（ADR 0001）</text>
+
+  <!-- Keeper m1 -->
+  <rect x="50" y="286" width="530" height="118" rx="10" fill="#eef2ff" stroke="#a5b4fc" stroke-width="1.5"/>
+  <text x="66" y="308" font-size="14" font-weight="700" fill="#4338ca">Keeper</text>
+  <text x="66" y="328" font-size="11.5" fill="#334155">心跳任务：上报实例状态 + 实例 bridge IP；收下集群映射与 peer 列表</text>
+  <text x="66" y="346" font-size="11.5" fill="#334155">reconcile：对齐 assigned 与 state dir 存根，驱动 runc 增/删/重启</text>
+  <rect x="64" y="354" width="300" height="40" rx="8" fill="#fdf2f8" stroke="#f9a8d4" stroke-width="1.5"/>
+  <text x="78" y="371" font-size="12" font-weight="700" fill="#be185d">DNS 应答器</text>
+  <text x="78" y="386" font-size="11" fill="#9d174d" class="mono">10.1.0.1:53 · UDP · TTL 5s</text>
+
+  <!-- bridge m1 -->
+  <rect x="50" y="416" width="530" height="66" rx="8" fill="#ecfdf5" stroke="#6ee7b7" stroke-width="1.5"/>
+  <text x="66" y="438" font-size="13" font-weight="700" fill="#047857">bridge roddare0 · <tspan class="mono" font-size="12">10.1.0.1/24</tspan></text>
+  <text x="66" y="456" font-size="11" fill="#065f46" class="mono">ip_forward=1 · rp_filter=2（loose）· INPUT udp/tcp 53 ACCEPT</text>
+  <text x="66" y="472" font-size="11" fill="#065f46" class="mono">NAT: -s 10.1.0.0/24 MASQUERADE，-d 10.2.0.0/24 ACCEPT（不 NAT）</text>
+
+  <!-- veth m1 -->
+  <line x1="260" y1="482" x2="260" y2="522" stroke="#475569" stroke-width="2" marker-end="url(#ah)"/>
+  <text x="268" y="506" font-size="10.5" fill="#475569">veth</text>
+
+  <!-- container web -->
+  <rect x="110" y="522" width="300" height="110" rx="8" fill="#fff7ed" stroke="#fdba74" stroke-width="1.5"/>
+  <text x="126" y="543" font-size="12.5" font-weight="700" fill="#b45309">netns <tspan class="mono" font-size="11.5">roddare-web</tspan></text>
+  <text x="126" y="562" font-size="11" fill="#7c2d12" class="mono">eth0 10.1.0.2/24 · gw 10.1.0.1</text>
+  <text x="126" y="579" font-size="11" fill="#7c2d12" class="mono">resolv.conf: nameserver 10.1.0.1</text>
+  <text x="126" y="596" font-size="11" fill="#7c2d12" class="mono">            search roddare</text>
+  <text x="126" y="615" font-size="11" fill="#7c2d12">Service <tspan font-weight="600">web</tspan> · 监听 <tspan class="mono">:8080</tspan></text>
+
+  <!-- DNS query dashed m1 -->
+  <path d="M 110 588 C 62 580, 44 460, 62 396" fill="none" stroke="#db2777" stroke-width="1.8" stroke-dasharray="5 4" marker-end="url(#ahp)"/>
+
+  <!-- routes m1 -->
+  <rect x="50" y="652" width="530" height="66" rx="8" fill="#f1f5f9" stroke="#cbd5e1"/>
+  <text x="66" y="674" font-size="12" font-weight="700" fill="#334155">ip route（宿主机）</text>
+  <text x="66" y="692" font-size="11" fill="#334155" class="mono">10.1.0.0/24 dev roddare0 proto kernel scope link src 10.1.0.1</text>
+  <text x="66" y="708" font-size="11" fill="#334155" class="mono">10.2.0.0/24 via 192.168.139.108 dev eth0</text>
+
+  <!-- ================= Machine m2 ================= -->
+  <rect x="840" y="110" width="570" height="620" rx="14" fill="#ffffff" stroke="#94a3b8" stroke-width="1.5"/>
+  <text x="860" y="140" font-size="16" font-weight="700">Machine m2 · <tspan class="mono" font-size="14" font-weight="600">192.168.139.108</tspan></text>
+  <text x="860" y="162" font-size="12" fill="#0f766e" class="mono">subnet_index = 2 → 10.2.0.0/24</text>
+
+  <!-- note box m2 (symmetry) -->
+  <rect x="860" y="180" width="530" height="86" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-dasharray="6 4"/>
+  <text x="876" y="204" font-size="12.5" font-weight="600" fill="#475569">Coordinator 在 m1，m2 只跑 Keeper</text>
+  <text x="876" y="224" font-size="11.5" fill="#64748b">join → 拿到 subnet_index=2；此后每 3s 心跳一次</text>
+  <text x="876" y="243" font-size="11.5" fill="#64748b">心跳应答里的 peers = <tspan class="mono" font-size="11">[{1, 192.168.139.99}]</tspan></text>
+  <text x="876" y="259" font-size="11" fill="#64748b">→ Keeper 据此装路由与 NAT 例外</text>
+
+  <!-- Keeper m2 -->
+  <rect x="860" y="286" width="530" height="118" rx="10" fill="#eef2ff" stroke="#a5b4fc" stroke-width="1.5"/>
+  <text x="876" y="308" font-size="14" font-weight="700" fill="#4338ca">Keeper</text>
+  <text x="876" y="328" font-size="11.5" fill="#334155">心跳任务：上报实例状态 + 实例 bridge IP；收下集群映射与 peer 列表</text>
+  <text x="876" y="346" font-size="11.5" fill="#334155">reconcile：对齐 assigned 与 state dir 存根，驱动 runc 增/删/重启</text>
+  <rect x="874" y="354" width="300" height="40" rx="8" fill="#fdf2f8" stroke="#f9a8d4" stroke-width="1.5"/>
+  <text x="888" y="371" font-size="12" font-weight="700" fill="#be185d">DNS 应答器</text>
+  <text x="888" y="386" font-size="11" fill="#9d174d" class="mono">10.2.0.1:53 · UDP · TTL 5s</text>
+
+  <!-- bridge m2 -->
+  <rect x="860" y="416" width="530" height="66" rx="8" fill="#ecfdf5" stroke="#6ee7b7" stroke-width="1.5"/>
+  <text x="876" y="438" font-size="13" font-weight="700" fill="#047857">bridge roddare0 · <tspan class="mono" font-size="12">10.2.0.1/24</tspan></text>
+  <text x="876" y="456" font-size="11" fill="#065f46" class="mono">ip_forward=1 · rp_filter=2（loose）· INPUT udp/tcp 53 ACCEPT</text>
+  <text x="876" y="472" font-size="11" fill="#065f46" class="mono">NAT: -s 10.2.0.0/24 MASQUERADE，-d 10.1.0.0/24 ACCEPT（不 NAT）</text>
+
+  <!-- veths m2 -->
+  <line x1="997" y1="482" x2="997" y2="522" stroke="#475569" stroke-width="2" marker-end="url(#ah)"/>
+  <text x="1005" y="506" font-size="10.5" fill="#475569">veth</text>
+  <line x1="1257" y1="482" x2="1257" y2="522" stroke="#475569" stroke-width="2" marker-end="url(#ah)"/>
+  <text x="1265" y="506" font-size="10.5" fill="#475569">veth</text>
+
+  <!-- container client -->
+  <rect x="875" y="522" width="245" height="110" rx="8" fill="#fff7ed" stroke="#fdba74" stroke-width="1.5"/>
+  <text x="891" y="543" font-size="12.5" font-weight="700" fill="#b45309">netns <tspan class="mono" font-size="11.5">roddare-client</tspan></text>
+  <text x="891" y="562" font-size="11" fill="#7c2d12" class="mono">eth0 10.2.0.2/24 · gw 10.2.0.1</text>
+  <text x="891" y="579" font-size="11" fill="#7c2d12" class="mono">resolv.conf → 10.2.0.1</text>
+  <text x="891" y="596" font-size="11" fill="#7c2d12" class="mono">            search roddare</text>
+  <text x="891" y="615" font-size="11" fill="#7c2d12">Service <tspan font-weight="600">client</tspan></text>
+
+  <!-- container api -->
+  <rect x="1135" y="522" width="245" height="110" rx="8" fill="#fff7ed" stroke="#fdba74" stroke-width="1.5"/>
+  <text x="1151" y="543" font-size="12.5" font-weight="700" fill="#b45309">netns <tspan class="mono" font-size="11.5">roddare-api</tspan></text>
+  <text x="1151" y="562" font-size="11" fill="#7c2d12" class="mono">eth0 10.2.0.3/24 · gw 10.2.0.1</text>
+  <text x="1151" y="579" font-size="11" fill="#7c2d12" class="mono">resolv.conf → 10.2.0.1</text>
+  <text x="1151" y="596" font-size="11" fill="#7c2d12" class="mono">            search roddare</text>
+  <text x="1151" y="615" font-size="11" fill="#7c2d12">Service <tspan font-weight="600">api</tspan> · 监听 <tspan class="mono">:9090</tspan></text>
+
+  <!-- DNS query dashed m2 -->
+  <path d="M 875 588 C 848 580, 840 460, 872 396" fill="none" stroke="#db2777" stroke-width="1.8" stroke-dasharray="5 4" marker-end="url(#ahp)"/>
+
+  <!-- routes m2 -->
+  <rect x="860" y="652" width="530" height="66" rx="8" fill="#f1f5f9" stroke="#cbd5e1"/>
+  <text x="876" y="674" font-size="12" font-weight="700" fill="#334155">ip route（宿主机）</text>
+  <text x="876" y="692" font-size="11" fill="#334155" class="mono">10.2.0.0/24 dev roddare0 proto kernel scope link src 10.2.0.1</text>
+  <text x="876" y="708" font-size="11" fill="#334155" class="mono">10.1.0.0/24 via 192.168.139.99 dev eth0</text>
+
+  <!-- ================= Inter-machine arrows ================= -->
+  <!-- heartbeat request -->
+  <path d="M 858 306 C 790 306, 730 232, 588 220" fill="none" stroke="#475569" stroke-width="2" marker-end="url(#ah)"/>
+  <text x="608" y="288" font-size="11" fill="#334155">① 心跳 <tspan class="mono" font-size="10.5">POST …/heartbeat</tspan></text>
+  <text x="608" y="303" font-size="10.5" fill="#64748b">（实例状态 + bridge IP）</text>
+
+  <!-- heartbeat response -->
+  <path d="M 588 246 C 720 252, 790 340, 852 344" fill="none" stroke="#0d9488" stroke-width="2" stroke-dasharray="7 4" marker-end="url(#ahg)"/>
+  <text x="608" y="345" font-size="11" fill="#0f766e">② 应答：<tspan class="mono" font-size="10.5">services · dns_entries</tspan></text>
+  <text x="608" y="360" font-size="10.5" fill="#64748b"><tspan class="mono">subnet_index · peers</tspan></text>
+
+  <!-- data plane -->
+  <line x1="606" y1="576" x2="834" y2="576" stroke="#475569" stroke-width="2.5" marker-start="url(#ah)" marker-end="url(#ah)"/>
+  <text x="606" y="562" font-size="11" font-weight="600" fill="#334155">③ 数据面 <tspan class="mono" font-size="10.5">TCP 10.2.0.3 → 10.1.0.2:8080</tspan></text>
+  <text x="606" y="598" font-size="10.5" fill="#64748b">经 LAN 直路由：无代理、无隧道、不加密</text>
+</svg>
+
+<div class="panels">
+  <div class="card">
+    <h2>一次按名字的请求：m2 的容器 → m1 的 web:8080</h2>
+    <ol>
+      <li><b>解析名字。</b>容器 <code>resolv.conf</code> 指向 <code>10.2.0.1</code>（bridge 网关）并带 <code>search roddare</code>，所以 <code>web</code> 和 <code>web.roddare</code> 都会把 UDP 查询发到本机网关的 53 端口。</li>
+      <li><b>Keeper 内应答。</b>m2 的应答器在心跳下发的 <code>dns_entries</code> 里查到 <code>web → 10.1.0.2</code>，回 A 记录（TTL 5s）。AAAA 回空 NOERROR（让客户端回退到 A），未知名字回 NXDOMAIN，非 <code>.roddare</code> 名字原样转发给上游。</li>
+      <li><b>查路由。</b>容器把 TCP 发到 <code>10.1.0.2:8080</code>，经 veth 到 <code>roddare0</code>，宿主机路由表命中 <code>10.1.0.0/24 via 192.168.139.99 dev eth0</code>（由心跳 peer 列表安装）。</li>
+      <li><b>出 m2 不 NAT。</b>POSTROUTING 里 <code>-d 10.1.0.0/24 -j ACCEPT</code> 排在 MASQUERADE 之前，源地址保持 <code>10.2.0.3</code>——所以 m1 上能直接路由回来。</li>
+      <li><b>m1 交付。</b>包经 <code>roddare0</code> 交给 <code>web</code> 的 netns（<code>10.1.0.2</code>）。回程走 m1 的 <code>10.2.0.0/24 via 192.168.139.108</code>；<code>rp_filter=2</code>（loose）保证这种非对称路径的回包不被丢。</li>
+      <li><b>每 3s 自愈。</b>心跳全量重发：实例 bridge IP 重建 DNS 映射；peer 列表重算路由与 NAT 例外，只有变化时才动 iptables。</li>
+    </ol>
+    <p class="note">Coordinator 或 Keeper 挂掉时：容器继续跑；Keeper 活着就用最后一次映射继续应答（实例比 Coordinator 活得久，ADR 0003）。</p>
+  </div>
+
+  <div class="card">
+    <h2>地址与规则速查</h2>
+    <table>
+      <thead><tr><th>对象</th><th>地址</th><th>说明</th></tr></thead>
+      <tbody>
+        <tr><td>m1 eth0</td><td class="m">192.168.139.99</td><td>LAN；Coordinator 监听 <code>:7777</code></td></tr>
+        <tr><td>m2 eth0</td><td class="m">192.168.139.108</td><td>LAN</td></tr>
+        <tr><td>m1 roddare0</td><td class="m">10.1.0.1/24</td><td>网关 + DNS 应答器</td></tr>
+        <tr><td>m2 roddare0</td><td class="m">10.2.0.1/24</td><td>网关 + DNS 应答器</td></tr>
+        <tr><td>web</td><td class="m">10.1.0.2/24</td><td>m1 上的实例</td></tr>
+        <tr><td>client</td><td class="m">10.2.0.2/24</td><td>m2 上的实例</td></tr>
+        <tr><td>api</td><td class="m">10.2.0.3/24</td><td>m2 上的实例</td></tr>
+        <tr><td>上游 DNS</td><td class="m">0.250.250.200</td><td>宿主机 resolv.conf 的 nameserver</td></tr>
+      </tbody>
+    </table>
+    <div class="legend">
+      <span><span class="sw blue"></span>Coordinator</span>
+      <span><span class="sw indigo"></span>Keeper（进程内任务）</span>
+      <span><span class="sw green"></span>宿主机内核网络（bridge / 路由 / iptables）</span>
+      <span><span class="sw orange"></span>实例 netns（runc 容器）</span>
+      <span><span class="sw pink"></span>DNS 应答器</span>
+    </div>
+    <div class="legend">
+      <span><span class="solid"></span>心跳 / 数据面</span>
+      <span><span class="dash"></span>DNS 查询</span>
+    </div>
+    <p class="note">地址空间约定：每机 <code>10.&lt;subnet_index&gt;.0/24</code>，index 1–254 由 Coordinator 在 join 时分配并持久化，重连保持；容器地址因此集群唯一、可直接路由。</p>
+  </div>
+</div>
+
+</body>
+</html>
