@@ -202,6 +202,14 @@ enum ServiceCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Show one Service in full: its declaration, Machine and status.
+    Show {
+        /// Unique Service name.
+        name: String,
+        /// Print the raw API response as JSON instead of a readable listing.
+        #[arg(long)]
+        json: bool,
+    },
     /// Remove a Service.
     Rm { name: String },
 }
@@ -302,6 +310,9 @@ async fn main() -> Result<()> {
                 client::service_run(&cli.coordinator, &spec).await
             }
             ServiceCmd::Ls { json } => client::service_ls(&cli.coordinator, json).await,
+            ServiceCmd::Show { name, json } => {
+                client::service_show(&cli.coordinator, &name, json).await
+            }
             ServiceCmd::Rm { name } => client::service_rm(&cli.coordinator, &name).await,
         },
         Cmd::Machine { cmd } => match cmd {

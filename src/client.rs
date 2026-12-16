@@ -110,6 +110,71 @@ pub async fn service_rm(coordinator: &str, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// `service show`: everything one Service declares and how it is doing — the
+/// same data as its entry in `service ls --json`, readable by default. A
+/// missing Service fails with the API's message (404).
+pub async fn service_show(coordinator: &str, name: &str, json: bool) -> Result<()> {
+    let view: ServiceView = Client::new(coordinator)
+        .get_json(&format!("/api/v1/services/{name}"))
+        .await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&view)?);
+        return Ok(());
+    }
+    let joined = |items: Vec<String>| {
+        if items.is_empty() {
+            "-".to_string()
+        } else {
+            items.join(",")
+        }
+    };
+    let rows = [
+        ("NAME", view.name.clone()),
+        ("IMAGE", view.image.clone()),
+        (
+            "COMMAND",
+            match &view.command {
+                Some(command) => command.join(" "),
+                None => "-".to_string(),
+            },
+        ),
+        (
+            "ENV",
+            joined(view.env.iter().map(|(k, v)| format!("{k}={v}")).collect()),
+        ),
+        ("USER", view.user.clone().unwrap_or_else(|| "-".into())),
+        ("ON", view.on.clone().unwrap_or_else(|| "-".into())),
+        (
+            "CONSTRAINTS",
+            joined(
+                view.constraints
+                    .iter()
+                    .map(|c| format!("{}={}", c.key, c.value))
+                    .collect(),
+            ),
+        ),
+        (
+            "PORTS",
+            joined(view.ports.iter().map(|p| p.label()).collect()),
+        ),
+        (
+            "MOUNTS",
+            joined(view.mounts.iter().map(|m| m.label()).collect()),
+        ),
+        (
+            "MACHINE",
+            view.machine.clone().unwrap_or_else(|| "-".into()),
+        ),
+        ("STATE", state_text(&view.state)),
+        ("RESTARTS", view.restarts.to_string()),
+    ];
+    let width = rows.iter().map(|(key, _)| key.len()).max().unwrap_or(0);
+    for (key, value) in &rows {
+        println!("{key:<width$}  {value}", width = width);
+    }
+    Ok(())
+}
+
 pub async fn service_ls(coordinator: &str, json: bool) -> Result<()> {
     let views: Vec<ServiceView> = Client::new(coordinator)
         .get_json("/api/v1/services")
