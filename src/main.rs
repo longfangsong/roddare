@@ -11,7 +11,7 @@ mod infra;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use domain::{LabelConstraint, MachinePort, PortBind, PortProtocol, ServiceSpec};
+use domain::{LabelConstraint, MachinePort, Mount, PortBind, PortProtocol, ServiceSpec};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -72,6 +72,11 @@ enum Cmd {
     Machine {
         #[command(subcommand)]
         cmd: MachineCmd,
+    },
+    /// Declare and inspect Volumes: named data on one Machine's disk.
+    Volume {
+        #[command(subcommand)]
+        cmd: VolumeCmd,
     },
     /// Manage the local image store (runs on this Machine, no Coordinator).
     Image {
@@ -182,6 +187,10 @@ enum ServiceCmd {
         /// Repeatable.
         #[arg(long = "port")]
         ports: Vec<String>,
+        /// Volume to mount into the Instance, as NAME:PATH. Repeatable. The
+        /// Service then only ever runs on that Volume's Machine.
+        #[arg(long = "volume")]
+        volumes: Vec<String>,
         /// Command for the container, after `--`. Replaces the image's Cmd;
         /// the image's Entrypoint still comes first.
         #[arg(last = true, allow_hyphen_values = true)]
@@ -211,6 +220,26 @@ enum MachineCmd {
         #[arg(required = true)]
         changes: Vec<String>,
     },
+}
+
+#[derive(Subcommand)]
+enum VolumeCmd {
+    /// Declare a named Volume on a Machine; its data lives on that Machine.
+    Create {
+        /// Unique Volume name.
+        name: String,
+        /// The Machine whose disk holds the data.
+        #[arg(long)]
+        on: String,
+    },
+    /// List Volumes with their Machine and the Services using them.
+    Ls {
+        /// Print the raw API response as JSON instead of a table.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Delete a Volume and its data. Refused while a Service mounts it.
+    Rm { name: String },
 }
 
 #[tokio::main]
@@ -252,6 +281,7 @@ async fn main() -> Result<()> {
                 on,
                 constraints,
                 ports,
+                volumes,
                 command,
             } => {
                 let spec = ServiceSpec {
@@ -267,6 +297,7 @@ async fn main() -> Result<()> {
                     on,
                     constraints: parse_constraints(&constraints)?,
                     ports: parse_machine_ports(&ports)?,
+                    mounts: parse_mounts(&volumes)?,
                 };
                 client::service_run(&cli.coordinator, &spec).await
             }
@@ -279,6 +310,13 @@ async fn main() -> Result<()> {
                 let (add, remove) = parse_label_changes(&changes)?;
                 client::machine_label(&cli.coordinator, &machine, add, remove).await
             }
+        },
+        Cmd::Volume { cmd } => match cmd {
+            VolumeCmd::Create { name, on } => {
+                client::volume_create(&cli.coordinator, &name, &on).await
+            }
+            VolumeCmd::Ls { json } => client::volume_ls(&cli.coordinator, json).await,
+            VolumeCmd::Rm { name } => client::volume_rm(&cli.coordinator, &name).await,
         },
         Cmd::Image { cmd } => match cmd {
             ImageCmd::Pull { reference, store } => {
@@ -340,6 +378,7 @@ async fn main() -> Result<()> {
                     dns_server: &dns_server,
                     ip: "127.0.0.1",
                     overlay_dir: &overlay_dir,
+                    mounts: &[],
                 };
                 infra::container::create_and_start(&spec)?;
                 println!("{:?}", infra::container::state(&service)?);
@@ -490,6 +529,25 @@ fn parse_machine_ports(items: &[String]) -> Result<Vec<MachinePort>> {
     Ok(ports)
 }
 
+/// Parse `--volume` items: `NAME:PATH`, where PATH is absolute.
+fn parse_mounts(items: &[String]) -> Result<Vec<Mount>> {
+    items
+        .iter()
+        .map(|item| {
+            let (volume, path) = item
+                .split_once(':')
+                .with_context(|| format!("expected NAME:PATH, got {item:?}"))?;
+            if volume.is_empty() || path.is_empty() {
+                bail!("invalid volume mount {item:?}: expected NAME:PATH");
+            }
+            Ok(Mount {
+                volume: volume.to_string(),
+                path: path.to_string(),
+            })
+        })
+        .collect()
+}
+
 fn parse_constraints(items: &[String]) -> Result<Vec<LabelConstraint>> {
     items
         .iter()
@@ -586,6 +644,25 @@ mod tests {
         for bad in ["192.168.1.20:3425", "3425/sctp", "http", "70000"] {
             assert!(
                 parse_machine_ports(&[bad.to_string()]).is_err(),
+                "{bad} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn volume_mounts_parse_from_the_command_line() {
+        let parsed = parse_mounts(&["data:/config".to_string()]).unwrap();
+        assert_eq!(
+            parsed,
+            vec![Mount {
+                volume: "data".into(),
+                path: "/config".into(),
+            }]
+        );
+        assert_eq!(parsed[0].label(), "data:/config");
+        for bad in ["data", ":/config", "data:"] {
+            assert!(
+                parse_mounts(&[bad.to_string()]).is_err(),
                 "{bad} should be rejected"
             );
         }

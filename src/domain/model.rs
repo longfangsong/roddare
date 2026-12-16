@@ -79,6 +79,34 @@ impl std::fmt::Display for MachinePort {
     }
 }
 
+/// A Volume mounted into a Container Service, at a path inside its Instance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Mount {
+    /// The Volume's name. It must already be declared.
+    pub volume: String,
+    /// Where it appears inside the Instance: an absolute path.
+    pub path: String,
+}
+
+impl Mount {
+    /// How the operator writes it: `data:/config`.
+    pub fn label(&self) -> String {
+        format!("{}:{}", self.volume, self.path)
+    }
+}
+
+/// A named body of data on one Machine's local disk, existing independently of
+/// whatever uses it.
+///
+/// A Service that mounts it is a **Pinned Service**: it only ever runs on this
+/// Volume's Machine, and the data outlives the Service.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Volume {
+    pub name: String,
+    /// The Machine whose disk holds the data.
+    pub machine: String,
+}
+
 /// A Container Service as declared by the operator.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ServiceSpec {
@@ -104,6 +132,10 @@ pub struct ServiceSpec {
     /// its Instance, for clients outside the cluster (PRD 0002).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ports: Vec<MachinePort>,
+    /// Volumes mounted into the Instance. A Service that mounts one is pinned to
+    /// that Volume's Machine.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mounts: Vec<Mount>,
 }
 
 impl ServiceSpec {

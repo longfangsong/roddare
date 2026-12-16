@@ -78,8 +78,8 @@ echo "=== Step 2: two Services land on different Machines ==="
 "$BIN" --coordinator "$COORD" service run web2 --image nginx:alpine >/dev/null
 wait_service_state web1 running 60 >/dev/null
 wait_service_state web2 running 60 >/dev/null
-m_web1=$("$BIN" --coordinator "$COORD" service ls | awk '$1=="web1"{print $3}')
-m_web2=$("$BIN" --coordinator "$COORD" service ls | awk '$1=="web2"{print $3}')
+m_web1=$("$BIN" --coordinator "$COORD" service ls | awk '$1=="web1"{print $5}')
+m_web2=$("$BIN" --coordinator "$COORD" service ls | awk '$1=="web2"{print $5}')
 if [[ "$m_web1" == "$m_web2" ]]; then
   echo "FAIL: both Services landed on $m_web1" >&2; exit 1
 fi
@@ -123,7 +123,7 @@ wait_service_state gpujob "waiting: no Machine with label gpu=true" 30 >/dev/nul
 echo "PASS: gpujob waits with a reason"
 join_machine m3 --label gpu=true
 retry 60 "gpujob placed on m3" \
-  bash -c "$BIN --coordinator $COORD service ls | awk '\$1==\"gpujob\" && \$3==\"m3\"' | grep -q ."
+  bash -c "$BIN --coordinator $COORD service ls | awk '\$1==\"gpujob\" && \$5==\"m3\"' | grep -q ."
 wait_service_state gpujob running 90 >/dev/null
 echo "PASS: gpujob started on m3 after it joined with gpu=true"
 
@@ -165,6 +165,34 @@ echo "=== Step 8: a container has a writable rootfs, /tmp, /dev and /sys ==="
   >/dev/null
 wait_service_state fscheck running 90 >/dev/null
 echo "PASS: container wrote to its rootfs and /tmp, opened /dev/null, read /sys and /etc/hosts"
+
+echo ""
+echo ""
+echo "=== Step 9: a Volume's data outlives the Service that wrote it ==="
+"$BIN" --coordinator "$COORD" volume create data --on m1 >/dev/null
+"$BIN" --coordinator "$COORD" service run writer --image alpine --volume data:/data -- \
+  sh -c 'echo kept > /data/marker; sleep 3600' >/dev/null
+wait_service_state writer running 90 >/dev/null
+retry 30 "writer placed on m1 (its Volume's Machine)" \
+  bash -c "$BIN --coordinator $COORD service ls | awk '\$1==\"writer\" && \$5==\"m1\"' | grep -q ."
+echo "PASS: writer pinned to m1 by its Volume"
+
+# Removing the Service must not touch the Volume (story 40).
+"$BIN" --coordinator "$COORD" service rm writer >/dev/null
+"$BIN" --coordinator "$COORD" service run reader --image alpine --volume data:/data -- \
+  sh -c 'grep -q kept /data/marker && sleep 3600' >/dev/null
+wait_service_state reader running 90 >/dev/null
+echo "PASS: data written before service rm was there for the next Service"
+
+# A Volume in use cannot be deleted: data loss is always deliberate (story 43).
+if "$BIN" --coordinator "$COORD" volume rm data >/dev/null 2>&1; then
+  echo "FAIL: volume rm succeeded while reader still mounts it" >&2; exit 1
+fi
+"$BIN" --coordinator "$COORD" service rm reader >/dev/null
+retry 30 "reader removed" \
+  bash -c "! $BIN --coordinator $COORD service ls | awk '\$1==\"reader\"' | grep -q ."
+"$BIN" --coordinator "$COORD" volume rm data >/dev/null
+echo "PASS: volume rm refused while in use, allowed once free"
 
 echo ""
 echo "ALL STEPS PASSED"

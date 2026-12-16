@@ -3,8 +3,10 @@
 //! indices), and its persistence on disk. Questions that need the observed
 //! state too live in [`super`].
 
-use super::placement::{machine_satisfies, port_conflict_on, validate_spec};
-use crate::domain::{MachineRecord, Service, ServiceSpec};
+use super::placement::{
+    machine_satisfies, pinned_machine, port_conflict_on, validate_spec, validate_volume_name,
+};
+use crate::domain::{MachineRecord, Service, ServiceSpec, Volume};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -43,6 +45,10 @@ impl std::error::Error for LabelChangeError {}
 pub struct DesiredState {
     pub services: BTreeMap<String, Service>,
     pub machines: BTreeMap<String, MachineRecord>,
+    /// Volumes declared on specific Machines. They exist on their own: a
+    /// Service mounting one is what makes it a Pinned Service.
+    #[serde(default)]
+    pub volumes: BTreeMap<String, Volume>,
 }
 
 impl DesiredState {
@@ -85,13 +91,17 @@ impl DesiredState {
     /// Service starts unassigned; `place_unassigned_services` gives it a
     /// Machine if one qualifies.
     pub fn create_service(&mut self, spec: ServiceSpec) -> Result<(), String> {
-        validate_spec(&spec)?;
+        validate_spec(&spec, &self.volumes)?;
         if self.services.contains_key(&spec.name) {
             return Err(format!("service '{}' already exists", spec.name));
         }
         // Pinned to a Machine that already answers on one of these ports: the
         // conflict is knowable now, so it is refused rather than left to wait.
-        if let Some(on) = &spec.on
+        let pinned = spec
+            .on
+            .clone()
+            .or_else(|| pinned_machine(&spec, &self.volumes).map(|m| m.to_string()));
+        if let Some(on) = &pinned
             && let Some((port, holder)) = port_conflict_on(&self.services, on, &spec, &spec.name)
         {
             return Err(format!(
@@ -113,14 +123,18 @@ impl DesiredState {
     /// the current Machine, the assignment is cleared so the Service is
     /// placed again (story 20). Returns whether the Service exists.
     pub fn update_service(&mut self, name: &str, spec: ServiceSpec) -> Result<bool, String> {
-        validate_spec(&spec)?;
+        validate_spec(&spec, &self.volumes)?;
         let Some(current) = self.services.get(name) else {
             return Ok(false);
         };
         let machine = current.machine.clone();
         // A declaration pinned to a Machine that already answers on one of
         // these ports is refused here, as on creation.
-        if let Some(on) = &spec.on
+        let pinned = spec
+            .on
+            .clone()
+            .or_else(|| pinned_machine(&spec, &self.volumes).map(|m| m.to_string()));
+        if let Some(on) = &pinned
             && let Some((port, holder)) = port_conflict_on(&self.services, on, &spec, name)
         {
             return Err(format!(
@@ -133,7 +147,7 @@ impl DesiredState {
         let still_fits = machine.as_ref().is_none_or(|m| {
             self.machines
                 .get(m)
-                .is_some_and(|machine| machine_satisfies(machine, &spec))
+                .is_some_and(|machine| machine_satisfies(machine, &spec, &self.volumes))
                 && port_conflict_on(&self.services, m, &spec, name).is_none()
         });
         let svc = self.services.get_mut(name).expect("looked up just above");
@@ -145,9 +159,59 @@ impl DesiredState {
     }
 
     /// Remove a Service. Returns whether it existed. Its Instance is removed
-    /// by its Keeper at the next heartbeat, when it stops being assigned.
+    /// by its Keeper at the next heartbeat, when it stops being assigned. Its
+    /// Volumes are untouched (story 40).
     pub fn delete_service(&mut self, name: &str) -> bool {
         self.services.remove(name).is_some()
+    }
+
+    /// Declare a Volume on a Machine (story 38). The Machine need not have
+    /// joined yet: the Volume waits for its Keeper, like a Service does for its
+    /// Machine.
+    pub fn create_volume(&mut self, name: String, machine: String) -> Result<(), String> {
+        validate_volume_name(&name)?;
+        if self.volumes.contains_key(&name) {
+            return Err(format!("volume '{name}' already exists"));
+        }
+        self.volumes.insert(name.clone(), Volume { name, machine });
+        Ok(())
+    }
+
+    /// Remove a Volume (story 43). It is an explicit act, so a Volume a Service
+    /// still mounts is refused: the data loss would be invisible to that
+    /// Service. The data itself is deleted by the Volume's Keeper.
+    pub fn delete_volume(&mut self, name: &str) -> Result<(), String> {
+        if !self.volumes.contains_key(name) {
+            return Err(format!("volume '{name}' does not exist"));
+        }
+        let users = self.volume_users(name);
+        if !users.is_empty() {
+            return Err(format!(
+                "volume '{name}' is used by Services: {}",
+                users.join(", ")
+            ));
+        }
+        self.volumes.remove(name);
+        Ok(())
+    }
+
+    /// The Services that mount one Volume (story 44: `volume ls` shows them).
+    pub fn volume_users(&self, name: &str) -> Vec<String> {
+        self.services
+            .values()
+            .filter(|s| s.spec.mounts.iter().any(|m| m.volume == name))
+            .map(|s| s.spec.name.clone())
+            .collect()
+    }
+
+    /// The Volumes declared on one Machine, by name: what its Keeper must keep
+    /// directories for.
+    pub fn volume_names_on(&self, machine: &str) -> Vec<String> {
+        self.volumes
+            .values()
+            .filter(|v| v.machine == machine)
+            .map(|v| v.name.clone())
+            .collect()
     }
 
     /// Add or remove operator-set labels on a Machine. `os` and `arch` are

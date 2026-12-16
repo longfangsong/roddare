@@ -37,6 +37,7 @@ pub(super) async fn heartbeat_once(
                 dns_entries: entries,
                 subnet_index,
                 peers,
+                volumes,
             }) => {
                 // Replace the responder's mapping in one go: it is sent in full
                 // every heartbeat, so a missed response is harmless (ADR 0001).
@@ -44,6 +45,7 @@ pub(super) async fn heartbeat_once(
                     entries.into_iter().map(|e| (e.name, e.ip)).collect();
                 let mut state = shared.lock().await;
                 state.assigned = services;
+                state.volumes = volumes;
                 // The subnet index arrives with every heartbeat but is assigned
                 // once at join, so this only ever fills in the first time; the
                 // peer list does change as Machines join and report IPs.
@@ -140,4 +142,9 @@ pub struct HeartbeatResponse {
     /// its LAN IP is picked up without any push from the Coordinator.
     #[serde(default)]
     pub peers: Vec<RoutingPeer>,
+    /// The Volumes whose data lives on this Machine: the Keeper keeps a
+    /// directory for each of them under its volume store. Sent in full every
+    /// heartbeat, like the assignment.
+    #[serde(default)]
+    pub volumes: Vec<String>,
 }

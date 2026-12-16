@@ -84,6 +84,49 @@ impl Keeper {
         Ok(())
     }
 
+    /// Bring this Machine's Volume directories in line with the Volumes the
+    /// Coordinator declares on it: a new Volume gets an empty directory, and a
+    /// Volume that is no longer declared loses its directory — removing a
+    /// Volume is the explicit act that deletes its data (story 43).
+    ///
+    /// Only touched when the list changed, so a steady cluster does no IO.
+    pub(super) async fn apply_volumes(
+        &self,
+        shared: &SharedKeeperState,
+        applied: &mut Option<Vec<String>>,
+    ) -> Result<()> {
+        let desired = shared.lock().await.volumes.clone();
+        if applied.as_ref() == Some(&desired) {
+            return Ok(());
+        }
+        let store = self.state_dir.join("volumes");
+        std::fs::create_dir_all(&store)
+            .with_context(|| format!("creating volume store {}", store.display()))?;
+        for name in &desired {
+            let dir = store.join(name);
+            std::fs::create_dir_all(&dir)
+                .with_context(|| format!("creating Volume directory {}", dir.display()))?;
+        }
+        // Directories only: stray files in the store are not ours to remove.
+        for entry in std::fs::read_dir(&store)
+            .with_context(|| format!("reading volume store {}", store.display()))?
+        {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().to_string();
+            if entry.path().is_dir() && !desired.contains(&name) {
+                std::fs::remove_dir_all(entry.path()).with_context(|| {
+                    format!("removing Volume directory {}", entry.path().display())
+                })?;
+                eprintln!(
+                    "roddare: removed Volume '{name}' and its data from {}",
+                    self.machine
+                );
+            }
+        }
+        *applied = Some(desired);
+        Ok(())
+    }
+
     /// Bring the Machine's Machine-port forwarding in line with the assignment.
     ///
     /// Only a Service that declares Machine ports *and* has an address (its

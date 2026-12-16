@@ -61,6 +61,8 @@ pub struct Config {
 struct KeeperState {
     /// Services assigned by the Coordinator, from the last heartbeat.
     assigned: Vec<ServiceSpec>,
+    /// The Volumes whose data lives on this Machine, from the last heartbeat.
+    volumes: Vec<String>,
     /// What each Instance is doing right now; sent at the next heartbeat.
     instances: HashMap<String, InstanceReport>,
     /// This Machine's subnet index and the peers to route to, both learned from
@@ -161,6 +163,8 @@ pub async fn run(cfg: Config) -> Result<()> {
     // Reconciling them only when this differs keeps a steady cluster off
     // iptables entirely (PRD 0002).
     let mut applied_ports: Option<BTreeMap<String, (String, Vec<MachinePort>)>> = None;
+    // The Volume names this Machine was last asked to keep directories for.
+    let mut applied_volumes: Option<Vec<String>> = None;
     let mut dns_started = false;
     loop {
         if !first_heartbeat_done {
@@ -196,6 +200,9 @@ pub async fn run(cfg: Config) -> Result<()> {
                 dns_started = true;
             }
         }
+        if let Err(e) = keeper.apply_volumes(&shared, &mut applied_volumes).await {
+            eprintln!("roddare: volume error on {}: {e:#}", keeper.machine);
+        }
         if let Err(e) = keeper
             .reconcile(&shared, &mut trackers, &mut applied_ports)
             .await
@@ -205,7 +212,6 @@ pub async fn run(cfg: Config) -> Result<()> {
         tokio::time::sleep(RECONCILE_INTERVAL).await;
     }
 }
-
 // ---- Machine facts ----------------------------------------------------------
 
 /// This Machine's CPU architecture, as `uname -m` reports it. The old code got

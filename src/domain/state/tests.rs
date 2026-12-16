@@ -17,6 +17,7 @@ fn sample_state() -> DesiredState {
         "web".to_string(),
         Service {
             spec: ServiceSpec {
+                mounts: Vec::new(),
                 ports: Vec::new(),
                 name: "web".into(),
                 image: "nginx:alpine".into(),
@@ -41,7 +42,11 @@ fn sample_state() -> DesiredState {
             subnet_index: None,
         },
     );
-    DesiredState { services, machines }
+    DesiredState {
+        services,
+        machines,
+        volumes: BTreeMap::new(),
+    }
 }
 
 #[tokio::test]
@@ -68,6 +73,7 @@ async fn missing_file_is_an_empty_cluster() {
 #[test]
 fn validation_rejects_bad_names_and_images() {
     let mut spec = ServiceSpec {
+        mounts: Vec::new(),
         ports: Vec::new(),
         name: "web-1".into(),
         image: "nginx:alpine".into(),
@@ -77,20 +83,20 @@ fn validation_rejects_bad_names_and_images() {
         on: None,
         constraints: vec![],
     };
-    assert!(validate_spec(&spec).is_ok());
+    assert!(validate_spec(&spec, &BTreeMap::new()).is_ok());
 
     for bad in ["", "-web", "a b", "web!", ".hidden"] {
         spec.name = bad.into();
         assert!(
-            validate_spec(&spec).is_err(),
+            validate_spec(&spec, &BTreeMap::new()).is_err(),
             "name {bad:?} should be rejected"
         );
     }
     spec.name = "ok_name-1".into();
-    assert!(validate_spec(&spec).is_ok());
+    assert!(validate_spec(&spec, &BTreeMap::new()).is_ok());
 
     spec.image = "  ".into();
-    assert!(validate_spec(&spec).is_err());
+    assert!(validate_spec(&spec, &BTreeMap::new()).is_err());
 }
 
 fn machine(name: &str, labels: &[(&str, &str)]) -> MachineRecord {
@@ -106,6 +112,7 @@ fn machine(name: &str, labels: &[(&str, &str)]) -> MachineRecord {
 
 fn spec(name: &str) -> ServiceSpec {
     ServiceSpec {
+        mounts: Vec::new(),
         ports: Vec::new(),
         name: name.into(),
         image: "nginx:alpine".into(),
@@ -120,6 +127,7 @@ fn spec(name: &str) -> ServiceSpec {
 fn state_with_machines(names: &[&str]) -> DesiredState {
     DesiredState {
         services: BTreeMap::new(),
+        volumes: BTreeMap::new(),
         machines: names
             .iter()
             .map(|n| ((*n).to_string(), machine(n, &[])))
@@ -148,6 +156,7 @@ fn two_new_services_land_on_different_machines() {
 fn least_loaded_qualifying_machine_wins() {
     let mut state = DesiredState {
         services: BTreeMap::new(),
+        volumes: BTreeMap::new(),
         machines: [
             ("m1".to_string(), machine("m1", &[("gpu", "false")])),
             ("m2".to_string(), machine("m2", &[("gpu", "true")])),
@@ -156,6 +165,7 @@ fn least_loaded_qualifying_machine_wins() {
         .into(),
     };
     let gpu = ServiceSpec {
+        mounts: Vec::new(),
         constraints: vec![LabelConstraint {
             key: "gpu".into(),
             value: "true".into(),
@@ -173,6 +183,7 @@ fn least_loaded_qualifying_machine_wins() {
         "g2".into(),
         Service {
             spec: ServiceSpec {
+                mounts: Vec::new(),
                 ports: Vec::new(),
                 constraints: gpu.constraints.clone(),
                 ..spec("g2")
@@ -190,6 +201,7 @@ fn least_loaded_qualifying_machine_wins() {
 fn on_constraint_pins_to_the_named_machine() {
     let mut state = state_with_machines(&["m1", "m2"]);
     let pinned = ServiceSpec {
+        mounts: Vec::new(),
         on: Some("m2".into()),
         ..spec("p")
     };
@@ -222,6 +234,7 @@ fn existing_assignment_is_kept_even_when_another_machine_is_emptier() {
 fn unplaceable_service_waits_with_a_reason() {
     let mut state = state_with_machines(&["m1"]);
     let gpu = ServiceSpec {
+        mounts: Vec::new(),
         constraints: vec![LabelConstraint {
             key: "gpu".into(),
             value: "true".into(),
@@ -254,6 +267,7 @@ fn unplaceable_service_waits_with_a_reason() {
 fn waiting_reasons_name_the_missing_machine_or_label() {
     let state = state_with_machines(&["m1"]);
     let missing_machine = ServiceSpec {
+        mounts: Vec::new(),
         on: Some("m9".into()),
         ..spec("x")
     };
@@ -264,6 +278,7 @@ fn waiting_reasons_name_the_missing_machine_or_label() {
 
     let mut m1 = machine("m1", &[]);
     let lacks_label = ServiceSpec {
+        mounts: Vec::new(),
         on: Some("m1".into()),
         constraints: vec![LabelConstraint {
             key: "gpu".into(),
@@ -282,6 +297,7 @@ fn waiting_reasons_name_the_missing_machine_or_label() {
 fn machine_satisfies_checks_every_constraint() {
     let m = machine("m1", &[("gpu", "true"), ("tier", "fast")]);
     let both = ServiceSpec {
+        mounts: Vec::new(),
         on: Some("m1".into()),
         constraints: vec![
             LabelConstraint {
@@ -295,8 +311,9 @@ fn machine_satisfies_checks_every_constraint() {
         ],
         ..spec("z")
     };
-    assert!(!machine_satisfies(&m, &both)); // tier mismatch
+    assert!(!machine_satisfies(&m, &both, &BTreeMap::new())); // tier mismatch
     let ok = ServiceSpec {
+        mounts: Vec::new(),
         on: Some("m1".into()),
         constraints: vec![LabelConstraint {
             key: "gpu".into(),
@@ -304,7 +321,7 @@ fn machine_satisfies_checks_every_constraint() {
         }],
         ..spec("z")
     };
-    assert!(machine_satisfies(&m, &ok));
+    assert!(machine_satisfies(&m, &ok, &BTreeMap::new()));
 }
 
 #[test]
@@ -364,6 +381,7 @@ fn create_rejects_duplicates_and_update_clears_bad_assignment() {
 
     // An update whose constraints no longer fit clears the assignment.
     let gpu_only = ServiceSpec {
+        mounts: Vec::new(),
         constraints: vec![LabelConstraint {
             key: "gpu".into(),
             value: "true".into(),
@@ -608,18 +626,18 @@ fn with_ports(mut spec: ServiceSpec, ports: Vec<MachinePort>) -> ServiceSpec {
 
 #[test]
 fn machine_ports_must_be_usable_and_declared_once() {
-    assert!(validate_spec(&with_ports(spec("a"), vec![port(3425)])).is_ok());
+    assert!(validate_spec(&with_ports(spec("a"), vec![port(3425)]), &BTreeMap::new()).is_ok());
 
     let zero = with_ports(spec("a"), vec![port(0)]);
     assert!(
-        validate_spec(&zero)
+        validate_spec(&zero, &BTreeMap::new())
             .unwrap_err()
             .contains("between 1 and 65535")
     );
 
     let twice = with_ports(spec("a"), vec![port(3425), port(3425)]);
     assert!(
-        validate_spec(&twice)
+        validate_spec(&twice, &BTreeMap::new())
             .unwrap_err()
             .contains("declared twice")
     );
@@ -635,7 +653,7 @@ fn machine_ports_must_be_usable_and_declared_once() {
             },
         ],
     );
-    assert!(validate_spec(&both).is_ok());
+    assert!(validate_spec(&both, &BTreeMap::new()).is_ok());
 }
 
 #[test]
@@ -646,6 +664,7 @@ fn a_machine_port_keeps_a_service_off_the_machine_that_claims_it() {
         Service {
             spec: with_ports(
                 ServiceSpec {
+                    mounts: Vec::new(),
                     on: Some("m1".into()),
                     ..spec("a")
                 },
@@ -729,6 +748,7 @@ fn a_pinned_machine_port_conflict_is_rejected_at_submission() {
     );
     let pinned = with_ports(
         ServiceSpec {
+            mounts: Vec::new(),
             on: Some("m1".into()),
             ..spec("b")
         },
@@ -752,6 +772,7 @@ fn updating_a_service_into_a_claimed_port_moves_it_off_that_machine() {
         Service {
             spec: with_ports(
                 ServiceSpec {
+                    mounts: Vec::new(),
                     on: Some("m1".into()),
                     ..spec("a")
                 },
@@ -819,4 +840,154 @@ fn machine_port_labels_read_as_the_operator_writes_them() {
         .label(),
         "127.0.0.1:3430"
     );
+}
+
+// ---- Volumes and Pinned Services (stories 38-44) ----------------------------
+
+fn with_mount(mut spec: ServiceSpec, volume: &str, path: &str) -> ServiceSpec {
+    spec.mounts.push(crate::domain::Mount {
+        volume: volume.into(),
+        path: path.into(),
+    });
+    spec
+}
+
+fn state_with_volume(machines: &[&str], volume: &str, on: &str) -> DesiredState {
+    let mut state = state_with_machines(machines);
+    state.create_volume(volume.into(), on.into()).unwrap();
+    state
+}
+
+#[test]
+fn a_volume_is_declared_once_and_needs_a_usable_name() {
+    let mut state = state_with_machines(&["m1"]);
+    assert!(state.create_volume("data".into(), "m1".into()).is_ok());
+    assert_eq!(state.volumes["data"].machine, "m1");
+    assert!(
+        state
+            .create_volume("data".into(), "m1".into())
+            .unwrap_err()
+            .contains("already exists")
+    );
+    for bad in ["", "-data", "a b", "../escape"] {
+        assert!(
+            state.create_volume(bad.into(), "m1".into()).is_err(),
+            "volume name {bad:?} should be rejected"
+        );
+    }
+}
+
+#[test]
+fn a_volume_can_be_declared_on_a_machine_that_has_not_joined_yet() {
+    let mut state = state_with_machines(&["m1"]);
+    // The Volume waits for its Machine, like a Service waits for its Machine.
+    assert!(state.create_volume("data".into(), "m9".into()).is_ok());
+    assert_eq!(state.volumes["data"].machine, "m9");
+}
+
+#[test]
+fn a_service_using_a_volume_runs_only_on_that_volumes_machine() {
+    let mut state = state_with_volume(&["m1", "m2"], "data", "m2");
+    state
+        .create_service(with_mount(spec("web"), "data", "/config"))
+        .unwrap();
+    place_unassigned_services(&mut state);
+    // m1 is emptier, but the data is on m2 and never moves.
+    assert_eq!(state.services["web"].machine.as_deref(), Some("m2"));
+}
+
+#[test]
+fn a_service_waiting_for_its_volumes_machine_says_so() {
+    let mut state = state_with_volume(&["m1"], "data", "m3");
+    state
+        .create_service(with_mount(spec("web"), "data", "/config"))
+        .unwrap();
+    place_unassigned_services(&mut state);
+    assert_eq!(state.services["web"].machine, None);
+    let reason = waiting_reason(&state.services["web"].spec, &state);
+    assert!(
+        reason.contains("no Machine named m3") && reason.contains("data"),
+        "unexpected reason: {reason}"
+    );
+}
+
+#[test]
+fn a_service_must_mount_a_declared_volume_at_a_usable_path() {
+    let mut state = state_with_volume(&["m1"], "data", "m1");
+    // Not declared: refused at submission, not left waiting.
+    let err = state
+        .create_service(with_mount(spec("a"), "nope", "/config"))
+        .unwrap_err();
+    assert!(err.contains("no Volume named 'nope'"), "{err}");
+
+    for bad in ["config", "/", "/proc", "/dev/null", "/sys/fs", "/etc/hosts"] {
+        let err = state
+            .create_service(with_mount(spec("a"), "data", bad))
+            .unwrap_err();
+        assert!(err.contains("mount path"), "path {bad:?} gave: {err}");
+    }
+    assert!(state.services.is_empty());
+
+    // One Volume mounted twice in one Service is one mount written twice.
+    let twice = with_mount(with_mount(spec("a"), "data", "/one"), "data", "/two");
+    assert!(
+        state
+            .create_service(twice)
+            .unwrap_err()
+            .contains("mounted twice")
+    );
+}
+
+#[test]
+fn a_service_cannot_reach_two_machines_data_or_contradict_its_volume() {
+    let mut state = state_with_volume(&["m1", "m2"], "data", "m1");
+    state.create_volume("other".into(), "m2".into()).unwrap();
+
+    // Data never moves, so one Instance cannot mount two Machines' Volumes.
+    let two_machines = with_mount(with_mount(spec("a"), "data", "/one"), "other", "/two");
+    let err = state.create_service(two_machines).unwrap_err();
+    assert!(err.contains("different Machines"), "{err}");
+
+    // A declaration pinned elsewhere can never be placed: refused now.
+    let contradicting = ServiceSpec {
+        on: Some("m2".into()),
+        ..with_mount(spec("b"), "data", "/config")
+    };
+    let err = state.create_service(contradicting).unwrap_err();
+    assert!(err.contains("Volume 'data' is on m1"), "{err}");
+}
+
+#[test]
+fn deleting_a_volume_in_use_is_refused_and_names_its_users() {
+    let mut state = state_with_volume(&["m1"], "data", "m1");
+    state
+        .create_service(with_mount(spec("web"), "data", "/config"))
+        .unwrap();
+    let err = state.delete_volume("data").unwrap_err();
+    assert!(err.contains("used by Services: web"), "{err}");
+    assert!(state.volumes.contains_key("data"));
+
+    // Removing the Service leaves the data (story 40): the Volume stays, and
+    // can then be deleted on its own.
+    state.delete_service("web");
+    assert!(state.volumes.contains_key("data"));
+    assert!(state.delete_volume("data").is_ok());
+    assert!(state.volumes.is_empty());
+    assert!(
+        state
+            .delete_volume("data")
+            .unwrap_err()
+            .contains("does not exist")
+    );
+}
+
+#[test]
+fn a_volume_shows_which_services_use_it_and_which_machine_holds_it() {
+    let mut state = state_with_volume(&["m1"], "data", "m1");
+    state
+        .create_service(with_mount(spec("web"), "data", "/config"))
+        .unwrap();
+    assert_eq!(state.volume_users("data"), vec!["web".to_string()]);
+    assert_eq!(state.volume_names_on("m1"), vec!["data".to_string()]);
+    assert!(state.volume_names_on("m2").is_empty());
 }

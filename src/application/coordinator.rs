@@ -21,13 +21,13 @@
 use super::keeper::{HeartbeatRequest, HeartbeatResponse, JoinRequest};
 use crate::domain::{self, DesiredState, LabelChangeError, ObservedState, ServiceStatus};
 use crate::domain::{
-    DnsEntry, InstanceReport, LabelConstraint, MachinePort, RoutingPeer, ServiceSpec,
+    DnsEntry, InstanceReport, LabelConstraint, MachinePort, Mount, RoutingPeer, ServiceSpec,
 };
 use anyhow::Result;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -91,6 +91,9 @@ impl CoordinatorAppService {
         }
         let services = desired.services_assigned_to(&name);
         let subnet_index = desired.machines.get(&name).and_then(|m| m.subnet_index);
+        // The Volumes whose data lives on this Machine: its Keeper keeps a
+        // directory for each and deletes the ones that stop being declared.
+        let volumes = desired.volume_names_on(&name);
 
         let now = SystemTime::now();
         let mut observed = self.observed.lock().await;
@@ -104,6 +107,7 @@ impl CoordinatorAppService {
             dns_entries,
             subnet_index,
             peers,
+            volumes,
         }))
     }
 
@@ -157,13 +161,42 @@ impl CoordinatorAppService {
     }
 
     /// Remove a Service (domain: `delete_service`). Its Instance is removed by
-    /// its Keeper at the next heartbeat.
+    /// its Keeper at the next heartbeat. Its Volumes are untouched.
     pub async fn delete_service(&self, name: String) -> Result<()> {
         let mut desired = self.desired.lock().await;
         if !desired.delete_service(&name) {
             return Err(anyhow::anyhow!("service '{name}' does not exist"));
         }
         self.save(&desired).await
+    }
+
+    /// Declare a Volume on a Machine (domain: `create_volume`).
+    pub async fn create_volume(&self, name: String, machine: String) -> Result<VolumeView> {
+        let mut desired = self.desired.lock().await;
+        desired
+            .create_volume(name.clone(), machine)
+            .map_err(anyhow::Error::msg)?;
+        self.save(&desired).await?;
+        Ok(self.volume_view(&name, &desired))
+    }
+
+    /// Remove a Volume (domain: `delete_volume`). Its Keeper deletes the data
+    /// at the next heartbeat.
+    pub async fn delete_volume(&self, name: String) -> Result<()> {
+        let mut desired = self.desired.lock().await;
+        desired.delete_volume(&name).map_err(anyhow::Error::msg)?;
+        self.save(&desired).await
+    }
+
+    /// Everything `volume ls` shows: each Volume with its Machine and its users
+    /// (story 44).
+    pub async fn list_volumes(&self) -> Vec<VolumeView> {
+        let desired = self.desired.lock().await;
+        desired
+            .volumes
+            .keys()
+            .map(|name| self.volume_view(name, &desired))
+            .collect()
     }
 
     /// Everything `service ls` shows.
@@ -242,9 +275,19 @@ impl CoordinatorAppService {
             on: spec.on.clone(),
             constraints: spec.constraints.clone(),
             ports: spec.ports.clone(),
+            mounts: spec.mounts.clone(),
             machine: desired.services[name].machine.clone(),
             state,
             restarts,
+        }
+    }
+
+    /// Project one Volume into what `volume ls` shows.
+    fn volume_view(&self, name: &str, desired: &DesiredState) -> VolumeView {
+        VolumeView {
+            name: name.to_string(),
+            machine: desired.volumes[name].machine.clone(),
+            users: desired.volume_users(name),
         }
     }
 }
@@ -265,11 +308,32 @@ pub struct ServiceView {
     /// Machine ports: ports on the Machine running the Service, forwarded to
     /// its Instance (PRD 0002).
     pub ports: Vec<MachinePort>,
+    /// Volumes mounted into the Instance. A Service mounting one is pinned to
+    /// that Volume's Machine.
+    #[serde(default)]
+    pub mounts: Vec<Mount>,
     /// The Machine this Service is assigned to.
     pub machine: Option<String>,
     pub state: ServiceStateView,
     /// Restarts performed by the Keeper for the current Instance.
     pub restarts: u32,
+}
+
+/// What `volume ls` shows for one Volume.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct VolumeView {
+    pub name: String,
+    /// The Machine whose disk holds the data.
+    pub machine: String,
+    /// Names of the Services that mount it.
+    pub users: Vec<String>,
+}
+
+/// A Volume to declare: its name and the Machine it lives on.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct VolumeRequest {
+    pub name: String,
+    pub machine: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -290,6 +354,9 @@ pub struct HeartbeatReply {
     pub subnet_index: Option<u8>,
     /// Other Machines to route to, with the LAN address each is reached through.
     pub peers: Vec<RoutingPeer>,
+    /// The Volumes whose data lives on this Machine: their Keeper keeps a
+    /// directory for each of them.
+    pub volumes: Vec<String>,
 }
 
 /// What `machine ls` shows for one Machine.
@@ -335,6 +402,8 @@ pub fn router(coord: CoordinatorAppServiceRef) -> Router {
             "/api/v1/services/{name}",
             get(get_service).put(update_service).delete(delete_service),
         )
+        .route("/api/v1/volumes", get(list_volumes).post(create_volume))
+        .route("/api/v1/volumes/{name}", delete(delete_volume))
         .with_state(coord)
 }
 
@@ -410,6 +479,7 @@ async fn handle_heartbeat(
         dns_entries: reply.dns_entries,
         subnet_index: reply.subnet_index,
         peers: reply.peers,
+        volumes: reply.volumes,
     }))
 }
 
@@ -488,4 +558,47 @@ async fn delete_service(
 
 async fn list_machines(State(c): State<CoordinatorAppServiceRef>) -> Json<Vec<MachineView>> {
     Json(c.list_machines().await)
+}
+
+async fn list_volumes(State(c): State<CoordinatorAppServiceRef>) -> Json<Vec<VolumeView>> {
+    Json(c.list_volumes().await)
+}
+
+/// Declare a Volume on a Machine (story 38). A duplicate name is rejected, like
+/// a duplicate Service name.
+async fn create_volume(
+    State(c): State<CoordinatorAppServiceRef>,
+    Json(req): Json<VolumeRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    if req.name.trim().is_empty() || req.machine.trim().is_empty() {
+        return Err(ApiError::bad_request("a Volume needs a name and a Machine"));
+    }
+    match c.create_volume(req.name, req.machine).await {
+        Ok(view) => Ok((StatusCode::CREATED, Json(view))),
+        Err(e) if e.to_string().contains("already exists") => {
+            Err(ApiError::new(StatusCode::CONFLICT, format!("{e:#}")))
+        }
+        Err(e) if e.to_string().contains("invalid volume name") => {
+            Err(ApiError::bad_request(format!("{e:#}")))
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Remove a Volume (story 43). A Volume still mounted by a Service is refused:
+/// the data loss would be invisible to that Service.
+async fn delete_volume(
+    State(c): State<CoordinatorAppServiceRef>,
+    Path(name): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    match c.delete_volume(name.clone()).await {
+        Ok(()) => Ok(StatusCode::NO_CONTENT),
+        Err(e) if e.to_string().contains("does not exist") => Err(ApiError::not_found(format!(
+            "Volume '{name}' does not exist"
+        ))),
+        Err(e) if e.to_string().contains("is used by") => {
+            Err(ApiError::new(StatusCode::CONFLICT, format!("{e:#}")))
+        }
+        Err(e) => Err(e.into()),
+    }
 }

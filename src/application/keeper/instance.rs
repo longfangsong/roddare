@@ -5,11 +5,12 @@
 use super::SharedKeeperState;
 use super::reconcile::Keeper;
 use crate::domain::restart::RestartTracker;
-use crate::domain::{InstancePhase, ServiceSpec};
+use crate::domain::{InstancePhase, Mount, ServiceSpec};
 use crate::infra::{container, network};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 impl Keeper {
     /// Every Service with a record in this Machine's state dir, mapped to the
@@ -84,6 +85,14 @@ impl Keeper {
         let net = network::setup_instance(&spec.name, &self.state_dir, subnet_index)?;
         let netns_path = PathBuf::from("/run/netns").join(&net.netns);
 
+        // Each Volume the Service mounts is a directory on this Machine, made
+        // ready before the container is created so the mount source exists.
+        let mounts = spec
+            .mounts
+            .iter()
+            .map(|mount| self.prepare_volume_mount(mount, rootfs, user))
+            .collect::<Result<Vec<_>>>()?;
+
         eprintln!(
             "roddare: creating Instance '{}' on {} ({})",
             spec.name, self.machine, net.ip
@@ -102,6 +111,7 @@ impl Keeper {
             dns_server: &network::gateway_for(subnet_index),
             ip: &net.ip,
             overlay_dir: &instance_dir.join("overlay"),
+            mounts: &mounts,
         };
         container::create_and_start(&container_spec)?;
 
@@ -117,7 +127,8 @@ impl Keeper {
     }
 
     /// Remove one Instance: its container, its bundle, and its network
-    /// namespace + allocation. The image store is untouched (shared).
+    /// namespace + allocation. The image store is untouched (shared), and so
+    /// are the Volumes it mounted: their data outlives the Instance (story 40).
     pub(super) fn remove_instance(&self, svc_name: &str) -> Result<()> {
         container::remove(svc_name)?;
         network::teardown_instance(svc_name, &self.state_dir)?;
@@ -127,5 +138,64 @@ impl Keeper {
                 .with_context(|| format!("removing {}", instance_dir.display()))?;
         }
         Ok(())
+    }
+
+    /// Make one Volume ready to be mounted into a new Instance: its directory
+    /// exists, and on its first mount — an empty directory — it is initialised
+    /// the way Docker initialises a named volume: with the image's content at
+    /// that path when the image has any, and handed to the user the Instance
+    /// runs as so it can write there.
+    fn prepare_volume_mount(
+        &self,
+        mount: &Mount,
+        rootfs: &Path,
+        user: (u32, u32),
+    ) -> Result<container::BindMount> {
+        let dir = self.state_dir.join("volumes").join(&mount.volume);
+        std::fs::create_dir_all(&dir)
+            .with_context(|| format!("creating Volume directory {}", dir.display()))?;
+        let empty = std::fs::read_dir(&dir)
+            .with_context(|| format!("reading Volume directory {}", dir.display()))?
+            .next()
+            .is_none();
+        if empty {
+            // The image's content at the mount path is what a fresh Volume
+            // starts with: a Service that ships default files at that path
+            // expects them, and after this first mount the data is the
+            // Volume's, not the image's.
+            let source = rootfs.join(mount.path.trim_start_matches('/'));
+            if source.is_dir() {
+                let status = Command::new("cp")
+                    .arg("-a")
+                    .arg(format!("{}/.", source.display()))
+                    .arg(&dir)
+                    .status()
+                    .context("spawning cp")?;
+                if !status.success() {
+                    bail!(
+                        "copying {} into Volume '{}' failed",
+                        source.display(),
+                        mount.volume
+                    );
+                }
+            }
+            let status = Command::new("chown")
+                .arg(format!("{}:{}", user.0, user.1))
+                .arg(&dir)
+                .status()
+                .context("spawning chown")?;
+            if !status.success() {
+                bail!(
+                    "handing Volume '{}' to {}:{} failed",
+                    mount.volume,
+                    user.0,
+                    user.1
+                );
+            }
+        }
+        Ok(container::BindMount {
+            source: dir,
+            destination: mount.path.clone(),
+        })
     }
 }

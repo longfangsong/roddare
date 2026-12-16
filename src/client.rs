@@ -2,7 +2,8 @@
 //! everything it does is available programmatically from day one.
 
 use crate::application::coordinator::{
-    ErrorResponse, LabelsRequest, MachineView, ServiceStateView, ServiceView,
+    ErrorResponse, LabelsRequest, MachineView, ServiceStateView, ServiceView, VolumeRequest,
+    VolumeView,
 };
 use crate::domain::ServiceSpec;
 use anyhow::{Context, Result, bail};
@@ -118,7 +119,9 @@ pub async fn service_ls(coordinator: &str, json: bool) -> Result<()> {
         return Ok(());
     }
     // ServiceView is Serialize-only on the server; deserialize via Value.
-    let header = ["NAME", "IMAGE", "PORTS", "MACHINE", "STATE", "RESTARTS"];
+    let header = [
+        "NAME", "IMAGE", "PORTS", "VOLUMES", "MACHINE", "STATE", "RESTARTS",
+    ];
     let rows: Vec<Vec<String>> = views
         .iter()
         .map(|v| {
@@ -134,9 +137,71 @@ pub async fn service_ls(coordinator: &str, json: bool) -> Result<()> {
                         .collect::<Vec<_>>()
                         .join(",")
                 },
+                if v.mounts.is_empty() {
+                    "-".into()
+                } else {
+                    v.mounts
+                        .iter()
+                        .map(|m| m.label())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                },
                 v.machine.clone().unwrap_or_else(|| "-".into()),
                 state_text(&v.state),
                 v.restarts.to_string(),
+            ]
+        })
+        .collect();
+    print_table(&header, &rows);
+    Ok(())
+}
+
+pub async fn volume_create(coordinator: &str, name: &str, machine: &str) -> Result<()> {
+    let client = Client::new(coordinator);
+    let body = serde_json::to_value(VolumeRequest {
+        name: name.to_string(),
+        machine: machine.to_string(),
+    })?;
+    Client::check(
+        client
+            .request(Method::POST, "/api/v1/volumes", Some(&body))
+            .await?,
+    )
+    .await?;
+    println!("volume '{name}' declared on {machine}");
+    Ok(())
+}
+
+pub async fn volume_rm(coordinator: &str, name: &str) -> Result<()> {
+    let client = Client::new(coordinator);
+    Client::check(
+        client
+            .request(Method::DELETE, &format!("/api/v1/volumes/{name}"), None)
+            .await?,
+    )
+    .await?;
+    println!("volume '{name}' removed");
+    Ok(())
+}
+
+pub async fn volume_ls(coordinator: &str, json: bool) -> Result<()> {
+    let views: Vec<VolumeView> = Client::new(coordinator).get_json("/api/v1/volumes").await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&views)?);
+        return Ok(());
+    }
+    let header = ["NAME", "MACHINE", "USERS"];
+    let rows: Vec<Vec<String>> = views
+        .iter()
+        .map(|v| {
+            vec![
+                v.name.clone(),
+                v.machine.clone(),
+                if v.users.is_empty() {
+                    "-".into()
+                } else {
+                    v.users.join(",")
+                },
             ]
         })
         .collect();

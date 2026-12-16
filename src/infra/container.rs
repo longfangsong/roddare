@@ -42,6 +42,14 @@ pub enum ContainerState {
     Missing,
 }
 
+/// A directory on the Machine bind-mounted into the Instance: a Volume.
+pub struct BindMount {
+    /// The directory on the Machine holding the data.
+    pub source: PathBuf,
+    /// Where it appears inside the Instance.
+    pub destination: String,
+}
+
 /// Everything needed to start one Instance, assembled by the caller.
 pub struct ContainerSpec<'a> {
     /// Service name; doubles as the runc container id and bundle directory name.
@@ -74,6 +82,8 @@ pub struct ContainerSpec<'a> {
     /// This Instance's writable-layer directory: the overlay's `upper/` and
     /// `work/` live inside it, and deleting it discards the writable layer.
     pub overlay_dir: &'a Path,
+    /// The Volumes mounted into this Instance, each already prepared on disk.
+    pub mounts: &'a [BindMount],
 }
 
 /// Create and start one Instance detached. Fails if a container with this id
@@ -243,23 +253,7 @@ fn generate_spec(spec: &ContainerSpec<'_>, resolv_conf: &Path, hosts: &Path) -> 
         ],
     };
     let env: Vec<String> = spec.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
-
-    serde_json::json!({
-        "ociVersion": "1.0.2",
-        "process": {
-            "terminal": false,
-            "user": {"uid": spec.user.0, "gid": spec.user.1},
-            "args": args,
-            "env": env,
-            "cwd": spec.cwd,
-            "capabilities": {"bounding": [], "effective": []},
-            "rlimits": [{"type": "RLIMIT_NOFILE", "hard": 65536, "soft": 65536}]
-        },
-        // The rootfs is an overlay stacked on the shared image store (see
-        // `prepare_bundle`), so the container writes to its own layer.
-        "root": {"path": "rootfs", "readonly": false},
-        "hostname": format!("roddare-{}", spec.service),
-        "mounts": [
+    let mut mounts = serde_json::json!([
             {"destination": "/proc", "type": "proc", "source": "proc"},
             {"destination": "/dev", "type": "tmpfs", "source": "tmpfs",
              "options": ["nosuid", "strictatime", "mode=755", "size=65536k"]},
@@ -290,7 +284,35 @@ fn generate_spec(spec: &ContainerSpec<'_>, resolv_conf: &Path, hosts: &Path) -> 
             {"destination": "/etc/hosts", "type": "bind",
              "source": hosts.to_string_lossy(),
              "options": ["rbind", "rprivate"]}
-        ],
+    ]);
+    // The Volumes the Service declares: each is a directory on this Machine
+    // bind-mounted where the operator asked for it.
+    let mounts = mounts.as_array_mut().expect("a JSON array");
+    for mount in spec.mounts {
+        mounts.push(serde_json::json!({
+            "destination": mount.destination,
+            "type": "bind",
+            "source": mount.source.to_string_lossy(),
+            "options": ["rbind", "rprivate"]
+        }));
+    }
+
+    serde_json::json!({
+        "ociVersion": "1.0.2",
+        "process": {
+            "terminal": false,
+            "user": {"uid": spec.user.0, "gid": spec.user.1},
+            "args": args,
+            "env": env,
+            "cwd": spec.cwd,
+            "capabilities": {"bounding": [], "effective": []},
+            "rlimits": [{"type": "RLIMIT_NOFILE", "hard": 65536, "soft": 65536}]
+        },
+        // The rootfs is an overlay stacked on the shared image store (see
+        // `prepare_bundle`), so the container writes to its own layer.
+        "root": {"path": "rootfs", "readonly": false},
+        "hostname": format!("roddare-{}", spec.service),
+        "mounts": mounts,
         "linux": {
             // The network namespace is pre-built by infra::network; runc joins
             // it instead of creating a fresh one, so the veth/addresses survive.
@@ -358,6 +380,7 @@ mod tests {
             dns_server: "10.200.0.1",
             ip: "10.1.0.5",
             overlay_dir: Path::new("/var/lib/roddare/instances/web/overlay"),
+            mounts: &[],
         }
     }
 
@@ -452,6 +475,31 @@ mod tests {
             mount("/etc/hosts")["source"],
             "/run/roddare/bundles/web/hosts"
         );
+    }
+
+    #[test]
+    fn spec_mounts_the_declared_volumes_at_their_paths() {
+        let env: [(String, String); 0] = [];
+        let mounts = [BindMount {
+            source: PathBuf::from("/var/lib/roddare/volumes/data"),
+            destination: "/config".to_string(),
+        }];
+        let s = ContainerSpec {
+            mounts: &mounts,
+            ..spec(None, &env)
+        };
+        let config = generate_spec(
+            &s,
+            Path::new("/run/roddare/bundles/web/resolv.conf"),
+            Path::new("/run/roddare/bundles/web/hosts"),
+        );
+        let mounts = config["mounts"].as_array().unwrap();
+        let volume = mounts
+            .iter()
+            .find(|m| m["destination"] == "/config")
+            .expect("volume mount");
+        assert_eq!(volume["type"], "bind");
+        assert_eq!(volume["source"], "/var/lib/roddare/volumes/data");
     }
 
     #[test]
