@@ -62,6 +62,7 @@ mod tests {
             ports: Vec::new(),
             name: name.to_string(),
             image: image.to_string(),
+            user: None,
             command: None,
             env: BTreeMap::new(),
             on: None,

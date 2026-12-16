@@ -59,7 +59,18 @@ impl Keeper {
             "roddare: ensuring image {} for '{}/{}'",
             spec.image, self.machine, spec.name
         );
-        let rootfs = crate::infra::image::pull(&spec.image, &store).await?;
+        let image = crate::infra::image::pull(&spec.image, &store).await?;
+        let rootfs = &image.rootfs;
+
+        // What the image declares is the base; the declaration overrides it.
+        let args = image.config.command(spec.command.as_deref());
+        let env = image.config.env_with(&spec.env);
+        let user = match spec.user.as_deref().or(image.config.user.as_deref()) {
+            Some(user) => crate::infra::image::resolve_user(rootfs, user).with_context(|| {
+                format!("resolving the user of '{}/{}'", self.machine, spec.name)
+            })?,
+            None => (0, 0),
+        };
 
         // Network namespace + address on this Machine's subnet. Reused across
         // restarts of the same Service (network.rs keeps allocations stable), so
@@ -77,16 +88,13 @@ impl Keeper {
             "roddare: creating Instance '{}' on {} ({})",
             spec.name, self.machine, net.ip
         );
-        let env: Vec<(String, String)> = spec
-            .env
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
         let container_spec = container::ContainerSpec {
             service: &spec.name,
-            rootfs: &rootfs,
-            command: spec.command.as_deref(),
+            rootfs,
+            args: args.as_deref(),
             env: &env,
+            user,
+            cwd: image.config.working_dir(),
             netns_path: &netns_path,
             // The in-Machine DNS proxy replaces this once it exists; until then
             // the bridge gateway is a placeholder that resolves nothing.

@@ -48,12 +48,19 @@ pub struct ContainerSpec<'a> {
     pub service: &'a str,
     /// Extracted rootfs directory (from [`super::image::pull`]).
     pub rootfs: &'a Path,
-    /// Command to run as the container's init process. `None` means the image
-    /// declares no usable command and roddare has no entrypoint support yet;
-    /// a placeholder keeps the container alive instead of crash-looping.
-    pub command: Option<&'a [String]>,
-    /// Environment variables, as `K=V` pairs.
+    /// Full argv for the container's init process, already composed from the
+    /// image's entrypoint/cmd and the Service's declaration. `None` means
+    /// neither declares a command; a placeholder keeps the container alive
+    /// instead of crash-looping.
+    pub args: Option<&'a [String]>,
+    /// Environment variables, as `K=V` pairs, already merged from the image's
+    /// config and the Service's declaration.
     pub env: &'a [(String, String)],
+    /// Numeric ids the init process runs as (resolved from the image's `User`
+    /// and the declaration by the caller).
+    pub user: (u32, u32),
+    /// Working directory of the init process.
+    pub cwd: &'a str,
     /// Path of the network namespace this Instance runs in
     /// (`/run/netns/<name>`, from [`super::network`]). runc joins it instead of
     /// creating a fresh one, so the veth and addresses survive.
@@ -187,9 +194,9 @@ fn prepare_bundle(spec: &ContainerSpec<'_>) -> Result<PathBuf> {
 /// Generate a minimal OCI runtime spec. Compliance bar: runc 1.x accepts it
 /// (verified on the target Machines), not full spec conformance.
 fn generate_spec(spec: &ContainerSpec<'_>, resolv_conf: &Path) -> serde_json::Value {
-    let args: Vec<String> = match spec.command {
-        Some(cmd) => cmd.to_vec(),
-        // No command declared and no image entrypoint support yet: a placeholder
+    let args: Vec<String> = match spec.args {
+        Some(args) => args.to_vec(),
+        // Neither the Service nor the image declares a command: a placeholder
         // that stays alive. An instantly-exiting container would read as a crash
         // and send the Keeper into its restart back-off loop.
         None => vec![
@@ -198,22 +205,16 @@ fn generate_spec(spec: &ContainerSpec<'_>, resolv_conf: &Path) -> serde_json::Va
             "echo 'roddare: no command declared for this Service' && sleep infinity".to_string(),
         ],
     };
-    let mut env = vec![
-        "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_string(),
-        "HOME=/root".to_string(),
-    ];
-    for (k, v) in spec.env {
-        env.push(format!("{k}={v}"));
-    }
+    let env: Vec<String> = spec.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
 
     serde_json::json!({
         "ociVersion": "1.0.2",
         "process": {
             "terminal": false,
-            "user": {"uid": 0, "gid": 0},
+            "user": {"uid": spec.user.0, "gid": spec.user.1},
             "args": args,
             "env": env,
-            "cwd": "/",
+            "cwd": spec.cwd,
             "capabilities": {"bounding": [], "effective": []},
             "rlimits": [{"type": "RLIMIT_NOFILE", "hard": 1024, "soft": 1024}]
         },
@@ -282,12 +283,14 @@ fn run_runc_quiet(args: &[&str], bundle: &Path) -> Result<()> {
 mod tests {
     use super::*;
 
-    fn spec<'a>(command: Option<&'a [String]>, env: &'a [(String, String)]) -> ContainerSpec<'a> {
+    fn spec<'a>(args: Option<&'a [String]>, env: &'a [(String, String)]) -> ContainerSpec<'a> {
         ContainerSpec {
             service: "web",
             rootfs: Path::new("/store/rootfs"),
-            command,
+            args,
             env,
+            user: (65532, 65532),
+            cwd: "/config",
             netns_path: Path::new("/run/netns/roddare-web"),
             dns_server: "10.200.0.1",
         }
@@ -323,6 +326,10 @@ mod tests {
         // Env from the Service declaration is present.
         let env = config["process"]["env"].as_array().unwrap();
         assert!(env.iter().any(|e| e == "PORT=80"));
+        // The caller's user and working directory reach the spec.
+        assert_eq!(config["process"]["user"]["uid"], 65532);
+        assert_eq!(config["process"]["user"]["gid"], 65532);
+        assert_eq!(config["process"]["cwd"], "/config");
     }
 
     #[test]

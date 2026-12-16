@@ -167,6 +167,10 @@ enum ServiceCmd {
         /// Environment variable (K=V), repeatable.
         #[arg(long = "env")]
         env: Vec<String>,
+        /// User to run the container as (uid, name, uid:gid or name:group);
+        /// overrides the image's USER.
+        #[arg(long)]
+        user: Option<String>,
         /// Placement constraint: only this Machine may run the Service.
         #[arg(long)]
         on: Option<String>,
@@ -178,7 +182,8 @@ enum ServiceCmd {
         /// Repeatable.
         #[arg(long = "port")]
         ports: Vec<String>,
-        /// Command for the container, after `--`.
+        /// Command for the container, after `--`. Replaces the image's Cmd;
+        /// the image's Entrypoint still comes first.
         #[arg(last = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },
@@ -243,6 +248,7 @@ async fn main() -> Result<()> {
                 name,
                 image,
                 env,
+                user,
                 on,
                 constraints,
                 ports,
@@ -257,6 +263,7 @@ async fn main() -> Result<()> {
                         Some(command)
                     },
                     env: parse_key_values(&env)?,
+                    user,
                     on,
                     constraints: parse_constraints(&constraints)?,
                     ports: parse_machine_ports(&ports)?,
@@ -275,8 +282,8 @@ async fn main() -> Result<()> {
         },
         Cmd::Image { cmd } => match cmd {
             ImageCmd::Pull { reference, store } => {
-                let rootfs = infra::image::pull(&reference, &store).await?;
-                println!("{}", rootfs.display());
+                let image = infra::image::pull(&reference, &store).await?;
+                println!("{}", image.rootfs.display());
                 Ok(())
             }
         },
@@ -313,15 +320,18 @@ async fn main() -> Result<()> {
                 dns_server,
                 command,
             } => {
+                let env = [("PATH".to_string(), infra::image::DEFAULT_PATH.to_string())];
                 let spec = infra::container::ContainerSpec {
                     service: &service,
                     rootfs: &rootfs,
-                    command: if command.is_empty() {
+                    args: if command.is_empty() {
                         None
                     } else {
                         Some(&command)
                     },
-                    env: &[],
+                    env: &env,
+                    user: (0, 0),
+                    cwd: "/",
                     netns_path: &netns_path,
                     dns_server: &dns_server,
                 };

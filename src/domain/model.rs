@@ -86,11 +86,14 @@ pub struct ServiceSpec {
     pub name: String,
     /// Image from a public registry.
     pub image: String,
-    /// Overrides the image's command.
+    /// Overrides the image's `Cmd`; the image's `Entrypoint` still precedes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
+    /// Overrides the image's `User`: `uid`, `name`, `uid:gid` or `name:group`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
     /// Placement constraint: only this Machine may run the Service.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on: Option<String>,
