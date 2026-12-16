@@ -156,4 +156,15 @@ retry 30 "roddare-web2 container removed" \
 echo "PASS: web2 removed, container gone"
 
 echo ""
+echo "=== Step 8: a container has a writable rootfs, /tmp, /dev and /sys ==="
+# The container only stays running when every check passes: if one fails the
+# script exits at once and the Service shows as restarting instead of running.
+# Writing to /etc (not just /tmp) proves the overlay layer is really there.
+"$BIN" --coordinator "$COORD" service run fscheck --image alpine -- sh -c \
+  'set -e; echo hi > /tmp/probe; echo hi > /etc/probe; cat /dev/null; head -c 16 /dev/urandom > /dev/null; ls /sys > /dev/null; grep -q "roddare-fscheck" /etc/hosts; sleep 3600' \
+  >/dev/null
+wait_service_state fscheck running 90 >/dev/null
+echo "PASS: container wrote to its rootfs and /tmp, opened /dev/null, read /sys and /etc/hosts"
+
+echo ""
 echo "ALL STEPS PASSED"

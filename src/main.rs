@@ -321,6 +321,10 @@ async fn main() -> Result<()> {
                 command,
             } => {
                 let env = [("PATH".to_string(), infra::image::DEFAULT_PATH.to_string())];
+                let overlay_dir = default_state_dir()
+                    .join("instances")
+                    .join(&service)
+                    .join("overlay");
                 let spec = infra::container::ContainerSpec {
                     service: &service,
                     rootfs: &rootfs,
@@ -334,6 +338,8 @@ async fn main() -> Result<()> {
                     cwd: "/",
                     netns_path: &netns_path,
                     dns_server: &dns_server,
+                    ip: "127.0.0.1",
+                    overlay_dir: &overlay_dir,
                 };
                 infra::container::create_and_start(&spec)?;
                 println!("{:?}", infra::container::state(&service)?);

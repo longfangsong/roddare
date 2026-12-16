@@ -68,6 +68,12 @@ pub struct ContainerSpec<'a> {
     /// Address to write into the container's `/etc/resolv.conf`. Today this is
     /// the Machine's DNS proxy; Step 6 wires the proxy itself up.
     pub dns_server: &'a str,
+    /// The Instance's bridge address, written into its `/etc/hosts` next to its
+    /// hostname.
+    pub ip: &'a str,
+    /// This Instance's writable-layer directory: the overlay's `upper/` and
+    /// `work/` live inside it, and deleting it discards the writable layer.
+    pub overlay_dir: &'a Path,
 }
 
 /// Create and start one Instance detached. Fails if a container with this id
@@ -76,7 +82,7 @@ pub struct ContainerSpec<'a> {
 pub fn create_and_start(spec: &ContainerSpec<'_>) -> Result<()> {
     let bundle = prepare_bundle(spec)?;
 
-    let config = generate_spec(spec, &bundle.join("resolv.conf"));
+    let config = generate_spec(spec, &bundle.join("resolv.conf"), &bundle.join("hosts"));
     std::fs::write(
         bundle.join("config.json"),
         serde_json::to_string_pretty(&config)?,
@@ -147,12 +153,16 @@ fn bundle_dir(service: &str) -> PathBuf {
     PathBuf::from("/run/roddare/bundles").join(service)
 }
 
-/// Prepare the bundle directory: clear leftovers, bind-mount the image store's
-/// rootfs in, and write this container's private resolv.conf. The resolv.conf
-/// lives in the bundle (not inside the rootfs) and is mounted over
-/// `/etc/resolv.conf` by the OCI spec, so the shared image store stays
-/// read-only — until per-container overlay upperdirs land, writing through the
-/// bind mount would mutate every container using that image.
+/// Prepare the bundle directory: clear leftovers, stack an overlay on the
+/// image store's rootfs so the Instance gets a writable layer of its own, and
+/// write this container's private resolv.conf and hosts. Those two live in the
+/// bundle (not inside the rootfs) and are mounted over `/etc/resolv.conf` and
+/// `/etc/hosts` by the OCI spec.
+///
+/// The overlay's `upper/` and `work/` live in the Instance's own directory
+/// (`spec.overlay_dir`), not in the bundle: the bundle is on tmpfs, and overlay
+/// needs upper and work on a real filesystem. Deleting the Instance directory
+/// is what discards the writable layer.
 fn prepare_bundle(spec: &ContainerSpec<'_>) -> Result<PathBuf> {
     let bundle = bundle_dir(spec.service);
 
@@ -167,16 +177,34 @@ fn prepare_bundle(spec: &ContainerSpec<'_>) -> Result<PathBuf> {
     }
     std::fs::create_dir_all(bundle.join("rootfs"))?;
 
+    let upper = spec.overlay_dir.join("upper");
+    let work = spec.overlay_dir.join("work");
+    for dir in [&upper, &work] {
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("creating overlay directory {}", dir.display()))?;
+    }
+    let options = format!(
+        "lowerdir={},upperdir={},workdir={}",
+        spec.rootfs.display(),
+        upper.display(),
+        work.display()
+    );
     let status = Command::new("mount")
         .args([
-            "--bind",
-            &spec.rootfs.to_string_lossy(),
+            "-t",
+            "overlay",
+            "overlay",
+            "-o",
+            &options,
             &bundle.join("rootfs").to_string_lossy(),
         ])
         .status()
-        .context("spawning mount --bind")?;
+        .context("spawning mount -t overlay")?;
     if !status.success() {
-        bail!("mount --bind {} failed", spec.rootfs.display());
+        bail!(
+            "mount -t overlay -o {options} {} failed",
+            bundle.join("rootfs").display()
+        );
     }
 
     std::fs::write(
@@ -188,12 +216,21 @@ fn prepare_bundle(spec: &ContainerSpec<'_>) -> Result<PathBuf> {
     )
     .context("writing resolv.conf")?;
 
+    std::fs::write(
+        bundle.join("hosts"),
+        format!(
+            "127.0.0.1 localhost\n{} roddare-{}\n",
+            spec.ip, spec.service
+        ),
+    )
+    .context("writing hosts")?;
+
     Ok(bundle)
 }
 
 /// Generate a minimal OCI runtime spec. Compliance bar: runc 1.x accepts it
 /// (verified on the target Machines), not full spec conformance.
-fn generate_spec(spec: &ContainerSpec<'_>, resolv_conf: &Path) -> serde_json::Value {
+fn generate_spec(spec: &ContainerSpec<'_>, resolv_conf: &Path, hosts: &Path) -> serde_json::Value {
     let args: Vec<String> = match spec.args {
         Some(args) => args.to_vec(),
         // Neither the Service nor the image declares a command: a placeholder
@@ -216,16 +253,42 @@ fn generate_spec(spec: &ContainerSpec<'_>, resolv_conf: &Path) -> serde_json::Va
             "env": env,
             "cwd": spec.cwd,
             "capabilities": {"bounding": [], "effective": []},
-            "rlimits": [{"type": "RLIMIT_NOFILE", "hard": 1024, "soft": 1024}]
+            "rlimits": [{"type": "RLIMIT_NOFILE", "hard": 65536, "soft": 65536}]
         },
-        "root": {"path": "rootfs", "readonly": true},
+        // The rootfs is an overlay stacked on the shared image store (see
+        // `prepare_bundle`), so the container writes to its own layer.
+        "root": {"path": "rootfs", "readonly": false},
         "hostname": format!("roddare-{}", spec.service),
         "mounts": [
             {"destination": "/proc", "type": "proc", "source": "proc"},
             {"destination": "/dev", "type": "tmpfs", "source": "tmpfs",
              "options": ["nosuid", "strictatime", "mode=755", "size=65536k"]},
+            {"destination": "/dev/pts", "type": "devpts", "source": "devpts",
+             "options": ["nosuid", "noexec", "newinstance", "ptmxmode=0666", "mode=0620", "gid=5"]},
+            {"destination": "/dev/shm", "type": "tmpfs", "source": "shm",
+             "options": ["nosuid", "noexec", "nodev", "mode=1777", "size=65536k"]},
+            // The standard device nodes the host already has: an empty /dev
+            // tmpfs breaks every image that redirects to /dev/null or reads
+            // /dev/urandom.
+            {"destination": "/dev/null", "type": "bind", "source": "/dev/null",
+             "options": ["rbind", "rprivate", "rw", "nosuid", "noexec"]},
+            {"destination": "/dev/zero", "type": "bind", "source": "/dev/zero",
+             "options": ["rbind", "rprivate", "rw", "nosuid", "noexec"]},
+            {"destination": "/dev/full", "type": "bind", "source": "/dev/full",
+             "options": ["rbind", "rprivate", "rw", "nosuid", "noexec"]},
+            {"destination": "/dev/random", "type": "bind", "source": "/dev/random",
+             "options": ["rbind", "rprivate", "rw", "nosuid", "noexec"]},
+            {"destination": "/dev/urandom", "type": "bind", "source": "/dev/urandom",
+             "options": ["rbind", "rprivate", "rw", "nosuid", "noexec"]},
+            {"destination": "/dev/tty", "type": "bind", "source": "/dev/tty",
+             "options": ["rbind", "rprivate", "rw", "nosuid", "noexec"]},
+            {"destination": "/sys", "type": "sysfs", "source": "sysfs",
+             "options": ["nosuid", "noexec", "nodev", "ro"]},
             {"destination": "/etc/resolv.conf", "type": "bind",
              "source": resolv_conf.to_string_lossy(),
+             "options": ["rbind", "rprivate"]},
+            {"destination": "/etc/hosts", "type": "bind",
+             "source": hosts.to_string_lossy(),
              "options": ["rbind", "rprivate"]}
         ],
         "linux": {
@@ -293,6 +356,8 @@ mod tests {
             cwd: "/config",
             netns_path: Path::new("/run/netns/roddare-web"),
             dns_server: "10.200.0.1",
+            ip: "10.1.0.5",
+            overlay_dir: Path::new("/var/lib/roddare/instances/web/overlay"),
         }
     }
 
@@ -305,7 +370,11 @@ mod tests {
             "daemon off;".to_string(),
         ];
         let s = spec(Some(&command), &env);
-        let config = generate_spec(&s, Path::new("/run/roddare/bundles/web/resolv.conf"));
+        let config = generate_spec(
+            &s,
+            Path::new("/run/roddare/bundles/web/resolv.conf"),
+            Path::new("/run/roddare/bundles/web/hosts"),
+        );
 
         let namespaces = config["linux"]["namespaces"].as_array().unwrap();
         let network = namespaces
@@ -333,12 +402,65 @@ mod tests {
     }
 
     #[test]
+    fn spec_gives_the_container_a_writable_root_and_a_usable_filesystem() {
+        let env: [(String, String); 0] = [];
+        let s = spec(None, &env);
+        let config = generate_spec(
+            &s,
+            Path::new("/run/roddare/bundles/web/resolv.conf"),
+            Path::new("/run/roddare/bundles/web/hosts"),
+        );
+        // The rootfs is an overlay: the container may write to its own layer.
+        assert_eq!(config["root"]["readonly"], false);
+        // A network service needs more than 1024 open files.
+        assert_eq!(config["process"]["rlimits"][0]["hard"], 65536);
+        assert_eq!(config["process"]["rlimits"][0]["soft"], 65536);
+
+        let mounts = config["mounts"].as_array().unwrap();
+        let mount = |destination: &str| {
+            mounts
+                .iter()
+                .find(|m| m["destination"] == destination)
+                .unwrap_or_else(|| panic!("no mount at {destination}"))
+        };
+        // An empty /dev tmpfs breaks every image that uses /dev/null or
+        // /dev/urandom: the standard nodes are there, plus pts and shm.
+        for device in [
+            "/dev/null",
+            "/dev/zero",
+            "/dev/full",
+            "/dev/random",
+            "/dev/urandom",
+            "/dev/tty",
+        ] {
+            assert_eq!(mount(device)["type"], "bind");
+            assert_eq!(mount(device)["source"], device);
+        }
+        assert_eq!(mount("/dev/pts")["type"], "devpts");
+        assert_eq!(mount("/dev/shm")["type"], "tmpfs");
+        // /sys is readable but not writable.
+        assert_eq!(mount("/sys")["type"], "sysfs");
+        assert!(
+            mount("/sys")["options"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|o| o == "ro")
+        );
+        // /etc/hosts is roddare's, like resolv.conf.
+        assert_eq!(
+            mount("/etc/hosts")["source"],
+            "/run/roddare/bundles/web/hosts"
+        );
+    }
+
+    #[test]
     fn spec_without_command_uses_a_placeholder_that_stays_alive() {
         // A container with no command must not exit instantly (the Keeper would
         // read it as a crash and restart-loop); the placeholder sleeps.
         let env: [(String, String); 0] = [];
         let s = spec(None, &env);
-        let config = generate_spec(&s, Path::new("/x/resolv.conf"));
+        let config = generate_spec(&s, Path::new("/x/resolv.conf"), Path::new("/x/hosts"));
         let args = config["process"]["args"].as_array().unwrap();
         assert!(
             args.iter()

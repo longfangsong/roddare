@@ -88,6 +88,7 @@ impl Keeper {
             "roddare: creating Instance '{}' on {} ({})",
             spec.name, self.machine, net.ip
         );
+        let instance_dir = self.state_dir.join("instances").join(&spec.name);
         let container_spec = container::ContainerSpec {
             service: &spec.name,
             rootfs,
@@ -99,11 +100,12 @@ impl Keeper {
             // The in-Machine DNS proxy replaces this once it exists; until then
             // the bridge gateway is a placeholder that resolves nothing.
             dns_server: &network::gateway_for(subnet_index),
+            ip: &net.ip,
+            overlay_dir: &instance_dir.join("overlay"),
         };
         container::create_and_start(&container_spec)?;
 
         // Stamp the spec so reconcile sees this Instance as matching next time.
-        let instance_dir = self.state_dir.join("instances").join(&spec.name);
         std::fs::create_dir_all(&instance_dir)
             .with_context(|| format!("creating {}", instance_dir.display()))?;
         std::fs::write(instance_dir.join("spec.json"), spec.spec_json())
