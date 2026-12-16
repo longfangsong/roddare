@@ -272,6 +272,7 @@ impl CoordinatorAppService {
             image: spec.image.clone(),
             command: spec.command.clone(),
             env: spec.env.clone(),
+            user: spec.user.clone(),
             on: spec.on.clone(),
             constraints: spec.constraints.clone(),
             ports: spec.ports.clone(),
@@ -303,6 +304,9 @@ pub struct ServiceView {
     pub image: String,
     pub command: Option<Vec<String>>,
     pub env: BTreeMap<String, String>,
+    /// Overrides the image's `User`: `uid`, `name`, `uid:gid` or `name:group`.
+    #[serde(default)]
+    pub user: Option<String>,
     pub on: Option<String>,
     pub constraints: Vec<LabelConstraint>,
     /// Machine ports: ports on the Machine running the Service, forwarded to
@@ -515,7 +519,13 @@ async fn get_service(
     State(c): State<CoordinatorAppServiceRef>,
     Path(name): Path<String>,
 ) -> Result<Json<ServiceView>, ApiError> {
-    Ok(Json(c.get_service(name).await?))
+    match c.get_service(name.clone()).await {
+        Ok(view) => Ok(Json(view)),
+        Err(e) if e.to_string().contains("does not exist") => Err(ApiError::not_found(format!(
+            "Service '{name}' does not exist"
+        ))),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// Create a Service. A duplicate name is rejected (story 19); updating an
