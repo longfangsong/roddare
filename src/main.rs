@@ -370,28 +370,28 @@ async fn main() -> Result<()> {
                     ports: parse_machine_ports(&ports)?,
                     mounts: parse_mounts(&volumes)?,
                 };
-                client::service_run(&api, &spec).await
+                client::upsert_service(&api, &spec).await
             }
-            ServiceCmd::Ls { json } => client::service_ls(&api, json).await,
-            ServiceCmd::Show { name, json } => client::service_show(&api, &name, json).await,
-            ServiceCmd::Rm { name } => client::service_rm(&api, &name).await,
+            ServiceCmd::Ls { json } => client::list_services(&api, json).await,
+            ServiceCmd::Show { name, json } => client::show_service(&api, &name, json).await,
+            ServiceCmd::Rm { name } => client::remove_service(&api, &name).await,
         },
         Cmd::Machine { cmd } => match cmd {
-            MachineCmd::Ls { json } => client::machine_ls(&api, json).await,
+            MachineCmd::Ls { json } => client::list_machines(&api, json).await,
             MachineCmd::Label { machine, changes } => {
                 let (add, remove) = parse_label_changes(&changes)?;
-                client::machine_label(&api, &machine, add, remove).await
+                client::label_machine(&api, &machine, add, remove).await
             }
         },
         Cmd::Volume { cmd } => match cmd {
-            VolumeCmd::Create { name, on } => client::volume_create(&api, &name, &on).await,
-            VolumeCmd::Ls { json } => client::volume_ls(&api, json).await,
-            VolumeCmd::Rm { name } => client::volume_rm(&api, &name).await,
+            VolumeCmd::Create { name, on } => client::create_volume(&api, &name, &on).await,
+            VolumeCmd::Ls { json } => client::list_volumes(&api, json).await,
+            VolumeCmd::Rm { name } => client::remove_volume(&api, &name).await,
         },
         Cmd::Key { cmd } => match cmd {
-            KeyCmd::Create { name } => client::key_create(&api, &name).await,
-            KeyCmd::Ls { json } => client::key_ls(&api, json).await,
-            KeyCmd::Revoke { name } => client::key_revoke(&api, &name).await,
+            KeyCmd::Create { name } => client::create_key(&api, &name).await,
+            KeyCmd::Ls { json } => client::list_keys(&api, json).await,
+            KeyCmd::Revoke { name } => client::revoke_key(&api, &name).await,
         },
         Cmd::Image { cmd } => match cmd {
             ImageCmd::Pull { reference, store } => {

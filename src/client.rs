@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 /// `service run` on an existing name updates that Service. The create endpoint
 /// rejects duplicates (story 19), so the client checks first.
-pub async fn service_run(client: &Client, spec: &ServiceSpec) -> Result<()> {
+pub async fn upsert_service(client: &Client, spec: &ServiceSpec) -> Result<()> {
     match client.service_get(&spec.name).await {
         Ok(_) => {
             client.service_update(&spec.name, spec).await?;
@@ -25,7 +25,7 @@ pub async fn service_run(client: &Client, spec: &ServiceSpec) -> Result<()> {
     Ok(())
 }
 
-pub async fn service_rm(client: &Client, name: &str) -> Result<()> {
+pub async fn remove_service(client: &Client, name: &str) -> Result<()> {
     client.service_delete(name).await?;
     println!("service '{name}' removed");
     Ok(())
@@ -34,7 +34,7 @@ pub async fn service_rm(client: &Client, name: &str) -> Result<()> {
 /// `service show`: everything one Service declares and how it is doing — the
 /// same data as its entry in `service ls --json`, readable by default. A
 /// missing Service fails with the API's message (404).
-pub async fn service_show(client: &Client, name: &str, json: bool) -> Result<()> {
+pub async fn show_service(client: &Client, name: &str, json: bool) -> Result<()> {
     let view: ServiceView = client.service_get(name).await?;
     if json {
         println!("{}", serde_json::to_string_pretty(&view)?);
@@ -94,7 +94,7 @@ pub async fn service_show(client: &Client, name: &str, json: bool) -> Result<()>
     Ok(())
 }
 
-pub async fn service_ls(client: &Client, json: bool) -> Result<()> {
+pub async fn list_services(client: &Client, json: bool) -> Result<()> {
     let views: Vec<ServiceView> = client.service_list().await?;
     if json {
         println!("{}", serde_json::to_string_pretty(&views)?);
@@ -126,19 +126,19 @@ pub async fn service_ls(client: &Client, json: bool) -> Result<()> {
     Ok(())
 }
 
-pub async fn volume_create(client: &Client, name: &str, machine: &str) -> Result<()> {
+pub async fn create_volume(client: &Client, name: &str, machine: &str) -> Result<()> {
     client.volume_create(name, machine).await?;
     println!("volume '{name}' declared on {machine}");
     Ok(())
 }
 
-pub async fn volume_rm(client: &Client, name: &str) -> Result<()> {
+pub async fn remove_volume(client: &Client, name: &str) -> Result<()> {
     client.volume_delete(name).await?;
     println!("volume '{name}' removed");
     Ok(())
 }
 
-pub async fn volume_ls(client: &Client, json: bool) -> Result<()> {
+pub async fn list_volumes(client: &Client, json: bool) -> Result<()> {
     let views: Vec<VolumeView> = client.volume_list().await?;
     if json {
         println!("{}", serde_json::to_string_pretty(&views)?);
@@ -163,7 +163,7 @@ pub async fn volume_ls(client: &Client, json: bool) -> Result<()> {
     Ok(())
 }
 
-pub async fn machine_ls(client: &Client, json: bool) -> Result<()> {
+pub async fn list_machines(client: &Client, json: bool) -> Result<()> {
     let views: Vec<MachineView> = client.machine_list().await?;
     if json {
         println!("{}", serde_json::to_string_pretty(&views)?);
@@ -197,7 +197,7 @@ pub async fn machine_ls(client: &Client, json: bool) -> Result<()> {
     Ok(())
 }
 
-pub async fn machine_label(
+pub async fn label_machine(
     client: &Client,
     machine: &str,
     add: BTreeMap<String, String>,
@@ -208,13 +208,13 @@ pub async fn machine_label(
     Ok(())
 }
 
-pub async fn key_create(client: &Client, name: &str) -> Result<()> {
+pub async fn create_key(client: &Client, name: &str) -> Result<()> {
     let created = client.key_create(name).await?;
     println!("Access key '{}': {}", created.name, created.key);
     Ok(())
 }
 
-pub async fn key_ls(client: &Client, json: bool) -> Result<()> {
+pub async fn list_keys(client: &Client, json: bool) -> Result<()> {
     let views: Vec<AccessKeyView> = client.key_list().await?;
     if json {
         println!("{}", serde_json::to_string_pretty(&views)?);
@@ -226,7 +226,7 @@ pub async fn key_ls(client: &Client, json: bool) -> Result<()> {
     Ok(())
 }
 
-pub async fn key_revoke(client: &Client, name: &str) -> Result<()> {
+pub async fn revoke_key(client: &Client, name: &str) -> Result<()> {
     client.key_revoke(name).await?;
     println!("Access key '{name}' revoked");
     Ok(())
