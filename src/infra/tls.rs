@@ -28,7 +28,7 @@ impl TlsListener {
 
         let certs: Vec<CertificateDer<'static>> = pem_blocks(&cert_pem, "CERTIFICATE")
             .into_iter()
-            .map(|bytes| CertificateDer::from(bytes))
+            .map(CertificateDer::from)
             .collect();
         if certs.is_empty() {
             bail!("no CERTIFICATE block in {}", cert_path.display());
