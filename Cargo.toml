@@ -1,3 +1,7 @@
+[workspace]
+members = ["crates/roddare-sdk"]
+resolver = "3"
+
 [package]
 name = "roddare"
 version = "0.1.0"
@@ -5,12 +9,16 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1.0.105"
+base64 = "0.22"
+rustls = "0.23"
+tokio-rustls = "0.26"
 axum = "0.8.9"
 clap = { version = "4.6.10", features = ["derive", "env"] }
 flate2 = "1.0"
 hex = "0.4.3"
 oci-distribution = { version = "0.11", default-features = false, features = ["rustls-tls"] }
 reqwest = { version = "0.13.5", features = ["json"] }
+roddare-sdk = { path = "crates/roddare-sdk" }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 sha2 = "0.10"

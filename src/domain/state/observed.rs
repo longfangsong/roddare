@@ -49,6 +49,18 @@ impl ObservedState {
         }
     }
 
+    /// Record a Machine's LAN address at join time, before its first heartbeat.
+    pub fn record_lan_ip(&mut self, machine: String, lan_ip: String) {
+        self.machines.entry(machine).or_default().lan_ip = Some(lan_ip);
+    }
+
+    /// Whether any joined Machine has reported this LAN address.
+    pub fn has_lan_ip(&self, ip: &str) -> bool {
+        self.machines
+            .values()
+            .any(|o| o.lan_ip.as_deref() == Some(ip))
+    }
+
     pub fn last_heartbeat(&self, machine: &str) -> Option<SystemTime> {
         self.machines.get(machine)?.last_heartbeat
     }

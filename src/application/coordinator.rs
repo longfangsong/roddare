@@ -20,17 +20,20 @@
 
 use super::keeper::{HeartbeatRequest, HeartbeatResponse, JoinRequest};
 use crate::domain::{self, DesiredState, LabelChangeError, ObservedState, ServiceStatus};
-use crate::domain::{
-    DnsEntry, InstanceReport, LabelConstraint, MachinePort, Mount, RoutingPeer, ServiceSpec,
-};
+use crate::domain::{DnsEntry, InstanceReport, RoutingPeer, ServiceSpec};
 use anyhow::Result;
-use axum::extract::{Path, State};
+use axum::extract::{ConnectInfo, Path, Request, State};
 use axum::http::StatusCode;
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use serde::{Deserialize, Serialize};
+use roddare_sdk::{
+    AccessKeyCreated, AccessKeyRequest, AccessKeyView, COORDINATOR_NAME, ErrorResponse,
+    LabelsRequest, MachineView, ServiceStateView, ServiceView, VolumeRequest, VolumeView,
+};
 use std::collections::BTreeMap;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -39,6 +42,9 @@ pub type CoordinatorAppServiceRef = Arc<CoordinatorAppService>;
 
 pub struct CoordinatorAppService {
     state_path: PathBuf,
+    /// The Machine this Coordinator runs on: its bridge gateway is advertised
+    /// as the reserved cluster-internal name (ADR 0008).
+    own_machine: String,
     /// The Desired state. Persisted on every change (ADR 0003).
     desired: tokio::sync::Mutex<DesiredState>,
     /// What Keepers report. In memory only; rebuilt from heartbeats after a
@@ -47,12 +53,89 @@ pub struct CoordinatorAppService {
 }
 
 impl CoordinatorAppService {
-    pub fn new(state_path: PathBuf, desired: DesiredState) -> Self {
+    pub fn new(state_path: PathBuf, desired: DesiredState, own_machine: String) -> Self {
         CoordinatorAppService {
             state_path,
+            own_machine,
             desired: tokio::sync::Mutex::new(desired),
             observed: tokio::sync::Mutex::new(ObservedState::default()),
         }
+    }
+
+    /// Whether a request from `ip` comes from inside the cluster: a Machine's
+    /// cluster subnet (`10.<index>.0.0/24`) or an already-joined Machine's LAN
+    /// address (ADR 0008). Everything else is outside and needs an Access key.
+    pub async fn is_in_cluster_source(&self, ip: IpAddr) -> bool {
+        let desired = self.desired.lock().await;
+        let observed = self.observed.lock().await;
+        if let IpAddr::V4(v4) = ip {
+            let octets = v4.octets();
+            if octets[0] == 10
+                && desired
+                    .machines
+                    .values()
+                    .any(|m| m.subnet_index == Some(octets[1]))
+            {
+                return true;
+            }
+        }
+        observed.has_lan_ip(&ip.to_string())
+    }
+
+    /// Whether `secret` matches a stored Access key.
+    pub async fn verify_access_key(&self, secret: &str) -> bool {
+        self.desired
+            .lock()
+            .await
+            .verify_access_key(secret)
+            .is_some()
+    }
+
+    /// This Machine's cluster subnet index, once it has joined.
+    pub async fn own_subnet_index(&self) -> Option<u8> {
+        self.desired
+            .lock()
+            .await
+            .machines
+            .get(&self.own_machine)
+            .and_then(|m| m.subnet_index)
+    }
+
+    /// This Machine's LAN address, once its Keeper has reported it.
+    pub async fn own_lan_ip(&self) -> Option<String> {
+        self.observed
+            .lock()
+            .await
+            .lan_ip_of(&self.own_machine)
+            .map(str::to_string)
+    }
+
+    pub async fn list_access_keys(&self) -> Vec<AccessKeyView> {
+        let desired = self.desired.lock().await;
+        desired
+            .access_keys
+            .keys()
+            .map(|name| AccessKeyView { name: name.clone() })
+            .collect()
+    }
+
+    /// Create a named Access key; the plaintext is returned once.
+    pub async fn create_access_key(&self, name: String) -> Result<AccessKeyCreated> {
+        let mut desired = self.desired.lock().await;
+        let key = desired
+            .create_access_key(name.clone())
+            .map_err(anyhow::Error::msg)?;
+        self.save(&desired).await?;
+        Ok(AccessKeyCreated { name, key })
+    }
+
+    /// Revoke an Access key immediately.
+    pub async fn revoke_access_key(&self, name: String) -> Result<()> {
+        let mut desired = self.desired.lock().await;
+        if !desired.revoke_access_key(&name) {
+            return Err(anyhow::anyhow!("Access key '{name}' does not exist"));
+        }
+        self.save(&desired).await
     }
 
     // ---- Orchestration ------------------------------------------------------
@@ -66,12 +149,23 @@ impl CoordinatorAppService {
     }
 
     /// A Keeper joins under its Machine name (domain: `join_machine`). A new
-    /// or relabelled Machine may make waiting Services placeable.
-    pub async fn join(&self, name: String, labels: BTreeMap<String, String>) -> Result<()> {
+    /// or relabelled Machine may make waiting Services placeable. The Keeper's
+    /// LAN address is recorded so its later heartbeats count as in-cluster.
+    pub async fn join(
+        &self,
+        name: String,
+        labels: BTreeMap<String, String>,
+        lan_ip: Option<String>,
+    ) -> Result<()> {
         let mut desired = self.desired.lock().await;
-        desired.join_machine(name, labels);
+        desired.join_machine(name.clone(), labels);
         domain::place_unassigned_services(&mut desired);
-        self.save(&desired).await
+        self.save(&desired).await?;
+        drop(desired);
+        if let Some(ip) = lan_ip {
+            self.observed.lock().await.record_lan_ip(name, ip);
+        }
+        Ok(())
     }
 
     /// Record what a Machine's Keeper reports and hand back its full assignment,
@@ -98,7 +192,18 @@ impl CoordinatorAppService {
         let now = SystemTime::now();
         let mut observed = self.observed.lock().await;
         observed.record_heartbeat(name.clone(), instances, lan_ip, now);
-        let dns_entries = domain::dns_entries(&desired, &observed);
+        let mut dns_entries = domain::dns_entries(&desired, &observed);
+        if let Some(index) = desired
+            .machines
+            .get(&self.own_machine)
+            .and_then(|m| m.subnet_index)
+        {
+            dns_entries.push(DnsEntry {
+                name: COORDINATOR_NAME.to_string(),
+                ip: format!("10.{index}.0.1"),
+            });
+            dns_entries.sort_by(|a, b| a.name.cmp(&b.name));
+        }
         // Peers are computed after recording this heartbeat so a Machine that has
         // just reported its LAN address becomes a route target immediately.
         let peers = domain::routing_peers(&desired, &observed, &name);
@@ -294,62 +399,7 @@ impl CoordinatorAppService {
     }
 }
 
-// ---- Operator API models (command line -> Coordinator) ---------------------
-// The read/write shapes of the HTTP API. `service ls` and friends are views
-// over the two states, computed here; nothing outside this boundary sees them.
-
-/// What `service ls` shows for one Service.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct ServiceView {
-    pub name: String,
-    pub image: String,
-    pub command: Option<Vec<String>>,
-    pub env: BTreeMap<String, String>,
-    /// Overrides the image's `User`: `uid`, `name`, `uid:gid` or `name:group`.
-    #[serde(default)]
-    pub user: Option<String>,
-    pub on: Option<String>,
-    pub constraints: Vec<LabelConstraint>,
-    /// Machine ports: ports on the Machine running the Service, forwarded to
-    /// its Instance (PRD 0002).
-    pub ports: Vec<MachinePort>,
-    /// Volumes mounted into the Instance. A Service mounting one is pinned to
-    /// that Volume's Machine.
-    #[serde(default)]
-    pub mounts: Vec<Mount>,
-    /// The Machine this Service is assigned to.
-    pub machine: Option<String>,
-    pub state: ServiceStateView,
-    /// Restarts performed by the Keeper for the current Instance.
-    pub restarts: u32,
-}
-
-/// What `volume ls` shows for one Volume.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct VolumeView {
-    pub name: String,
-    /// The Machine whose disk holds the data.
-    pub machine: String,
-    /// Names of the Services that mount it.
-    pub users: Vec<String>,
-}
-
-/// A Volume to declare: its name and the Machine it lives on.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct VolumeRequest {
-    pub name: String,
-    pub machine: String,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "lowercase")]
-pub enum ServiceStateView {
-    Waiting { reason: String },
-    Starting,
-    Pulling,
-    Running,
-    Restarting { last_exit_code: Option<i64> },
-}
+// ---- Coordinator wire shapes ------------------------------------------------
 
 /// Everything one heartbeat response carries back to its Keeper.
 pub struct HeartbeatReply {
@@ -362,37 +412,6 @@ pub struct HeartbeatReply {
     /// The Volumes whose data lives on this Machine: their Keeper keeps a
     /// directory for each of them.
     pub volumes: Vec<String>,
-}
-
-/// What `machine ls` shows for one Machine.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct MachineView {
-    pub name: String,
-    pub labels: BTreeMap<String, String>,
-    /// Seconds since the last heartbeat, computed by the Coordinator.
-    pub heartbeat_age_secs: Option<u64>,
-    pub stale: bool,
-    /// Names of Services assigned to this Machine.
-    pub services: Vec<String>,
-    /// The Machine's slice of the cluster subnet space: its Instances live on
-    /// `10.<subnet_index>.0/24` (ADR 0006).
-    pub subnet_index: Option<u8>,
-    /// The Machine's LAN address as last reported by its Keeper; absent until
-    /// the first heartbeat carries it.
-    pub lan_ip: Option<String>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct LabelsRequest {
-    #[serde(default)]
-    pub add: BTreeMap<String, String>,
-    #[serde(default)]
-    pub remove: Vec<String>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct ErrorResponse {
-    pub error: String,
 }
 
 // ---- HTTP layer -------------------------------------------------------------
@@ -412,7 +431,36 @@ pub fn router(coord: CoordinatorAppServiceRef) -> Router {
         )
         .route("/api/v1/volumes", get(list_volumes).post(create_volume))
         .route("/api/v1/volumes/{name}", delete(delete_volume))
+        .route("/api/v1/keys", get(list_keys).post(create_key))
+        .route("/api/v1/keys/{name}", delete(revoke_key))
+        .layer(middleware::from_fn_with_state(coord.clone(), require_auth))
         .with_state(coord)
+}
+
+/// Every request must come from inside the cluster or carry a valid Access key
+/// (ADR 0008).
+async fn require_auth(
+    State(c): State<CoordinatorAppServiceRef>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if c.is_in_cluster_source(addr.ip()).await {
+        return next.run(req).await;
+    }
+    let key = req
+        .headers()
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match key {
+        Some(key) if c.verify_access_key(key).await => next.run(req).await,
+        _ => {
+            ApiError::new(StatusCode::UNAUTHORIZED, "missing or invalid Access key").into_response()
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -464,7 +512,7 @@ async fn join(
     if req.name.trim().is_empty() {
         return Err(ApiError::bad_request("machine name must not be empty"));
     }
-    c.join(req.name, req.labels).await?;
+    c.join(req.name, req.labels, req.lan_ip).await?;
     Ok(StatusCode::OK)
 }
 
@@ -614,5 +662,96 @@ async fn delete_volume(
             Err(ApiError::new(StatusCode::CONFLICT, format!("{e:#}")))
         }
         Err(e) => Err(e.into()),
+    }
+}
+
+async fn list_keys(State(c): State<CoordinatorAppServiceRef>) -> Json<Vec<AccessKeyView>> {
+    Json(c.list_access_keys().await)
+}
+
+async fn create_key(
+    State(c): State<CoordinatorAppServiceRef>,
+    Json(req): Json<AccessKeyRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    if req.name.trim().is_empty() {
+        return Err(ApiError::bad_request("Access key name must not be empty"));
+    }
+    match c.create_access_key(req.name).await {
+        Ok(created) => Ok((StatusCode::CREATED, Json(created))),
+        Err(e) if e.to_string().contains("already exists") => {
+            Err(ApiError::new(StatusCode::CONFLICT, format!("{e:#}")))
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+async fn revoke_key(
+    State(c): State<CoordinatorAppServiceRef>,
+    Path(name): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    match c.revoke_access_key(name.clone()).await {
+        Ok(()) => Ok(StatusCode::NO_CONTENT),
+        Err(e) if e.to_string().contains("does not exist") => Err(ApiError::not_found(format!(
+            "Access key '{name}' does not exist"
+        ))),
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn in_cluster_sources_include_subnets_and_joined_lan_addresses() {
+        let path =
+            std::env::temp_dir().join(format!("roddare-coord-test-{}.json", std::process::id()));
+        let desired = DesiredState::default();
+        let app = CoordinatorAppService::new(path, desired, "m1".to_string());
+        app.join("m1".to_string(), BTreeMap::new(), None)
+            .await
+            .unwrap();
+        app.join(
+            "m2".to_string(),
+            BTreeMap::new(),
+            Some("192.168.139.108".to_string()),
+        )
+        .await
+        .unwrap();
+        assert!(app.is_in_cluster_source("10.1.0.5".parse().unwrap()).await);
+        assert!(app.is_in_cluster_source("10.2.0.5".parse().unwrap()).await);
+        assert!(
+            app.is_in_cluster_source("192.168.139.108".parse().unwrap())
+                .await
+        );
+        assert!(!app.is_in_cluster_source("127.0.0.1".parse().unwrap()).await);
+        assert!(
+            !app.is_in_cluster_source("192.168.139.50".parse().unwrap())
+                .await
+        );
+    }
+
+    #[tokio::test]
+    async fn heartbeat_dns_entries_include_the_reserved_coordinator_name() {
+        let path = std::env::temp_dir().join(format!(
+            "roddare-coord-dns-test-{}.json",
+            std::process::id()
+        ));
+        let desired = DesiredState::default();
+        let app = CoordinatorAppService::new(path, desired, "m1".to_string());
+        app.join("m1".to_string(), BTreeMap::new(), None)
+            .await
+            .unwrap();
+        let reply = app
+            .handle_heartbeat("m1".to_string(), BTreeMap::new(), Vec::new(), None)
+            .await
+            .unwrap()
+            .unwrap();
+        let entry = reply
+            .dns_entries
+            .iter()
+            .find(|e| e.name == COORDINATOR_NAME)
+            .expect("coordinator entry");
+        assert_eq!(entry.ip, "10.1.0.1");
     }
 }

@@ -12,9 +12,12 @@ mod infra;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use domain::{LabelConstraint, MachinePort, Mount, PortBind, PortProtocol, ServiceSpec};
+use roddare_sdk::{COORDINATOR_PORT, Client as ApiClient};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 #[derive(Parser)]
 #[command(
@@ -30,6 +33,16 @@ struct Cli {
         default_value = "http://127.0.0.1:7777"
     )]
     coordinator: String,
+
+    /// Access key for operating the cluster from outside (or for a Keeper to
+    /// join). In-cluster Services need none.
+    #[arg(long, global = true, env = "RODDARE_ACCESS_KEY")]
+    access_key: Option<String>,
+
+    /// PEM certificate to trust when the Coordinator's external listener uses
+    /// TLS.
+    #[arg(long, global = true, env = "RODDARE_COORDINATOR_CERT")]
+    coordinator_cert: Option<PathBuf>,
 
     #[command(subcommand)]
     cmd: Cmd,
@@ -51,6 +64,12 @@ enum Cmd {
         /// Custom label for this Machine (k=v), repeatable.
         #[arg(long = "label", short = 'l')]
         labels: Vec<String>,
+        /// PEM certificate for optional TLS on the external listener.
+        #[arg(long)]
+        tls_cert: Option<PathBuf>,
+        /// PEM private key for optional TLS on the external listener.
+        #[arg(long)]
+        tls_key: Option<PathBuf>,
     },
     /// Add a Machine to an existing cluster and run its Keeper.
     Join {
@@ -77,6 +96,12 @@ enum Cmd {
     Volume {
         #[command(subcommand)]
         cmd: VolumeCmd,
+    },
+    /// Manage Access keys: named credentials for operating the cluster from
+    /// outside.
+    Key {
+        #[command(subcommand)]
+        cmd: KeyCmd,
     },
     /// Manage the local image store (runs on this Machine, no Coordinator).
     Image {
@@ -250,16 +275,52 @@ enum VolumeCmd {
     Rm { name: String },
 }
 
+#[derive(Subcommand)]
+enum KeyCmd {
+    /// Create a named Access key; prints the key once.
+    Create { name: String },
+    /// List Access keys by name.
+    Ls {
+        /// Print the raw API response as JSON instead of a table.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Revoke an Access key.
+    Revoke { name: String },
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Both rustls providers are compiled in by our dependencies; pick one
+    // explicitly so HTTPS clients and the optional TLS listener agree.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let cli = Cli::parse();
+    let api = build_api_client(
+        &cli.coordinator,
+        cli.access_key.as_deref(),
+        cli.coordinator_cert.as_deref(),
+    )?;
     match cli.cmd {
         Cmd::Init {
             name,
             listen,
             state,
             labels,
-        } => cmd_init(name, listen, state, parse_key_values(&labels)?).await,
+            tls_cert,
+            tls_key,
+        } => {
+            cmd_init(
+                name,
+                listen,
+                state,
+                parse_key_values(&labels)?,
+                cli.access_key.clone(),
+                cli.coordinator_cert.clone(),
+                tls_cert,
+                tls_key,
+            )
+            .await
+        }
         Cmd::Join {
             coordinator_addr,
             name,
@@ -270,6 +331,8 @@ async fn main() -> Result<()> {
                 coordinator: normalize_url(&coordinator_addr),
                 labels: parse_key_values(&labels)?,
                 state_dir: default_state_dir(),
+                access_key: cli.access_key.clone(),
+                coordinator_cert: cli.coordinator_cert.clone(),
             };
             // SIGTERM/SIGINT shut the Keeper down cleanly; its Instances keep
             // running (ADR 0003) and a restarted Keeper adopts them from its
@@ -307,27 +370,28 @@ async fn main() -> Result<()> {
                     ports: parse_machine_ports(&ports)?,
                     mounts: parse_mounts(&volumes)?,
                 };
-                client::service_run(&cli.coordinator, &spec).await
+                client::service_run(&api, &spec).await
             }
-            ServiceCmd::Ls { json } => client::service_ls(&cli.coordinator, json).await,
-            ServiceCmd::Show { name, json } => {
-                client::service_show(&cli.coordinator, &name, json).await
-            }
-            ServiceCmd::Rm { name } => client::service_rm(&cli.coordinator, &name).await,
+            ServiceCmd::Ls { json } => client::service_ls(&api, json).await,
+            ServiceCmd::Show { name, json } => client::service_show(&api, &name, json).await,
+            ServiceCmd::Rm { name } => client::service_rm(&api, &name).await,
         },
         Cmd::Machine { cmd } => match cmd {
-            MachineCmd::Ls { json } => client::machine_ls(&cli.coordinator, json).await,
+            MachineCmd::Ls { json } => client::machine_ls(&api, json).await,
             MachineCmd::Label { machine, changes } => {
                 let (add, remove) = parse_label_changes(&changes)?;
-                client::machine_label(&cli.coordinator, &machine, add, remove).await
+                client::machine_label(&api, &machine, add, remove).await
             }
         },
         Cmd::Volume { cmd } => match cmd {
-            VolumeCmd::Create { name, on } => {
-                client::volume_create(&cli.coordinator, &name, &on).await
-            }
-            VolumeCmd::Ls { json } => client::volume_ls(&cli.coordinator, json).await,
-            VolumeCmd::Rm { name } => client::volume_rm(&cli.coordinator, &name).await,
+            VolumeCmd::Create { name, on } => client::volume_create(&api, &name, &on).await,
+            VolumeCmd::Ls { json } => client::volume_ls(&api, json).await,
+            VolumeCmd::Rm { name } => client::volume_rm(&api, &name).await,
+        },
+        Cmd::Key { cmd } => match cmd {
+            KeyCmd::Create { name } => client::key_create(&api, &name).await,
+            KeyCmd::Ls { json } => client::key_ls(&api, json).await,
+            KeyCmd::Revoke { name } => client::key_revoke(&api, &name).await,
         },
         Cmd::Image { cmd } => match cmd {
             ImageCmd::Pull { reference, store } => {
@@ -409,55 +473,202 @@ async fn main() -> Result<()> {
 }
 
 /// Start the Coordinator and a Keeper for the first Machine in one process.
+#[allow(clippy::too_many_arguments)]
 async fn cmd_init(
     name: String,
     listen: String,
     state_path: PathBuf,
     labels: BTreeMap<String, String>,
+    access_key: Option<String>,
+    coordinator_cert: Option<PathBuf>,
+    tls_cert: Option<PathBuf>,
+    tls_key: Option<PathBuf>,
 ) -> Result<()> {
-    let desired = domain::load(&state_path).await?;
+    let mut desired = domain::load(&state_path).await?;
+    let initial_key = if desired.access_keys.is_empty() {
+        let key = desired
+            .create_access_key("default".to_string())
+            .map_err(anyhow::Error::msg)?;
+        domain::save_atomic(&state_path, &desired).await?;
+        println!("Access key 'default': {key}");
+        Some(key)
+    } else {
+        None
+    };
+    let keeper_key = access_key.or(initial_key);
+
     let coord = Arc::new(application::coordinator::CoordinatorAppService::new(
         state_path.clone(),
         desired,
+        name.clone(),
     ));
     // Place anything left unassigned by a previous run.
     coord.place_unassigned_services().await?;
 
-    let app = application::coordinator::router(coord);
-    let listener = tokio::net::TcpListener::bind(&listen)
-        .await
-        .with_context(|| format!("binding {listen}"))?;
+    let app = application::coordinator::router(coord.clone());
+    let tls_cert_for_keeper = tls_cert.clone();
+    let tls = match (tls_cert, tls_key) {
+        (Some(cert), Some(key)) => Some((cert, key)),
+        (None, None) => None,
+        _ => bail!("--tls-cert and --tls-key must be given together"),
+    };
+    let tls_enabled = tls.is_some();
+
+    let external_addr: SocketAddr = listen
+        .parse()
+        .with_context(|| format!("invalid listen address {listen}"))?;
+    let wildcard_same_port =
+        external_addr.ip().is_unspecified() && external_addr.port() == COORDINATOR_PORT;
+
+    if wildcard_same_port {
+        // The internal listener owns the bridge gateway on port 7777, so the
+        // external wildcard binds loopback now and the Machine's LAN address
+        // once the Keeper reports it (ADR 0008).
+        let loopback = SocketAddr::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            external_addr.port(),
+        );
+        let listener = tokio::net::TcpListener::bind(loopback)
+            .await
+            .with_context(|| format!("binding {loopback}"))?;
+        let router = app.clone();
+        let tls_clone = tls.clone();
+        tokio::spawn(async move {
+            if let Err(e) = serve_external(router, listener, tls_clone).await {
+                eprintln!("roddare: external Coordinator listener stopped: {e:#}");
+            }
+        });
+        let router = app.clone();
+        let coord = coord.clone();
+        let tls_clone = tls.clone();
+        tokio::spawn(async move {
+            loop {
+                if let Some(ip) = coord.own_lan_ip().await
+                    && let Ok(ip) = ip.parse::<std::net::Ipv4Addr>()
+                    && ip != std::net::Ipv4Addr::LOCALHOST
+                {
+                    let addr = SocketAddr::new(std::net::IpAddr::V4(ip), COORDINATOR_PORT);
+                    if let Ok(listener) = tokio::net::TcpListener::bind(addr).await {
+                        if let Err(e) =
+                            serve_external(router.clone(), listener, tls_clone.clone()).await
+                        {
+                            eprintln!("roddare: external LAN listener stopped: {e:#}");
+                        }
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        });
+    } else {
+        let listener = tokio::net::TcpListener::bind(external_addr)
+            .await
+            .with_context(|| format!("binding {listen}"))?;
+        let router = app.clone();
+        tokio::spawn(async move {
+            if let Err(e) = serve_external(router, listener, tls).await {
+                eprintln!("roddare: external Coordinator listener stopped: {e:#}");
+            }
+        });
+    }
+
+    // Internal listener: always on this Machine's bridge gateway, once its
+    // subnet index is known and the bridge exists (ADR 0008).
+    {
+        let router = app.clone();
+        let coord = coord.clone();
+        tokio::spawn(async move {
+            loop {
+                if let Some(index) = coord.own_subnet_index().await {
+                    let addr: SocketAddr = format!("10.{index}.0.1:{COORDINATOR_PORT}")
+                        .parse()
+                        .expect("bridge gateway address");
+                    if let Ok(listener) = tokio::net::TcpListener::bind(addr).await {
+                        eprintln!("roddare: Coordinator internal listener on http://{addr}");
+                        let make = router
+                            .clone()
+                            .into_make_service_with_connect_info::<SocketAddr>();
+                        if let Err(e) = axum::serve(listener, make).await {
+                            eprintln!("roddare: internal Coordinator listener stopped: {e:#}");
+                        }
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        });
+    }
+
     eprintln!(
-        "roddare: Coordinator listening on http://{listen}, state file {}",
+        "roddare: Coordinator listening on {}, state file {}",
+        listen,
         state_path.display()
     );
 
     // The Keeper of the first Machine talks to the local Coordinator. A
     // wildcard listen address still means 127.0.0.1 for this connection.
-    let port = listen
-        .rsplit_once(':')
-        .with_context(|| format!("invalid listen address {listen}"))?
-        .1;
-    let keeper_url = format!("http://127.0.0.1:{port}");
+    let port = external_addr.port();
+    let scheme = if tls_enabled { "https" } else { "http" };
+    let keeper_url = format!("{scheme}://127.0.0.1:{port}");
 
-    let server = async {
-        axum::serve(listener, app)
-            .await
-            .context("Coordinator server error")
-    };
+    let keeper_cert = coordinator_cert.or(tls_cert_for_keeper);
     let keeper = application::keeper::run(application::keeper::Config {
         machine: name,
         coordinator: keeper_url,
         labels,
         state_dir: default_state_dir(),
+        access_key: keeper_key,
+        coordinator_cert: keeper_cert,
     });
     // SIGTERM/SIGINT shut the process down cleanly. Instances keep running
     // (ADR 0003); a restarted Coordinator adopts them from its state dir.
     tokio::select! {
-        res = server => res,
         res = keeper => res,
         _ = shutdown_signal() => Ok(()),
     }
+}
+
+/// Serve the external listener, with TLS when the operator supplied a
+/// certificate and key.
+async fn serve_external(
+    router: axum::Router,
+    listener: tokio::net::TcpListener,
+    tls: Option<(PathBuf, PathBuf)>,
+) -> Result<()> {
+    let make = router.into_make_service_with_connect_info::<SocketAddr>();
+    match tls {
+        Some((cert, key)) => {
+            use axum::serve::ListenerExt;
+            let listener = infra::tls::TlsListener::new(listener, &cert, &key)?;
+            let listener = listener.tap_io(|_| {});
+            axum::serve(listener, make)
+                .await
+                .context("external TLS Coordinator server error")
+        }
+        None => axum::serve(listener, make)
+            .await
+            .context("external Coordinator server error"),
+    }
+}
+
+/// Build the SDK client used by the command line.
+fn build_api_client(
+    coordinator: &str,
+    access_key: Option<&str>,
+    cert_path: Option<&Path>,
+) -> Result<ApiClient> {
+    let mut client = ApiClient::at(&normalize_url(coordinator));
+    if let Some(key) = access_key {
+        client = client.access_key(key);
+    }
+    if let Some(path) = cert_path {
+        let pem = std::fs::read(path)
+            .with_context(|| format!("reading Coordinator certificate {}", path.display()))?;
+        client = client
+            .certificate_pem(&pem)
+            .map_err(|e| anyhow::anyhow!(e))?;
+    }
+    Ok(client)
 }
 
 /// Resolves when the process is asked to stop: Ctrl-C, or SIGTERM on Unix.

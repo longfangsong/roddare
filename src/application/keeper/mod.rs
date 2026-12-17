@@ -55,6 +55,25 @@ pub struct Config {
     /// per-Instance records (network allocations, spec stamps). Defaults to
     /// `/var/lib/roddare`; overridable for tests and unusual layouts.
     pub state_dir: PathBuf,
+    /// The Access key used to join (and to re-authenticate if the Machine's
+    /// LAN address changes). Heartbeats normally go without it (ADR 0008).
+    pub access_key: Option<String>,
+    /// Optional PEM certificate for an HTTPS Coordinator listener.
+    pub coordinator_cert: Option<PathBuf>,
+}
+
+/// Build the HTTP client the Keeper uses to talk to the Coordinator, trusting
+/// an operator-provided certificate if one was configured.
+pub(super) fn build_http(cfg: &Config) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder();
+    if let Some(path) = &cfg.coordinator_cert {
+        let pem = std::fs::read(path)
+            .with_context(|| format!("reading Coordinator certificate {}", path.display()))?;
+        let cert = reqwest::Certificate::from_pem(&pem)
+            .with_context(|| format!("parsing Coordinator certificate {}", path.display()))?;
+        builder = builder.add_root_certificate(cert);
+    }
+    builder.build().context("building HTTP client")
 }
 
 #[derive(Default)]
@@ -90,11 +109,11 @@ pub async fn run(cfg: Config) -> Result<()> {
     detected.insert("os".to_string(), "linux".to_string());
     detected.insert("arch".to_string(), detect_arch());
 
-    let http = reqwest::Client::new();
-    join(&http, &cfg, &detected).await?;
+    let http = build_http(&cfg)?;
 
     // Detect this Machine's LAN address so peers can route to its subnet (ADR
-    // 0006). We connect a UDP socket to a non-routable address to learn which
+    // 0006) and the Coordinator recognises its heartbeats as in-cluster (ADR
+    // 0008). We connect a UDP socket to a non-routable address to learn which
     // local interface the network stack would use; no packet is actually sent.
     let lan_ip = detect_lan_ip().await.unwrap_or_else(|| {
         eprintln!(
@@ -102,6 +121,8 @@ pub async fn run(cfg: Config) -> Result<()> {
         );
         String::from("127.0.0.1")
     });
+
+    join(&http, &cfg, &detected, &lan_ip).await?;
 
     eprintln!(
         "roddare: Keeper for Machine '{}' joined {} (labels: {}, lan_ip: {})",
@@ -126,6 +147,8 @@ pub async fn run(cfg: Config) -> Result<()> {
             coordinator: cfg.coordinator.clone(),
             labels: BTreeMap::new(),
             state_dir: cfg.state_dir.clone(),
+            access_key: cfg.access_key.clone(),
+            coordinator_cert: cfg.coordinator_cert.clone(),
         };
         let detected = detected.clone();
         let shared = shared.clone();

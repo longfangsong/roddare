@@ -43,6 +43,15 @@ pub fn validate_spec(spec: &ServiceSpec, volumes: &BTreeMap<String, Volume>) -> 
             spec.name
         ));
     }
+    if spec
+        .name
+        .eq_ignore_ascii_case(roddare_sdk::COORDINATOR_NAME)
+    {
+        return Err(format!(
+            "service name {:?} is reserved for the Coordinator",
+            spec.name
+        ));
+    }
     if spec.image.trim().is_empty() {
         return Err("image must not be empty".to_string());
     }

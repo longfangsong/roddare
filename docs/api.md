@@ -1,0 +1,231 @@
+# roddare 集群管理 API（v1）
+
+这份文档是编程接口的契约：命令行和官方 Rust SDK（`crates/roddare-sdk`）都只调用这里的端点。任何语言都可以直接按本文档调用。
+
+## 地址
+
+| 调用方 | 地址 |
+|---|---|
+| 集群内 **Service** | `http://coordinator.roddare:7777`（保留名 `coordinator`，裸 `coordinator` 也解析） |
+| 集群外（CLI / 脚本 / 网页） | Coordinator 的 `--listen` 地址，默认 `http://127.0.0.1:7777` |
+
+- `coordinator` 是保留名，不能用来声明 **Service**。
+- Coordinator 始终在本机 bridge gateway `10.<subnet_index>.0.1:7777` 提供内部明文 HTTP 监听，不受 `--listen` 影响。
+- 外部监听默认明文 HTTP；operator 可用 `--tls-cert`（完整证书链，叶子证书在前）与 `--tls-key` 开启 TLS（此时用 `https://`）。客户端用 `--coordinator-cert` 或 SDK 的 `certificate_pem` 提供签发它的 CA 证书；`roddare init` 开启 TLS 时也要用它让本机 Keeper 验证连接。
+- 外部监听写 `0.0.0.0:7777` 时，会绑定 loopback 和本机 LAN 地址，不占用 bridge gateway。
+
+## 认证
+
+- **集群内**请求（源 IP 在任一 Machine 的 `10.<index>.0.0/24` 子网内，或等于已加入 Machine 的 LAN 地址）不需要凭据。
+- 其他所有请求必须带 **Access key**：
+
+```
+Authorization: Bearer <access-key>
+```
+
+- Access key 全权、可单独吊销。`roddare init` 会创建名为 `default` 的初始 key 并只打印一次；之后用 `roddare key create/ls/revoke` 管理。
+- **Event** 与归因暂不在本版本范围（PRD 0003）。
+
+## 错误格式
+
+非 2xx 响应返回：
+
+```json
+{ "error": "human readable message" }
+```
+
+常见状态码：`400` 请求不合法，`401` 缺少或无效 Access key，`404` 对象不存在，`409` 冲突（重名、端口占用等），`500` 服务端错误。
+
+## 端点
+
+### 加入与心跳（Keeper → Coordinator）
+
+#### `POST /api/v1/join`
+
+```json
+{
+  "name": "m2",
+  "labels": { "os": "linux", "arch": "x86_64" },
+  "lan_ip": "192.168.139.108"
+}
+```
+
+成功返回 `200`，无响应体。`lan_ip` 可选；记录后该 Machine 的心跳被视为集群内请求。首次加入必须带 Access key。
+
+#### `POST /api/v1/machines/{name}/heartbeat`
+
+```json
+{
+  "labels": { "os": "linux", "arch": "x86_64" },
+  "instances": [
+    { "service": "web", "phase": "running", "restart_count": 0, "last_exit_code": null, "ip": "10.1.0.2" }
+  ],
+  "lan_ip": "192.168.139.108"
+}
+```
+
+返回 `200`：
+
+```json
+{
+  "services": [ /* ServiceSpec[]，分配给本 Machine 的全部 Service */ ],
+  "dns_entries": [ { "name": "web", "ip": "10.1.0.2" }, { "name": "coordinator", "ip": "10.1.0.1" } ],
+  "subnet_index": 2,
+  "peers": [ { "subnet_index": 1, "lan_ip": "192.168.139.99" } ],
+  "volumes": ["data"]
+}
+```
+
+`dns_entries` 每次全量下发；`coordinator` 条目指向 Coordinator 所在 Machine 的 bridge gateway。
+
+### Machines
+
+#### `GET /api/v1/machines`
+
+返回 `MachineView[]`：
+
+```json
+[
+  {
+    "name": "m1",
+    "labels": { "os": "linux", "arch": "x86_64" },
+    "heartbeat_age_secs": 2,
+    "stale": false,
+    "services": ["web"],
+    "subnet_index": 1,
+    "lan_ip": "192.168.139.99"
+  }
+]
+```
+
+#### `POST /api/v1/machines/{name}/labels`
+
+```json
+{ "add": { "gpu": "true" }, "remove": ["old"] }
+```
+
+成功返回 `200`，无响应体。`os`、`arch` 是探测标签，不能手工设置。
+
+### Services
+
+#### `GET /api/v1/services`
+
+返回 `ServiceView[]`。
+
+#### `GET /api/v1/services/{name}`
+
+返回一个 `ServiceView`；不存在返回 `404`。
+
+#### `POST /api/v1/services`
+
+请求体为 `ServiceSpec`，成功返回 `201` 和 `ServiceView`；重名返回 `409`。
+
+#### `PUT /api/v1/services/{name}`
+
+请求体为 `ServiceSpec`（`name` 必须与路径一致），成功返回 `200` 和 `ServiceView`。
+
+#### `DELETE /api/v1/services/{name}`
+
+成功返回 `204`，无响应体。
+
+`ServiceSpec`：
+
+```json
+{
+  "name": "web",
+  "image": "nginx:latest",
+  "command": ["nginx", "-g", "daemon off;"],
+  "env": { "A": "1" },
+  "user": "1000",
+  "on": "m1",
+  "constraints": [ { "key": "gpu", "value": "true" } ],
+  "ports": [ { "port": 8080, "protocol": "tcp", "bind": "any" } ],
+  "mounts": [ { "volume": "data", "path": "/data" } ]
+}
+```
+
+除 `name`、`image` 外都可省略。`ports[].protocol` 为 `tcp`（默认）或 `udp`；`ports[].bind` 为 `any`（默认）或 `loopback`。
+
+`ServiceView` 在 `ServiceSpec` 字段之外增加：
+
+```json
+{
+  "machine": "m1",
+  "state": { "kind": "running" },
+  "restarts": 0
+}
+```
+
+`state.kind` 取值：`waiting`（附 `reason`）、`starting`、`pulling`、`running`、`restarting`（附 `last_exit_code`）。
+
+### Volumes
+
+#### `GET /api/v1/volumes`
+
+返回 `VolumeView[]`：
+
+```json
+[ { "name": "data", "machine": "m1", "users": ["web"] } ]
+```
+
+#### `POST /api/v1/volumes`
+
+```json
+{ "name": "data", "machine": "m1" }
+```
+
+成功返回 `201` 和 `VolumeView`。
+
+#### `DELETE /api/v1/volumes/{name}`
+
+成功返回 `204`；仍被 Service 挂载时返回 `409`。
+
+### Access keys
+
+#### `GET /api/v1/keys`
+
+返回 `AccessKeyView[]`：
+
+```json
+[ { "name": "default" }, { "name": "laptop" } ]
+```
+
+#### `POST /api/v1/keys`
+
+```json
+{ "name": "laptop" }
+```
+
+成功返回 `201`，**明文 key 只在这里返回一次**：
+
+```json
+{ "name": "laptop", "key": "3f2a…" }
+```
+
+重名返回 `409`。
+
+#### `DELETE /api/v1/keys/{name}`
+
+成功返回 `204`；立即生效。
+
+## Rust SDK
+
+```toml
+[dependencies]
+roddare-sdk = { git = "https://github.com/longfangsong/roddare" }
+```
+
+```rust
+use roddare_sdk::Client;
+
+// 集群内 Service：保留名，无 Access key
+let client = Client::in_cluster();
+
+// 集群外：显式地址 + Access key；TLS 时用 certificate_pem 信任证书
+let client = Client::at("http://192.168.139.99:7777").access_key("…");
+
+let services = client.service_list().await?;
+let view = client.service_create(&spec).await?;
+```
+
+错误类型区分 `Error::Unreachable`（连不上 Coordinator）与 `Error::Api { status, message }`（API 拒绝）。

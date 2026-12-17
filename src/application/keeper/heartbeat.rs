@@ -26,10 +26,20 @@ pub(super) async fn heartbeat_once(
         "{}/api/v1/machines/{}/heartbeat",
         cfg.coordinator, cfg.machine
     );
-    match http.post(&url).json(&body).send().await {
+    let mut resp = http.post(&url).json(&body).send().await;
+    if let Ok(r) = &resp
+        && r.status() == reqwest::StatusCode::UNAUTHORIZED
+        && let Some(key) = &cfg.access_key
+    {
+        // A Machine whose LAN address changed looks external; re-authenticate
+        // with its Access key, which also lets the Coordinator learn the new
+        // address from the heartbeat body (ADR 0008).
+        resp = http.post(&url).bearer_auth(key).json(&body).send().await;
+    }
+    match resp {
         Ok(resp) if resp.status() == reqwest::StatusCode::NOT_FOUND => {
             // The Coordinator lost its state; re-join as the same Machine.
-            let _ = join(http, cfg, detected).await;
+            let _ = join(http, cfg, detected, lan_ip).await;
         }
         Ok(resp) if resp.status().is_success() => match resp.json::<HeartbeatResponse>().await {
             Ok(HeartbeatResponse {
@@ -70,19 +80,23 @@ pub(super) async fn join(
     http: &reqwest::Client,
     cfg: &Config,
     detected: &BTreeMap<String, String>,
+    lan_ip: &str,
 ) -> Result<()> {
     let mut labels = detected.clone();
     for (k, v) in &cfg.labels {
         labels.insert(k.clone(), v.clone());
     }
-    let resp = http
+    let mut req = http
         .post(format!("{}/api/v1/join", cfg.coordinator))
         .json(&JoinRequest {
             name: cfg.machine.clone(),
             labels,
-        })
-        .send()
-        .await?;
+            lan_ip: Some(lan_ip.to_string()),
+        });
+    if let Some(key) = &cfg.access_key {
+        req = req.bearer_auth(key);
+    }
+    let resp = req.send().await?;
     if !resp.status().is_success() {
         anyhow::bail!(
             "join rejected: HTTP {} {}",
@@ -122,6 +136,9 @@ pub struct JoinRequest {
     /// Detected and custom (`--label`) labels at join time.
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
+    /// This Machine's LAN address, so its heartbeats count as in-cluster.
+    #[serde(default)]
+    pub lan_ip: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

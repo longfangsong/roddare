@@ -46,6 +46,7 @@ fn sample_state() -> DesiredState {
         services,
         machines,
         volumes: BTreeMap::new(),
+        access_keys: BTreeMap::new(),
     }
 }
 
@@ -128,6 +129,7 @@ fn state_with_machines(names: &[&str]) -> DesiredState {
     DesiredState {
         services: BTreeMap::new(),
         volumes: BTreeMap::new(),
+        access_keys: BTreeMap::new(),
         machines: names
             .iter()
             .map(|n| ((*n).to_string(), machine(n, &[])))
@@ -157,6 +159,7 @@ fn least_loaded_qualifying_machine_wins() {
     let mut state = DesiredState {
         services: BTreeMap::new(),
         volumes: BTreeMap::new(),
+        access_keys: BTreeMap::new(),
         machines: [
             ("m1".to_string(), machine("m1", &[("gpu", "false")])),
             ("m2".to_string(), machine("m2", &[("gpu", "true")])),
@@ -990,4 +993,31 @@ fn a_volume_shows_which_services_use_it_and_which_machine_holds_it() {
     assert_eq!(state.volume_users("data"), vec!["web".to_string()]);
     assert_eq!(state.volume_names_on("m1"), vec!["data".to_string()]);
     assert!(state.volume_names_on("m2").is_empty());
+}
+
+#[test]
+fn access_keys_are_hashed_and_revocable() {
+    let mut state = DesiredState::default();
+    let key = state.create_access_key("laptop".into()).unwrap();
+    assert_eq!(state.verify_access_key(&key), Some("laptop"));
+    assert!(state.create_access_key("laptop".into()).is_err());
+    assert!(state.revoke_access_key("laptop"));
+    assert_eq!(state.verify_access_key(&key), None);
+}
+
+#[test]
+fn coordinator_is_a_reserved_service_name() {
+    let mut state = DesiredState::default();
+    let spec = ServiceSpec {
+        name: "coordinator".into(),
+        image: "alpine".into(),
+        command: None,
+        env: BTreeMap::new(),
+        user: None,
+        on: None,
+        constraints: Vec::new(),
+        ports: Vec::new(),
+        mounts: Vec::new(),
+    };
+    assert!(state.create_service(spec).is_err());
 }

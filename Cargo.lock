@@ -1397,16 +1397,29 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "base64 0.22.1",
  "clap",
  "flate2",
  "hex",
  "oci-distribution",
  "reqwest 0.13.5",
+ "roddare-sdk",
+ "rustls",
  "serde",
  "serde_json",
  "sha2",
  "tar",
  "tokio",
+ "tokio-rustls",
+]
+
+[[package]]
+name = "roddare-sdk"
+version = "0.1.0"
+dependencies = [
+ "reqwest 0.13.5",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -1444,6 +1457,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f"
 dependencies = [
  "aws-lc-rs",
+ "log",
  "once_cell",
  "ring",
  "rustls-pki-types",

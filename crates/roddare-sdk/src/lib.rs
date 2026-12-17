@@ -1,0 +1,501 @@
+//! The public client for the roddare cluster API.
+//!
+//! It carries the wire types shared with the Coordinator and a small
+//! asynchronous client. A **Service** inside the cluster uses
+//! [`Client::in_cluster`] and needs no **Access key**; a caller outside the
+//! cluster uses [`Client::at`] with an **Access key**.
+
+use reqwest::Method;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// The reserved cluster-internal name of the Coordinator (PRD 0003).
+pub const COORDINATOR_NAME: &str = "coordinator";
+/// The DNS suffix every cluster name lives under.
+pub const DNS_DOMAIN: &str = "roddare";
+/// The cluster-internal Coordinator port.
+pub const COORDINATOR_PORT: u16 = 7777;
+/// The default address a Service uses to reach the Coordinator.
+pub const IN_CLUSTER_URL: &str = "http://coordinator.roddare:7777";
+/// The current API version prefix.
+pub const API_VERSION: &str = "v1";
+
+// ---- Declarations ----------------------------------------------------------
+
+/// A label equality a Machine must satisfy to run a Service.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LabelConstraint {
+    pub key: String,
+    pub value: String,
+}
+
+/// The transport a Machine port carries. TCP unless the operator says UDP.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PortProtocol {
+    #[default]
+    Tcp,
+    Udp,
+}
+
+impl PortProtocol {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            PortProtocol::Tcp => "tcp",
+            PortProtocol::Udp => "udp",
+        }
+    }
+}
+
+/// Which of the Machine's addresses a Machine port answers on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PortBind {
+    /// Every address of the Machine: its LAN address and its loopback.
+    #[default]
+    Any,
+    /// The Machine's loopback address only: only the Machine itself reaches it.
+    Loopback,
+}
+
+/// A port on the Machine that runs the Service, forwarded to its Instance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MachinePort {
+    /// The Service's port, and the number the Machine answers on. Never 0.
+    pub port: u16,
+    #[serde(default)]
+    pub protocol: PortProtocol,
+    #[serde(default)]
+    pub bind: PortBind,
+}
+
+impl MachinePort {
+    /// How the operator writes it: `3425`, `3425/udp`, `127.0.0.1:3430`.
+    pub fn label(&self) -> String {
+        let mut out = String::new();
+        if self.bind == PortBind::Loopback {
+            out.push_str("127.0.0.1:");
+        }
+        out.push_str(&self.port.to_string());
+        if self.protocol == PortProtocol::Udp {
+            out.push_str("/udp");
+        }
+        out
+    }
+}
+
+impl std::fmt::Display for MachinePort {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.label())
+    }
+}
+
+/// A Volume mounted into a Container Service, at a path inside its Instance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Mount {
+    /// The Volume's name. It must already be declared.
+    pub volume: String,
+    /// Where it appears inside the Instance: an absolute path.
+    pub path: String,
+}
+
+impl Mount {
+    /// How the operator writes it: `data:/config`.
+    pub fn label(&self) -> String {
+        format!("{}:{}", self.volume, self.path)
+    }
+}
+
+/// A Container Service as declared by the operator.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ServiceSpec {
+    /// Unique across the cluster; also the container name suffix (`roddare-<name>`).
+    pub name: String,
+    /// Image from a public registry.
+    pub image: String,
+    /// Overrides the image's `Cmd`; the image's `Entrypoint` still precedes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    /// Overrides the image's `User`: `uid`, `name`, `uid:gid` or `name:group`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    /// Placement constraint: only this Machine may run the Service.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on: Option<String>,
+    /// Placement constraints: label equalities the Machine must have.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub constraints: Vec<LabelConstraint>,
+    /// Machine ports: ports on the Machine running the Service, forwarded to
+    /// its Instance, for clients outside the cluster (PRD 0002).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ports: Vec<MachinePort>,
+    /// Volumes mounted into the Instance. A Service mounting one is pinned to
+    /// that Volume's Machine.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mounts: Vec<Mount>,
+}
+
+impl ServiceSpec {
+    /// Canonical JSON of this declaration alone (used by the Keeper, which only
+    /// holds a `ServiceSpec`).
+    pub fn spec_json(&self) -> String {
+        serde_json::to_string(self).expect("ServiceSpec always serializes")
+    }
+}
+
+// ---- Views and requests ----------------------------------------------------
+
+/// What `service ls` shows for one Service.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServiceView {
+    pub name: String,
+    pub image: String,
+    pub command: Option<Vec<String>>,
+    pub env: BTreeMap<String, String>,
+    /// Overrides the image's `User`: `uid`, `name`, `uid:gid` or `name:group`.
+    #[serde(default)]
+    pub user: Option<String>,
+    pub on: Option<String>,
+    pub constraints: Vec<LabelConstraint>,
+    /// Machine ports: ports on the Machine running the Service, forwarded to
+    /// its Instance (PRD 0002).
+    pub ports: Vec<MachinePort>,
+    /// Volumes mounted into the Instance. A Service mounting one is pinned to
+    /// that Volume's Machine.
+    #[serde(default)]
+    pub mounts: Vec<Mount>,
+    /// The Machine this Service is assigned to.
+    pub machine: Option<String>,
+    pub state: ServiceStateView,
+    /// Restarts performed by the Keeper for the current Instance.
+    pub restarts: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum ServiceStateView {
+    Waiting { reason: String },
+    Starting,
+    Pulling,
+    Running,
+    Restarting { last_exit_code: Option<i64> },
+}
+
+/// What `volume ls` shows for one Volume.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VolumeView {
+    pub name: String,
+    /// The Machine whose disk holds the data.
+    pub machine: String,
+    /// Names of the Services that mount it.
+    pub users: Vec<String>,
+}
+
+/// A Volume to declare: its name and the Machine it lives on.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VolumeRequest {
+    pub name: String,
+    pub machine: String,
+}
+
+/// What `machine ls` shows for one Machine.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MachineView {
+    pub name: String,
+    pub labels: BTreeMap<String, String>,
+    /// Seconds since the last heartbeat, computed by the Coordinator.
+    pub heartbeat_age_secs: Option<u64>,
+    pub stale: bool,
+    /// Names of Services assigned to this Machine.
+    pub services: Vec<String>,
+    /// The Machine's slice of the cluster subnet space: its Instances live on
+    /// `10.<subnet_index>.0/24` (ADR 0006).
+    pub subnet_index: Option<u8>,
+    /// The Machine's LAN address as last reported by its Keeper; absent until
+    /// the first heartbeat carries it.
+    pub lan_ip: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LabelsRequest {
+    #[serde(default)]
+    pub add: BTreeMap<String, String>,
+    #[serde(default)]
+    pub remove: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ErrorResponse {
+    pub error: String,
+}
+
+/// One Access key as listed by the API: its name, never the key itself.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccessKeyView {
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccessKeyRequest {
+    pub name: String,
+}
+
+/// The one-time answer when an Access key is created: the plaintext key.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccessKeyCreated {
+    pub name: String,
+    pub key: String,
+}
+
+// ---- Client ----------------------------------------------------------------
+
+#[derive(Debug)]
+pub enum Error {
+    /// The Coordinator could not be reached at all.
+    Unreachable { url: String, message: String },
+    /// The Coordinator answered with a non-success status.
+    Api { status: u16, message: String },
+    /// The response could not be read.
+    Decode(String),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::Unreachable { url, message } => {
+                write!(f, "cannot reach the Coordinator at {url}: {message}")
+            }
+            Error::Api { status, message } => write!(f, "HTTP {status}: {message}"),
+            Error::Decode(message) => write!(f, "invalid Coordinator response: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// A client of the Coordinator's programmatic interface.
+#[derive(Clone)]
+pub struct Client {
+    http: reqwest::Client,
+    base: String,
+    access_key: Option<String>,
+}
+
+impl Client {
+    /// A client for a Service inside the cluster: the reserved name, no key.
+    pub fn in_cluster() -> Self {
+        Self::at(IN_CLUSTER_URL)
+    }
+
+    /// A client for an explicit Coordinator address.
+    pub fn at(url: &str) -> Self {
+        let base = if url.contains("://") {
+            url.to_string()
+        } else {
+            format!("http://{url}")
+        };
+        Client {
+            http: reqwest::Client::new(),
+            base: base.trim_end_matches('/').to_string(),
+            access_key: None,
+        }
+    }
+
+    /// Present an Access key on every request.
+    pub fn access_key(mut self, key: impl Into<String>) -> Self {
+        self.access_key = Some(key.into());
+        self
+    }
+
+    /// Trust the given PEM certificate in addition to the system roots.
+    pub fn certificate_pem(mut self, pem: &[u8]) -> Result<Self, Error> {
+        let cert = reqwest::Certificate::from_pem(pem)
+            .map_err(|e| Error::Decode(format!("invalid certificate: {e}")))?;
+        let http = reqwest::Client::builder()
+            .add_root_certificate(cert)
+            .build()
+            .map_err(|e| Error::Decode(format!("building HTTP client: {e}")))?;
+        self.http = http;
+        Ok(self)
+    }
+
+    fn request(&self, method: Method, path: &str) -> reqwest::RequestBuilder {
+        let mut req = self.http.request(method, format!("{}{path}", self.base));
+        if let Some(key) = &self.access_key {
+            req = req.bearer_auth(key);
+        }
+        req
+    }
+
+    async fn send(&self, method: Method, path: &str) -> Result<reqwest::Response, Error> {
+        let resp = self
+            .request(method, path)
+            .send()
+            .await
+            .map_err(|e| Error::Unreachable {
+                url: self.base.clone(),
+                message: e.to_string(),
+            })?;
+        if resp.status().is_success() {
+            return Ok(resp);
+        }
+        Err(Self::api_error(resp).await)
+    }
+
+    async fn api_error(resp: reqwest::Response) -> Error {
+        let status = resp.status().as_u16();
+        let status_text = resp.status();
+        let message = resp
+            .json::<ErrorResponse>()
+            .await
+            .map(|e| e.error)
+            .unwrap_or_else(|_| format!("HTTP {status_text}"));
+        Error::Api { status, message }
+    }
+
+    async fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, Error> {
+        let resp = self.send(Method::GET, path).await?;
+        resp.json().await.map_err(|e| Error::Decode(e.to_string()))
+    }
+
+    async fn send_json<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: &impl Serialize,
+    ) -> Result<T, Error> {
+        let resp = self
+            .request(method, path)
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| Error::Unreachable {
+                url: self.base.clone(),
+                message: e.to_string(),
+            })?;
+        if !resp.status().is_success() {
+            return Err(Self::api_error(resp).await);
+        }
+        resp.json().await.map_err(|e| Error::Decode(e.to_string()))
+    }
+
+    async fn send_empty(
+        &self,
+        method: Method,
+        path: &str,
+        body: &impl Serialize,
+    ) -> Result<(), Error> {
+        let resp = self
+            .request(method, path)
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| Error::Unreachable {
+                url: self.base.clone(),
+                message: e.to_string(),
+            })?;
+        if resp.status().is_success() {
+            return Ok(());
+        }
+        Err(Self::api_error(resp).await)
+    }
+
+    // ---- Services ----
+
+    pub async fn service_list(&self) -> Result<Vec<ServiceView>, Error> {
+        self.get_json("/api/v1/services").await
+    }
+
+    pub async fn service_get(&self, name: &str) -> Result<ServiceView, Error> {
+        self.get_json(&format!("/api/v1/services/{name}")).await
+    }
+
+    pub async fn service_create(&self, spec: &ServiceSpec) -> Result<ServiceView, Error> {
+        self.send_json(Method::POST, "/api/v1/services", spec).await
+    }
+
+    pub async fn service_update(
+        &self,
+        name: &str,
+        spec: &ServiceSpec,
+    ) -> Result<ServiceView, Error> {
+        self.send_json(Method::PUT, &format!("/api/v1/services/{name}"), spec)
+            .await
+    }
+
+    pub async fn service_delete(&self, name: &str) -> Result<(), Error> {
+        self.send(Method::DELETE, &format!("/api/v1/services/{name}"))
+            .await?;
+        Ok(())
+    }
+
+    // ---- Machines ----
+
+    pub async fn machine_list(&self) -> Result<Vec<MachineView>, Error> {
+        self.get_json("/api/v1/machines").await
+    }
+
+    pub async fn machine_label(
+        &self,
+        machine: &str,
+        add: BTreeMap<String, String>,
+        remove: Vec<String>,
+    ) -> Result<(), Error> {
+        self.send_empty(
+            Method::POST,
+            &format!("/api/v1/machines/{machine}/labels"),
+            &LabelsRequest { add, remove },
+        )
+        .await
+    }
+
+    // ---- Volumes ----
+
+    pub async fn volume_list(&self) -> Result<Vec<VolumeView>, Error> {
+        self.get_json("/api/v1/volumes").await
+    }
+
+    pub async fn volume_create(&self, name: &str, machine: &str) -> Result<VolumeView, Error> {
+        self.send_json(
+            Method::POST,
+            "/api/v1/volumes",
+            &VolumeRequest {
+                name: name.to_string(),
+                machine: machine.to_string(),
+            },
+        )
+        .await
+    }
+
+    pub async fn volume_delete(&self, name: &str) -> Result<(), Error> {
+        self.send(Method::DELETE, &format!("/api/v1/volumes/{name}"))
+            .await?;
+        Ok(())
+    }
+
+    // ---- Access keys ----
+
+    pub async fn key_list(&self) -> Result<Vec<AccessKeyView>, Error> {
+        self.get_json("/api/v1/keys").await
+    }
+
+    pub async fn key_create(&self, name: &str) -> Result<AccessKeyCreated, Error> {
+        self.send_json(
+            Method::POST,
+            "/api/v1/keys",
+            &AccessKeyRequest {
+                name: name.to_string(),
+            },
+        )
+        .await
+    }
+
+    pub async fn key_revoke(&self, name: &str) -> Result<(), Error> {
+        self.send(Method::DELETE, &format!("/api/v1/keys/{name}"))
+            .await?;
+        Ok(())
+    }
+}

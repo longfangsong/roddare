@@ -26,8 +26,8 @@ pub mod restart;
 pub mod state;
 
 pub use model::{
-    DnsEntry, InstancePhase, InstanceReport, LabelConstraint, MachinePort, MachineRecord, Mount,
-    PortBind, PortProtocol, RoutingPeer, Service, ServiceSpec, Volume,
+    AccessKeyRecord, DnsEntry, InstancePhase, InstanceReport, LabelConstraint, MachinePort,
+    MachineRecord, Mount, PortBind, PortProtocol, RoutingPeer, Service, ServiceSpec, Volume,
 };
 
 pub use state::{

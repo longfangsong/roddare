@@ -58,7 +58,7 @@
 <body>
 
 <h1>roddare 网络方案</h1>
-<p class="sub">每台 Machine 一个 /24 子网 + bridge + netns，Keeper 进程内 DNS 应答器；路由与 NAT 例外经心跳下发（ADR 0005 · ADR 0006）<br>Machine 端口：Service 声明的端口开在它所在的 Machine 上，DNAT 进 Instance（PRD 0002 · ADR 0007）</p>
+<p class="sub">每台 Machine 一个 /24 子网 + bridge + netns，Keeper 进程内 DNS 应答器；路由与 NAT 例外经心跳下发（ADR 0005 · ADR 0006）<br>Machine 端口：Service 声明的端口开在它所在的 Machine 上，DNAT 进 Instance（PRD 0002 · ADR 0007）<br>管理 API：内部固定监听所在 Machine 的 bridge gateway <span class="mono">:7777</span>（保留名 <span class="mono">coordinator.roddare</span>）；外部走 <span class="mono">--listen</span>，默认需 Access key，TLS 可选（PRD 0003 · ADR 0008）</p>
 
 <svg viewBox="0 0 1440 752" role="img" aria-label="roddare 网络示意图">
   <defs>
@@ -93,9 +93,9 @@
 
   <!-- Coordinator -->
   <rect x="50" y="180" width="530" height="86" rx="10" fill="#f0f9ff" stroke="#7dd3fc" stroke-width="1.5"/>
-  <text x="66" y="203" font-size="14" font-weight="700" fill="#0369a1">Coordinator（<tspan class="mono" font-size="12">:7777</tspan>）</text>
+  <text x="66" y="203" font-size="14" font-weight="700" fill="#0369a1">Coordinator · 外部 <tspan class="mono" font-size="12">--listen :7777</tspan> · 内部 <tspan class="mono" font-size="12">10.1.0.1:7777</tspan></text>
   <text x="66" y="224" font-size="11.5" fill="#334155">desired-state.json（期望状态，原子写）· placement</text>
-  <text x="66" y="243" font-size="11.5" fill="#334155">心跳应答：<tspan class="mono" font-size="11">services · dns_entries · subnet_index · peers</tspan></text>
+  <text x="66" y="243" font-size="11.5" fill="#334155">心跳应答：<tspan class="mono" font-size="11">services · dns_entries（含 coordinator）· subnet_index · peers</tspan></text>
   <text x="66" y="259" font-size="11" fill="#64748b">从不主动连 Keeper（ADR 0001）</text>
 
   <!-- Keeper m1 -->
@@ -228,9 +228,10 @@
     <table>
       <thead><tr><th>对象</th><th>地址</th><th>说明</th></tr></thead>
       <tbody>
-        <tr><td>m1 eth0</td><td class="m">192.168.139.99</td><td>LAN；Coordinator 监听 <code>:7777</code></td></tr>
+        <tr><td>m1 eth0</td><td class="m">192.168.139.99</td><td>LAN；Coordinator 外部监听默认 <code>127.0.0.1:7777</code>，可 <code>--listen 0.0.0.0:7777</code></td></tr>
         <tr><td>m2 eth0</td><td class="m">192.168.139.108</td><td>LAN</td></tr>
-        <tr><td>m1 roddare0</td><td class="m">10.1.0.1/24</td><td>网关 + DNS 应答器</td></tr>
+        <tr><td>m1 roddare0</td><td class="m">10.1.0.1/24</td><td>网关 + DNS 应答器 + Coordinator 内部监听 <code>:7777</code></td></tr>
+        <tr><td>coordinator.roddare</td><td class="m">10.1.0.1:7777</td><td>保留名，指向 Coordinator 所在 Machine 的 bridge gateway（无 Machine 端口、无 Access key）</td></tr>
         <tr><td>m2 roddare0</td><td class="m">10.2.0.1/24</td><td>网关 + DNS 应答器</td></tr>
         <tr><td>web</td><td class="m">10.1.0.2/24</td><td>m1 上的实例</td></tr>
         <tr><td>client</td><td class="m">10.2.0.2/24</td><td>m2 上的实例</td></tr>
@@ -382,6 +383,97 @@
     </div>
     <p class="note">DNAT 的目的地址就是 Instance 的 bridge IP（<code>10.&lt;index&gt;.0.x</code>），所以「哪台 Machine 在跑这个 Service」由集群的 placement 决定，端口随之一起搬：Service 迁到另一台 Machine，旧 Machine 的规则被删、新 Machine 装上同样的规则，客户端要换的是地址，不是端口号。</p>
     <p class="note">roddare 只转发，不代理：端口后面是 Service 自己，还是一个 nginx Service 转发到其他 Service，是 operator 的配置——两种都用同一个 <code>--port</code> 声明。</p>
+  </div>
+</div>
+
+
+<h2 class="sec">集群内访问管理 API 与外部入口（PRD 0003 · ADR 0008）</h2>
+<p class="secsub">Service 用保留名 <span class="mono">coordinator</span> 访问 Coordinator；外部客户端走 <span class="mono">--listen</span> 并携带 Access key。内部始终明文 HTTP，外部 TLS 可选</p>
+
+<svg viewBox="0 0 1440 360" role="img" aria-label="管理 API 访问路径示意图">
+  <defs>
+    <marker id="ah3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#475569"/>
+    </marker>
+    <marker id="ah3b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#0369a1"/>
+    </marker>
+  </defs>
+
+  <!-- external client -->
+  <rect x="24" y="40" width="280" height="96" rx="10" fill="#f1f5f9" stroke="#94a3b8" stroke-width="1.5"/>
+  <text x="40" y="64" font-size="13" font-weight="700" fill="#0f172a">集群外客户端（CLI / 脚本 / 网页）</text>
+  <text x="40" y="84" font-size="11.5" fill="#334155" class="mono">--listen（默认 127.0.0.1:7777）</text>
+  <text x="40" y="102" font-size="11.5" fill="#334155">Authorization: Bearer &lt;Access key&gt;</text>
+  <text x="40" y="120" font-size="11" fill="#64748b">可选 TLS（--tls-cert / --tls-key）</text>
+
+  <!-- m2 container -->
+  <rect x="24" y="220" width="280" height="96" rx="10" fill="#fff7ed" stroke="#fdba74" stroke-width="1.5"/>
+  <text x="40" y="244" font-size="13" font-weight="700" fill="#b45309">m2 上的 Container Service</text>
+  <text x="40" y="264" font-size="11.5" fill="#7c2d12" class="mono">eth0 10.2.0.2 · gw 10.2.0.1</text>
+  <text x="40" y="282" font-size="11.5" fill="#7c2d12" class="mono">GET http://coordinator.roddare:7777</text>
+  <text x="40" y="300" font-size="11" fill="#64748b">源 IP 在 cluster 子网内 → 不需要 Access key</text>
+
+  <!-- Coordinator -->
+  <rect x="430" y="80" width="500" height="220" rx="12" fill="#f0f9ff" stroke="#7dd3fc" stroke-width="1.5"/>
+  <text x="450" y="108" font-size="14" font-weight="700" fill="#0369a1">Coordinator（m1）</text>
+  <rect x="450" y="124" width="460" height="62" rx="8" fill="#ffffff" stroke="#7dd3fc"/>
+  <text x="466" y="146" font-size="12.5" font-weight="700" fill="#0369a1">外部监听：--listen</text>
+  <text x="466" y="164" font-size="11" fill="#334155">默认 127.0.0.1:7777 · 可选 TLS · 要求 Access key</text>
+  <text x="466" y="179" font-size="10.5" fill="#64748b">--listen 0.0.0.0:7777 时绑 loopback + LAN，不占 bridge gateway</text>
+  <rect x="450" y="204" width="460" height="74" rx="8" fill="#ecfdf5" stroke="#6ee7b7"/>
+  <text x="466" y="226" font-size="12.5" font-weight="700" fill="#047857">内部监听：10.1.0.1:7777（始终明文 HTTP）</text>
+  <text x="466" y="246" font-size="11" fill="#065f46">源 IP ∈ 10.&lt;idx&gt;.0.0/24 或已加入 Machine 的 LAN IP → 集群内，免 key</text>
+  <text x="466" y="264" font-size="11" fill="#065f46">Access keys 存 Desired state（SHA-256）；key create/ls/revoke 立即生效</text>
+
+  <!-- DNS answer -->
+  <rect x="960" y="220" width="430" height="96" rx="10" fill="#fdf2f8" stroke="#f9a8d4" stroke-width="1.5"/>
+  <text x="976" y="244" font-size="13" font-weight="700" fill="#be185d">每台 Machine 的 DNS 应答器</text>
+  <text x="976" y="264" font-size="11.5" fill="#9d174d" class="mono">coordinator.roddare → 10.1.0.1</text>
+  <text x="976" y="282" font-size="11.5" fill="#9d174d">由 heartbeat 的 dns_entries 全量下发，TTL 5s</text>
+  <text x="976" y="300" font-size="11" fill="#64748b">Coordinator 换到另一台 Machine 后，名字自动跟随</text>
+
+  <!-- arrows -->
+  <path d="M 306 88 L 424 130" fill="none" stroke="#0369a1" stroke-width="2.2" marker-end="url(#ah3b)"/>
+  <text x="310" y="72" font-size="11" fill="#0369a1">① 外部入口：Bearer key</text>
+  <path d="M 306 268 L 424 252" fill="none" stroke="#475569" stroke-width="2.2" marker-end="url(#ah3)"/>
+  <text x="310" y="286" font-size="11" fill="#334155">② 解析保留名 → 直连内部监听</text>
+  <path d="M 900 268 L 954 268" fill="none" stroke="#be185d" stroke-width="1.8" stroke-dasharray="5 4" marker-end="url(#ah3)"/>
+  <text x="898" y="320" font-size="10.5" fill="#9d174d">③ 名字从心跳下发</text>
+</svg>
+
+<div class="panels">
+  <div class="card">
+    <h2>为什么内部走 bridge gateway</h2>
+    <ol>
+      <li><b>名字可跟随。</b>Coordinator 所在 Machine 的 subnet index 决定 <code>10.&lt;idx&gt;.0.1</code>，每次心跳放进 <code>dns_entries</code>；Coordinator 重建到另一台后，各 Machine 的应答器在 TTL 内换到新地址。</li>
+      <li><b>跨 Machine 直接路由且源 IP 保留。</b>目标是 cluster 子网内的地址，ADR 0006 的静态路由把包送到 Coordinator 所在 Machine，且 NAT 例外不改写源 IP——所以能按源 IP 判断"集群内"。</li>
+      <li><b>不需要 Machine 端口。</b>内部监听绑在 bridge gateway 上，外部 <code>--listen</code> 怎么设都不影响它。</li>
+      <li><b>Keeper 也是集群内。</b>首次 join 带 Access key；之后心跳源 IP 是已加入 Machine 的 LAN 地址，免 key（LAN IP 变了会用 key 重试）。</li>
+      <li><b>Access key 只保护外部入口。</b>loopback 与 LAN 都算集群外，所以本机 CLI 也要 key；Service 里的 SDK 默认 <code>Client::in_cluster()</code> 不需要。</li>
+    </ol>
+    <p class="note">PRD 0003 的实现把 HTTP 接口契约放在 <code>docs/api.md</code>；Rust SDK 在 <code>crates/roddare-sdk</code>，Coordinator 与 CLI 共用同一套 wire 类型。</p>
+  </div>
+
+  <div class="card">
+    <h2>入口速查</h2>
+    <table>
+      <thead><tr><th>入口</th><th>地址</th><th>凭据</th></tr></thead>
+      <tbody>
+        <tr><td>集群内 Service</td><td class="m">coordinator.roddare:7777</td><td>无（源 IP 在 cluster 子网）</td></tr>
+        <tr><td>Keeper join</td><td class="m">--listen 地址</td><td>Access key</td></tr>
+        <tr><td>Keeper heartbeat</td><td class="m">--listen 地址</td><td>无（已加入 Machine 的 LAN IP）</td></tr>
+        <tr><td>本机 CLI</td><td class="m">127.0.0.1:7777</td><td>Access key（loopback 算集群外）</td></tr>
+        <tr><td>LAN 上的 CLI/脚本</td><td class="m">--listen（如 0.0.0.0:7777）</td><td>Access key；TLS 可选</td></tr>
+      </tbody>
+    </table>
+    <div class="legend">
+      <span><span class="sw blue"></span>Coordinator</span>
+      <span><span class="sw green"></span>内部监听 / 信任边界</span>
+      <span><span class="sw pink"></span>DNS 应答器</span>
+      <span><span class="sw orange"></span>Container Service</span>
+    </div>
+    <p class="note">Access key 与 key 管理：<code>roddare init</code> 打印初始 <code>default</code> key（只一次）；<code>roddare key create/ls/revoke</code>。CLI/SDK 从 <code>--access-key</code> 或 <code>RODDARE_ACCESS_KEY</code> 读取。</p>
   </div>
 </div>
 

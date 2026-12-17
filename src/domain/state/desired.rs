@@ -6,7 +6,7 @@
 use super::placement::{
     machine_satisfies, pinned_machine, port_conflict_on, validate_spec, validate_volume_name,
 };
-use crate::domain::{MachineRecord, Service, ServiceSpec, Volume};
+use crate::domain::{AccessKeyRecord, MachineRecord, Service, ServiceSpec, Volume};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -49,9 +49,46 @@ pub struct DesiredState {
     /// Service mounting one is what makes it a Pinned Service.
     #[serde(default)]
     pub volumes: BTreeMap<String, Volume>,
+    /// Access keys: name and the SHA-256 hash of the secret (PRD 0003).
+    #[serde(default)]
+    pub access_keys: BTreeMap<String, AccessKeyRecord>,
 }
 
 impl DesiredState {
+    /// Create a named Access key. Returns the plaintext secret once; only its
+    /// SHA-256 hash is kept. Names must be unique.
+    pub fn create_access_key(&mut self, name: String) -> Result<String, String> {
+        if name.trim().is_empty() {
+            return Err("Access key name must not be empty".to_string());
+        }
+        if self.access_keys.contains_key(&name) {
+            return Err(format!("Access key '{name}' already exists"));
+        }
+        let secret = random_secret()?;
+        self.access_keys.insert(
+            name.clone(),
+            AccessKeyRecord {
+                name,
+                hash: hash_access_key(&secret),
+            },
+        );
+        Ok(secret)
+    }
+
+    /// Revoke an Access key by name. Returns whether it existed.
+    pub fn revoke_access_key(&mut self, name: &str) -> bool {
+        self.access_keys.remove(name).is_some()
+    }
+
+    /// The name of the Access key matching `secret`, if any.
+    pub fn verify_access_key(&self, secret: &str) -> Option<&str> {
+        let hash = hash_access_key(secret);
+        self.access_keys
+            .values()
+            .find(|k| k.hash == hash)
+            .map(|k| k.name.as_str())
+    }
+
     /// A Keeper joins under its Machine name. Rejoining under an existing
     /// name is the same Machine reconnecting; labels merge, so operator-set
     /// ones survive a Keeper restart.
@@ -313,4 +350,20 @@ pub async fn save_atomic(path: &Path, state: &DesiredState) -> Result<()> {
     tokio::fs::write(&tmp, json).await?;
     tokio::fs::rename(&tmp, path).await?;
     Ok(())
+}
+
+/// SHA-256 of an Access key secret, as lowercase hex.
+pub fn hash_access_key(secret: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(secret.as_bytes()))
+}
+
+/// A random Access key secret: 32 bytes from the OS, as lowercase hex.
+fn random_secret() -> Result<String, String> {
+    use std::io::Read;
+    let mut bytes = [0u8; 32];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .map_err(|e| format!("reading /dev/urandom: {e}"))?;
+    Ok(hex::encode(bytes))
 }
