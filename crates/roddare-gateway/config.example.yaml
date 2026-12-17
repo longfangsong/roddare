@@ -1,0 +1,88 @@
+# Example roddare-gateway configuration.
+# Mount the gateway's Volume at /etc/roddare-gateway and put this file there as
+# config.yaml. Paths below are relative to this file's directory when not
+# absolute.
+
+# Pre-set n-level domain: routes with `subdomain: true` become
+# <service>.<base_domain>, and (when a DNS provider is configured) the gateway
+# ensures a CNAME from <service>.<base_domain> to base_domain.
+base_domain: apps.example.com
+
+acme:
+  email: ops@example.com
+  # auto: use DNS-01 when a dns_provider is configured, otherwise HTTP-01.
+  challenge: auto
+  storage_dir: /etc/roddare-gateway/certs
+  # directory_url: https://acme-staging-v02.api.letsencrypt.org/directory
+
+  # Built-in Dynu provider: manages _acme-challenge TXT records and CNAMEs.
+  dns_provider:
+    type: dynu
+    api_key_env: DYNU_API_KEY
+    # api_key_file: /etc/roddare-gateway/dynu.key
+
+  # Generic exec hook provider: use any DNS service without recompiling.
+  # dns_provider:
+  #   type: exec
+  #   present: ["/etc/roddare-gateway/dns-present.sh"]
+  #   cleanup: ["/etc/roddare-gateway/dns-cleanup.sh"]
+  #   ensure_cname: ["/etc/roddare-gateway/dns-cname.sh"]
+  #
+  # Environment variables passed to exec commands:
+  #   present/cleanup: RODDARE_DNS_DOMAIN, RODDARE_DNS_RECORD_NAME,
+  #                    RODDARE_DNS_RECORD_VALUE
+  #   ensure_cname:    RODDARE_DNS_CNAME_NAME, RODDARE_DNS_CNAME_TARGET
+
+http:
+  redirect_https: true
+  routes:
+    # Switch-generated host: web.apps.example.com
+    - subdomain: true
+      service: web
+      port: 8080
+      tls: auto
+
+    # Explicit host with a manually supplied certificate.
+    - host: example.com
+      service: site
+      port: 3000
+      tls:
+        mode: manual
+        cert: /etc/roddare-gateway/certs/example.com.crt
+        key: /etc/roddare-gateway/certs/example.com.key
+
+    # Plain HTTP only.
+    - host: plain.example.com
+      service: legacy
+      port: 8080
+      tls: off
+
+tcp:
+  routes:
+    # Raw TCP: forward by listening port without terminating TLS.
+    - listen: 5432
+      service: postgres
+      port: 5432
+
+    # HostSNI: presence of `sni` means TLS termination and SNI routing.
+    - listen: 8443
+      subdomain: true
+      service: db
+      port: 5432
+      tls: auto
+
+    - listen: 9443
+      sni: internal.example.com
+      service: admin
+      port: 9000
+      tls:
+        mode: manual
+        cert: /etc/roddare-gateway/certs/internal.example.com.crt
+        key: /etc/roddare-gateway/certs/internal.example.com.key
+
+udp:
+  routes:
+    # Raw UDP: forward by listening port.
+    - listen: 5353
+      service: dns
+      port: 5353

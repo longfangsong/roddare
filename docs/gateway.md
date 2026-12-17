@@ -1,0 +1,85 @@
+# roddare-gateway（官方入口网关）
+
+官方入口网关是一个普通的 **Container Service**：通过 **Machine ports** 暴露到集群外，按域名/端口把流量转发到 `<service>.roddare:<port>`，并负责 TLS 终止与 ACME 证书。
+
+实现遵循 PRD 0004 与 ADR 0009。它是 **Pinned Service**：配置和证书放在一个 **Volume** 里，因此固定在 Volume 所在的 **Machine**。
+
+## 安装
+
+1. 在要运行网关的 Machine 上创建 Volume，并放入 `config.yaml`（示例见 `crates/roddare-gateway/config.example.yaml`）：
+
+   ```sh
+   roddare volume create gateway --on m1
+   # 在 m1 上编辑 /var/lib/roddare/volumes/gateway/config.yaml
+   ```
+
+2. 把网关声明为普通 Service；`--port` 必须和配置里的监听端口一致：
+
+   ```sh
+   roddare service run gateway \
+     --image ghcr.io/longfangsong/roddare-gateway:latest \
+     --port 80 --port 443 --port 5432 --port 8443 --port 5353/udp \
+     --volume gateway:/etc/roddare-gateway
+   ```
+
+   HTTP 固定监听 80、HTTPS 固定监听 443；raw TCP/UDP 路由各自在配置里写 `listen` 端口。需要额外端口时在 Service 上补对应的 `--port`。
+
+3. 外部 DNS 指向网关所在 Machine 的地址（Dynu DDNS 等由 operator 负责），并让 80/443 从公网可达。需要稳定地址时用 `--on m1` 或 Placement constraint 把 Service 固定到该 Machine。
+
+## 配置
+
+完整示例见 `crates/roddare-gateway/config.example.yaml`，要点：
+
+- `base_domain`: 预置的 n 级域名。路由写 `subdomain: true` 时自动生成 `<service>.<base_domain>`（服务名小写、`_` 换成 `-`）；配置了 DNS provider 时还会自动确保 `<service>.<base_domain>` 的 CNAME 指向 `base_domain`。
+- `http.routes`: 每条路由写 `host` 或 `subdomain: true`，以及 `service`、`port`、`tls`。
+  - `tls` 默认 `auto`（ACME 自动签发/续期），`off` 关闭，或 `{ mode: manual, cert, key }` 使用手动证书。
+  - 有证书的域名默认 HTTP 301 到 HTTPS；可用 `http.redirect_https: false` 或单条路由的 `redirect_https: false` 关闭。
+- `tcp.routes`: 没有 `sni` 是裸 TCP（按 `listen` 端口转发）；有 `sni`（或 `subdomain: true`）是 HostSNI 路由，TLS 在网关终止后把明文 TCP 转发给后端。
+- `udp.routes`: 按 `listen` 端口转发 UDP。
+- `acme`:
+  - `challenge: auto`：配置了 DNS provider 时用 DNS-01（支持通配符），否则用 HTTP-01（要求 80 可达）。
+  - `storage_dir` 默认 `/etc/roddare-gateway/certs`；ACME 账户和证书都存这里。
+  - 证书超过 60 天会自动续期。
+
+## DNS provider
+
+### Dynu（内置）
+
+```yaml
+acme:
+  dns_provider:
+    type: dynu
+    api_key_env: DYNU_API_KEY      # 从环境变量读
+    # api_key_file: /etc/roddare-gateway/dynu.key   # 或从 Volume 文件读
+```
+
+使用 Dynu REST API v2（`API-Key` 头）管理 `_acme-challenge` TXT 记录和子域名 CNAME。
+
+### 通用 `exec` hook
+
+```yaml
+acme:
+  dns_provider:
+    type: exec
+    present: ["/etc/roddare-gateway/dns-present.sh"]
+    cleanup: ["/etc/roddare-gateway/dns-cleanup.sh"]
+    ensure_cname: ["/etc/roddare-gateway/dns-cname.sh"]   # 可选
+```
+
+- `present` / `cleanup` 收到环境变量：`RODDARE_DNS_DOMAIN`、`RODDARE_DNS_RECORD_NAME`、`RODDARE_DNS_RECORD_VALUE`。
+- `ensure_cname` 收到：`RODDARE_DNS_CNAME_NAME`、`RODDARE_DNS_CNAME_TARGET`。
+
+## 热加载与错误处理
+
+- 修改 `config.yaml` 后约 1 秒内生效，不需要重启；路由变化不中断现有连接。
+- 新配置解析/校验失败（包括手动证书读取失败）时保留旧路由，并在日志里打印原因。
+- 未知域名返回 404；目标 Service 未运行时 HTTP 返回 502，TCP/UDP 连接失败。
+- 日志输出到容器的 stderr，包含启动/重载的路由列表与证书申请结果。
+
+## 当前限制
+
+- TLS passthrough 不在本版本范围；HostSNI 路由都在网关终止 TLS。
+- 没有高可用/多副本；网关是单 **Instance**。
+- 网关是 **Pinned Service**；换 Machine 需要在新 Machine 上创建 Volume 与 Service。
+- 配置里的 `dns_provider` 凭据暂用环境变量或 Volume 文件（Secret 尚未实现）。
+- 路由 Web UI 以后再做。

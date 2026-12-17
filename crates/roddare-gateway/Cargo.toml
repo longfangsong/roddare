@@ -1,0 +1,22 @@
+[package]
+name = "roddare-gateway"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+base64 = "0.22"
+bytes = "1"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server", "client"] }
+hyper-util = { version = "0.1", features = ["tokio", "client-legacy", "http1", "server"] }
+instant-acme = { version = "0.8.6", features = ["rcgen"] }
+reqwest = { version = "0.13.5", features = ["json"] }
+rustls = "0.23"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+serde_yaml = "0.9"
+tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread", "net", "time", "fs", "signal", "sync", "io-util", "process"] }
+tokio-rustls = "0.26"
