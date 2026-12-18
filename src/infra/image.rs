@@ -67,11 +67,11 @@ impl ImageConfig {
         #[derive(Deserialize, Default)]
         #[serde(rename_all = "PascalCase")]
         struct Inner {
-            #[serde(default)]
+            #[serde(default, deserialize_with = "null_as_empty")]
             env: Vec<String>,
-            #[serde(default)]
+            #[serde(default, deserialize_with = "null_as_empty")]
             entrypoint: Vec<String>,
-            #[serde(default)]
+            #[serde(default, deserialize_with = "null_as_empty")]
             cmd: Vec<String>,
             user: Option<String>,
             working_dir: Option<String>,
@@ -124,6 +124,15 @@ impl ImageConfig {
         }
         merged
     }
+}
+
+/// Deserialize a field that may be absent or explicitly `null` into a list;
+/// Docker Hub image configs commonly carry `"Entrypoint": null` / `"Cmd": null`.
+fn null_as_empty<'de, D>(deserializer: D) -> std::result::Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<Vec<String>>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 /// A pulled image: where its rootfs was extracted, and what its config blob
@@ -782,6 +791,16 @@ mod tests {
         let config = ImageConfig::parse(br#"{"architecture":"amd64"}"#).unwrap();
         assert_eq!(config, ImageConfig::default());
         assert_eq!(config.working_dir(), "/");
+        assert_eq!(config.command(None), None);
+    }
+
+    #[test]
+    fn config_with_null_run_fields_is_empty_not_an_error() {
+        let config = ImageConfig::parse(
+            br#"{"config":{"Env":null,"Entrypoint":null,"Cmd":null}}"#,
+        )
+        .unwrap();
+        assert_eq!(config, ImageConfig::default());
         assert_eq!(config.command(None), None);
     }
 
