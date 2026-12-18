@@ -67,11 +67,11 @@ impl ImageConfig {
         #[derive(Deserialize, Default)]
         #[serde(rename_all = "PascalCase")]
         struct Inner {
-            #[serde(default, deserialize_with = "null_as_empty")]
+            #[serde(default, deserialize_with = "crate::infra::utils::null_as_empty")]
             env: Vec<String>,
-            #[serde(default, deserialize_with = "null_as_empty")]
+            #[serde(default, deserialize_with = "crate::infra::utils::null_as_empty")]
             entrypoint: Vec<String>,
-            #[serde(default, deserialize_with = "null_as_empty")]
+            #[serde(default, deserialize_with = "crate::infra::utils::null_as_empty")]
             cmd: Vec<String>,
             user: Option<String>,
             working_dir: Option<String>,
@@ -124,15 +124,6 @@ impl ImageConfig {
         }
         merged
     }
-}
-
-/// Deserialize a field that may be absent or explicitly `null` into a list;
-/// Docker Hub image configs commonly carry `"Entrypoint": null` / `"Cmd": null`.
-fn null_as_empty<'de, D>(deserializer: D) -> std::result::Result<Vec<String>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Ok(Option::<Vec<String>>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 /// A pulled image: where its rootfs was extracted, and what its config blob
