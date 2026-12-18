@@ -1,126 +1,10 @@
-//! DNS providers for ACME DNS-01 challenges and generated-subdomain CNAMEs.
+//! The built-in Dynu DNS provider: REST API v2 with an `API-Key` header.
 
-use crate::config::ResolvedDnsProvider;
+use crate::dns::{BoxFuture, DnsHooks};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use serde_json::json;
 use std::time::Duration;
-
-#[derive(Clone)]
-pub enum DnsProvider {
-    Dynu(DynuProvider),
-    Exec(ExecProvider),
-}
-
-impl DnsProvider {
-    pub fn from_config(cfg: &Option<ResolvedDnsProvider>) -> Option<Self> {
-        cfg.as_ref().map(|cfg| match cfg {
-            ResolvedDnsProvider::Dynu { api_key } => {
-                DnsProvider::Dynu(DynuProvider::new(api_key.clone()))
-            }
-            ResolvedDnsProvider::Exec {
-                present,
-                cleanup,
-                ensure_cname,
-            } => DnsProvider::Exec(ExecProvider {
-                present: present.clone(),
-                cleanup: cleanup.clone(),
-                ensure_cname: ensure_cname.clone(),
-            }),
-        })
-    }
-
-    pub fn supports_cname(&self) -> bool {
-        match self {
-            DnsProvider::Dynu(_) => true,
-            DnsProvider::Exec(provider) => provider.ensure_cname.is_some(),
-        }
-    }
-
-    pub async fn present_txt(&self, domain: &str, record_name: &str, value: &str) -> Result<()> {
-        match self {
-            DnsProvider::Dynu(provider) => provider.present_txt(record_name, value).await,
-            DnsProvider::Exec(provider) => run_command(
-                &provider.present,
-                &[
-                    ("RODDARE_DNS_DOMAIN", domain),
-                    ("RODDARE_DNS_RECORD_NAME", record_name),
-                    ("RODDARE_DNS_RECORD_VALUE", value),
-                ],
-            )
-            .await
-            .context("exec DNS provider present"),
-        }
-    }
-
-    pub async fn cleanup_txt(&self, domain: &str, record_name: &str, value: &str) -> Result<()> {
-        match self {
-            DnsProvider::Dynu(provider) => provider.cleanup_txt(record_name, value).await,
-            DnsProvider::Exec(provider) => run_command(
-                &provider.cleanup,
-                &[
-                    ("RODDARE_DNS_DOMAIN", domain),
-                    ("RODDARE_DNS_RECORD_NAME", record_name),
-                    ("RODDARE_DNS_RECORD_VALUE", value),
-                ],
-            )
-            .await
-            .context("exec DNS provider cleanup"),
-        }
-    }
-
-    pub async fn ensure_cname(&self, name: &str, target: &str) -> Result<()> {
-        match self {
-            DnsProvider::Dynu(provider) => provider.ensure_cname(name, target).await,
-            DnsProvider::Exec(provider) => {
-                let Some(command) = &provider.ensure_cname else {
-                    return Ok(());
-                };
-                run_command(
-                    command,
-                    &[
-                        ("RODDARE_DNS_CNAME_NAME", name),
-                        ("RODDARE_DNS_CNAME_TARGET", target),
-                    ],
-                )
-                .await
-                .context("exec DNS provider ensure_cname")
-            }
-        }
-    }
-}
-
-#[derive(Clone)]
-pub struct ExecProvider {
-    pub present: Vec<String>,
-    pub cleanup: Vec<String>,
-    pub ensure_cname: Option<Vec<String>>,
-}
-
-async fn run_command(command: &[String], envs: &[(&str, &str)]) -> Result<()> {
-    let Some((program, args)) = command.split_first() else {
-        bail!("empty DNS provider command");
-    };
-    let mut cmd = tokio::process::Command::new(program);
-    cmd.args(args);
-    for (key, value) in envs {
-        cmd.env(key, value);
-    }
-    let output = cmd
-        .output()
-        .await
-        .with_context(|| format!("spawning DNS provider command {program}"))?;
-    if !output.status.success() {
-        bail!(
-            "DNS provider command {program} exited with {}: {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-    }
-    Ok(())
-}
-
-// ---- Dynu -------------------------------------------------------------------
 
 const DYNU_BASE: &str = "https://api.dynu.com/v2";
 
@@ -128,7 +12,6 @@ const DYNU_BASE: &str = "https://api.dynu.com/v2";
 pub struct DynuProvider {
     api_key: String,
     http: reqwest::Client,
-    base: String,
 }
 
 impl DynuProvider {
@@ -139,13 +22,12 @@ impl DynuProvider {
                 .timeout(Duration::from_secs(20))
                 .build()
                 .expect("building HTTP client"),
-            base: DYNU_BASE.to_string(),
         }
     }
 
     fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
         self.http
-            .request(method, format!("{}{path}", self.base))
+            .request(method, format!("{DYNU_BASE}{path}"))
             .header("API-Key", &self.api_key)
             .header("Accept", "application/json")
     }
@@ -212,7 +94,7 @@ impl DynuProvider {
         Ok(())
     }
 
-    pub async fn present_txt(&self, record_name: &str, value: &str) -> Result<()> {
+    async fn present_txt_record(&self, record_name: &str, value: &str) -> Result<()> {
         let root = self.get_root(record_name).await?;
         let existing = self.records(record_name, "TXT").await.unwrap_or_default();
         if existing
@@ -235,7 +117,7 @@ impl DynuProvider {
         self.create_record(root.id, body).await
     }
 
-    pub async fn cleanup_txt(&self, record_name: &str, value: &str) -> Result<()> {
+    async fn cleanup_txt_record(&self, record_name: &str, value: &str) -> Result<()> {
         let root = self.get_root(record_name).await?;
         let records = self.records(record_name, "TXT").await.unwrap_or_default();
         for record in records {
@@ -246,7 +128,7 @@ impl DynuProvider {
         Ok(())
     }
 
-    pub async fn ensure_cname(&self, name: &str, target: &str) -> Result<()> {
+    async fn ensure_cname_record(&self, name: &str, target: &str) -> Result<()> {
         let root = self.get_root(name).await?;
         let target = target.trim_end_matches('.').to_ascii_lowercase();
         let records = self.records(name, "CNAME").await.unwrap_or_default();
@@ -275,6 +157,34 @@ impl DynuProvider {
             "ttl": 300,
         });
         self.create_record(root.id, body).await
+    }
+}
+
+impl DnsHooks for DynuProvider {
+    fn supports_cname(&self) -> bool {
+        true
+    }
+
+    fn present_txt<'a>(
+        &'a self,
+        _domain: &'a str,
+        record_name: &'a str,
+        value: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(self.present_txt_record(record_name, value))
+    }
+
+    fn cleanup_txt<'a>(
+        &'a self,
+        _domain: &'a str,
+        record_name: &'a str,
+        value: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(self.cleanup_txt_record(record_name, value))
+    }
+
+    fn ensure_cname<'a>(&'a self, name: &'a str, target: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(self.ensure_cname_record(name, target))
     }
 }
 
@@ -309,8 +219,6 @@ struct DynuRecords {
 struct DynuRecord {
     #[serde(default)]
     id: i64,
-    #[serde(default, rename = "recordType")]
-    _record_type: String,
     #[serde(default, rename = "textData")]
     text_data: Option<String>,
     #[serde(default)]
@@ -328,36 +236,5 @@ mod tests {
             "_acme-challenge.web.apps"
         );
         assert_eq!(node_name("example.com", "example.com"), "@");
-    }
-
-    #[tokio::test]
-    async fn exec_provider_passes_the_documented_environment() {
-        let path = std::env::temp_dir().join(format!(
-            "roddare-gateway-dns-test-{}.txt",
-            std::process::id()
-        ));
-        let script = format!(
-            "printf '%s|%s|%s' \"$RODDARE_DNS_DOMAIN\" \"$RODDARE_DNS_RECORD_NAME\" \"$RODDARE_DNS_RECORD_VALUE\" > {}",
-            path.display()
-        );
-        let provider = DnsProvider::Exec(ExecProvider {
-            present: vec!["/bin/sh".into(), "-c".into(), script],
-            cleanup: vec!["/bin/true".into()],
-            ensure_cname: None,
-        });
-        provider
-            .present_txt(
-                "web.example.com",
-                "_acme-challenge.web.example.com",
-                "value",
-            )
-            .await
-            .unwrap();
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert_eq!(
-            text,
-            "web.example.com|_acme-challenge.web.example.com|value"
-        );
-        let _ = std::fs::remove_file(path);
     }
 }

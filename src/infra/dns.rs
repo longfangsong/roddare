@@ -16,6 +16,7 @@
 //! retry has nowhere to go; A lookups for the cluster never truncate.
 
 use anyhow::{Context, Result};
+use roddare_wire::dns::{self, CLASS_IN, TYPE_A, TYPE_ANY};
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, RwLock};
@@ -28,10 +29,6 @@ pub const DOMAIN: &str = "roddare";
 /// How long a client may cache a cluster answer. Short because the mapping
 /// changes with every heartbeat (an Instance replaced gets a new address).
 const TTL_SECS: u32 = 5;
-
-const TYPE_A: u16 = 1;
-const TYPE_ANY: u16 = 255;
-const CLASS_IN: u16 = 1;
 
 const RCODE_NOERROR: u8 = 0;
 const RCODE_NXDOMAIN: u8 = 3;
@@ -74,21 +71,16 @@ pub async fn serve(bind: IpAddr, entries: Entries) -> Result<()> {
 fn read_upstream() -> Result<IpAddr> {
     let text = std::fs::read_to_string("/etc/resolv.conf")
         .context("reading /etc/resolv.conf for the upstream resolver")?;
-    text.lines()
-        .filter_map(|line| {
-            let mut words = line.split_whitespace();
-            match (words.next(), words.next()) {
-                (Some("nameserver"), Some(addr)) => addr.parse().ok(),
-                _ => None,
-            }
-        })
+    dns::resolvers_from_conf(&text)
+        .into_iter()
         .next()
+        .map(|server| server.ip())
         .context("no nameserver line in /etc/resolv.conf")
 }
 
 /// Answer one query: cluster names from the mapping, anything else forwarded.
 async fn answer(query: &[u8], entries: &Entries, upstream: IpAddr) -> Option<Vec<u8>> {
-    let (name, qtype, qclass, question_end) = parse_question(query)?;
+    let (name, qtype, qclass, question_end) = dns::parse_question(query)?;
     if qclass != CLASS_IN {
         return Some(build_reply(query, question_end, RCODE_REFUSED, None));
     }
@@ -121,48 +113,6 @@ fn cluster_name(name: &str) -> Option<&str> {
         return None;
     }
     Some(service)
-}
-
-/// Parse the question section of a query: `(lowercased name, qtype, qclass,
-/// offset just past the question)`. Compression pointers are followed even
-/// though queries rarely use them; a malformed packet yields `None` and the
-/// query is dropped.
-fn parse_question(packet: &[u8]) -> Option<(String, u16, u16, usize)> {
-    if packet.len() < 12 {
-        return None;
-    }
-    let mut pos = 12;
-    let mut labels: Vec<String> = Vec::new();
-    let mut end: Option<usize> = None;
-    let mut jumps = 0;
-    loop {
-        let len = *packet.get(pos)?;
-        if len == 0 {
-            pos += 1;
-            end.get_or_insert(pos);
-            break;
-        }
-        if len & 0xC0 == 0xC0 {
-            let low = *packet.get(pos + 1)?;
-            end.get_or_insert(pos + 2);
-            pos = (((len & 0x3F) as usize) << 8) | low as usize;
-            jumps += 1;
-            if jumps > 8 {
-                return None;
-            }
-            continue;
-        }
-        if len & 0xC0 != 0 {
-            return None;
-        }
-        let label = packet.get(pos + 1..pos + 1 + len as usize)?;
-        labels.push(String::from_utf8_lossy(label).to_lowercase());
-        pos += 1 + len as usize;
-    }
-    let end = end?;
-    let qtype = u16::from_be_bytes([*packet.get(end)?, *packet.get(end + 1)?]);
-    let qclass = u16::from_be_bytes([*packet.get(end + 2)?, *packet.get(end + 3)?]);
-    Some((labels.join("."), qtype, qclass, end + 4))
 }
 
 /// Build a reply that echoes the question and carries at most one A record.
@@ -218,15 +168,7 @@ mod tests {
     use super::*;
 
     fn query(name: &str, qtype: u16) -> Vec<u8> {
-        let mut pkt = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
-        for label in name.split('.') {
-            pkt.push(label.len() as u8);
-            pkt.extend_from_slice(label.as_bytes());
-        }
-        pkt.push(0);
-        pkt.extend_from_slice(&qtype.to_be_bytes());
-        pkt.extend_from_slice(&CLASS_IN.to_be_bytes());
-        pkt
+        dns::build_query(0x1234, name, qtype)
     }
 
     fn entries(pairs: &[(&str, &str)]) -> Entries {
@@ -241,7 +183,7 @@ mod tests {
     #[test]
     fn parses_the_question_section() {
         let pkt = query("Web.Roddare", TYPE_A);
-        let (name, qtype, qclass, end) = parse_question(&pkt).unwrap();
+        let (name, qtype, qclass, end) = dns::parse_question(&pkt).unwrap();
         assert_eq!(name, "web.roddare");
         assert_eq!(qtype, TYPE_A);
         assert_eq!(qclass, CLASS_IN);
@@ -302,11 +244,11 @@ mod tests {
 
     #[test]
     fn malformed_packets_are_dropped_not_panicked_on() {
-        assert!(parse_question(&[]).is_none());
-        assert!(parse_question(&[0u8; 11]).is_none());
+        assert!(dns::parse_question(&[]).is_none());
+        assert!(dns::parse_question(&[0u8; 11]).is_none());
         // Truncated question name.
         let mut pkt = query("web.roddare", TYPE_A);
         pkt.truncate(15);
-        assert!(parse_question(&pkt).is_none());
+        assert!(dns::parse_question(&pkt).is_none());
     }
 }

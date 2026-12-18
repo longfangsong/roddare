@@ -1,101 +1,176 @@
 //! Certificate storage, PEM parsing and the SNI certificate resolver.
 
+use crate::config::CertPaths;
+use crate::domain;
 use anyhow::{Context, Result, bail};
-use base64::Engine;
+use roddare_wire::pem;
 use rustls::pki_types::{
     CertificateDer, PrivateKeyDer, PrivatePkcs1KeyDer, PrivatePkcs8KeyDer, PrivateSec1KeyDer,
 };
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
+use sanitise_file_name::{Options, sanitise_with_options};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub type CertMap = Arc<RwLock<HashMap<String, Arc<CertifiedKey>>>>;
 
-/// ACME certificates are renewed when the stored file is older than this.
-const RENEW_AFTER: Duration = Duration::from_secs(60 * 24 * 60 * 60);
+/// A certificate and its key in PEM form, as ACME returns them.
+#[derive(Debug, Clone)]
+pub struct PemPair {
+    pub cert: String,
+    pub key: String,
+}
+
+/// A stored certificate with the leaf's validity window.
+#[derive(Debug, Clone)]
+pub struct StoredCert {
+    pub certified: Arc<CertifiedKey>,
+    pub not_before: SystemTime,
+    pub not_after: SystemTime,
+}
+
+impl StoredCert {
+    /// Renew once less than a third of the validity period remains: for a
+    /// 90-day Let's Encrypt certificate that is after 60 days, and short-lived
+    /// certificates still renew before they expire.
+    pub fn needs_renewal(&self, now: SystemTime) -> bool {
+        renewal_due(self.not_before, self.not_after, now)
+    }
+
+    pub fn expires_at_unix(&self) -> u64 {
+        self.not_after
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0)
+    }
+}
+
+pub fn renewal_due(not_before: SystemTime, not_after: SystemTime, now: SystemTime) -> bool {
+    if now >= not_after {
+        return true;
+    }
+    let total = not_after
+        .duration_since(not_before)
+        .unwrap_or(Duration::ZERO);
+    let remaining = not_after.duration_since(now).unwrap_or(Duration::ZERO);
+    remaining < total / 3
+}
 
 pub fn parse_certified_key(cert_pem: &str, key_pem: &str) -> Result<Arc<CertifiedKey>> {
-    let certs: Vec<CertificateDer<'static>> = pem_blocks(cert_pem, "CERTIFICATE")
+    let certs: Vec<CertificateDer<'static>> = pem::blocks(cert_pem, "CERTIFICATE")
         .into_iter()
         .map(CertificateDer::from)
         .collect();
     if certs.is_empty() {
         bail!("no CERTIFICATE block in certificate PEM");
     }
-    let key = if let Some(bytes) = pem_blocks(key_pem, "PRIVATE KEY").into_iter().next() {
-        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(bytes))
-    } else if let Some(bytes) = pem_blocks(key_pem, "RSA PRIVATE KEY").into_iter().next() {
-        PrivateKeyDer::Pkcs1(PrivatePkcs1KeyDer::from(bytes))
-    } else if let Some(bytes) = pem_blocks(key_pem, "EC PRIVATE KEY").into_iter().next() {
-        PrivateKeyDer::Sec1(PrivateSec1KeyDer::from(bytes))
-    } else {
-        bail!("no private key block in key PEM");
-    };
+    let key = [
+        ("PRIVATE KEY", 0u8),
+        ("RSA PRIVATE KEY", 1),
+        ("EC PRIVATE KEY", 2),
+    ]
+    .into_iter()
+    .find_map(|(label, kind)| {
+        pem::blocks(key_pem, label)
+            .into_iter()
+            .next()
+            .map(|bytes| (kind, bytes))
+    })
+    .map(|(kind, bytes)| match kind {
+        0 => PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(bytes)),
+        1 => PrivateKeyDer::Pkcs1(PrivatePkcs1KeyDer::from(bytes)),
+        _ => PrivateKeyDer::Sec1(PrivateSec1KeyDer::from(bytes)),
+    })
+    .ok_or_else(|| anyhow::anyhow!("no private key block in key PEM"))?;
     let signing_key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key)
         .context("unsupported private key type")?;
     Ok(Arc::new(CertifiedKey::new(certs, signing_key)))
 }
 
-pub fn load_manual(cert_path: &Path, key_path: &Path) -> Result<Arc<CertifiedKey>> {
-    let cert = std::fs::read_to_string(cert_path)
-        .with_context(|| format!("reading certificate {}", cert_path.display()))?;
-    let key = std::fs::read_to_string(key_path)
-        .with_context(|| format!("reading private key {}", key_path.display()))?;
+/// The leaf certificate's validity window.
+pub fn cert_validity(cert_pem: &str) -> Result<(SystemTime, SystemTime)> {
+    let der = pem::blocks(cert_pem, "CERTIFICATE")
+        .into_iter()
+        .next()
+        .context("no CERTIFICATE block in certificate PEM")?;
+    let (_, cert) = x509_parser::parse_x509_certificate(&der).context("parsing certificate")?;
+    let validity = cert.validity();
+    Ok((
+        unix_time(validity.not_before.timestamp())?,
+        unix_time(validity.not_after.timestamp())?,
+    ))
+}
+
+fn unix_time(timestamp: i64) -> Result<SystemTime> {
+    if timestamp >= 0 {
+        Ok(UNIX_EPOCH + Duration::from_secs(timestamp as u64))
+    } else {
+        Ok(UNIX_EPOCH - Duration::from_secs(timestamp.unsigned_abs()))
+    }
+}
+
+pub fn load_manual(paths: &CertPaths) -> Result<Arc<CertifiedKey>> {
+    let cert = std::fs::read_to_string(&paths.cert)
+        .with_context(|| format!("reading certificate {}", paths.cert.display()))?;
+    let key = std::fs::read_to_string(&paths.key)
+        .with_context(|| format!("reading private key {}", paths.key.display()))?;
     parse_certified_key(&cert, &key)
-        .with_context(|| format!("loading certificate {}", cert_path.display()))
+        .with_context(|| format!("loading certificate {}", paths.cert.display()))
 }
 
 pub fn cert_file_paths(dir: &Path, host: &str) -> (PathBuf, PathBuf) {
-    let safe: String = host
-        .chars()
-        .map(|c| match c {
-            '*' => '_',
-            c if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' => c,
-            _ => '_',
-        })
-        .collect();
+    // Keep a leading underscore: a wildcard `*.example.com` must not collide
+    // with the plain `example.com` certificate.
+    let options = Options {
+        extension_cleverness: false,
+        trim_more_punctuation: false,
+        ..Options::DEFAULT
+    };
+    let safe = sanitise_with_options(host, &options);
     (
         dir.join(format!("{safe}.crt")),
         dir.join(format!("{safe}.key")),
     )
 }
 
-pub fn save_cert(dir: &Path, host: &str, cert_pem: &str, key_pem: &str) -> Result<()> {
+pub fn ensure_dir(dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir)
-        .with_context(|| format!("creating certificate directory {}", dir.display()))?;
+        .with_context(|| format!("creating certificate directory {}", dir.display()))
+}
+
+/// Persist a freshly issued certificate and return it ready for serving.
+pub fn save_cert(dir: &Path, host: &str, pair: &PemPair) -> Result<StoredCert> {
+    let certified = parse_certified_key(&pair.cert, &pair.key)?;
+    let (not_before, not_after) = cert_validity(&pair.cert)?;
+    ensure_dir(dir)?;
     let (cert_path, key_path) = cert_file_paths(dir, host);
-    std::fs::write(&cert_path, cert_pem)
+    std::fs::write(&cert_path, &pair.cert)
         .with_context(|| format!("writing {}", cert_path.display()))?;
-    std::fs::write(&key_path, key_pem)
+    std::fs::write(&key_path, &pair.key)
         .with_context(|| format!("writing {}", key_path.display()))?;
-    Ok(())
+    Ok(StoredCert {
+        certified,
+        not_before,
+        not_after,
+    })
 }
 
-/// Load a stored ACME certificate if it exists and is not yet due for renewal.
-pub fn load_stored(dir: &Path, host: &str) -> Option<Arc<CertifiedKey>> {
-    let (cert_path, key_path) = cert_file_paths(dir, host);
-    let modified = std::fs::metadata(&cert_path).ok()?.modified().ok()?;
-    let age = SystemTime::now()
-        .duration_since(modified)
-        .unwrap_or_default();
-    if age > RENEW_AFTER {
-        return None;
-    }
-    let cert = std::fs::read_to_string(cert_path).ok()?;
-    let key = std::fs::read_to_string(key_path).ok()?;
-    parse_certified_key(&cert, &key).ok()
-}
-
-/// Load any stored certificate regardless of age (used to keep serving while
-/// a renewal is in progress).
-pub fn load_stored_any(dir: &Path, host: &str) -> Option<Arc<CertifiedKey>> {
+/// Load a stored certificate, whatever its age, so serving never stops while a
+/// renewal is in progress. Whether it needs renewal is `StoredCert`'s call.
+pub fn load_stored(dir: &Path, host: &str) -> Option<StoredCert> {
     let (cert_path, key_path) = cert_file_paths(dir, host);
     let cert = std::fs::read_to_string(cert_path).ok()?;
     let key = std::fs::read_to_string(key_path).ok()?;
-    parse_certified_key(&cert, &key).ok()
+    let certified = parse_certified_key(&cert, &key).ok()?;
+    let (not_before, not_after) = cert_validity(&cert).ok()?;
+    Some(StoredCert {
+        certified,
+        not_before,
+        not_after,
+    })
 }
 
 pub fn lookup_cert(
@@ -106,14 +181,7 @@ pub fn lookup_cert(
     if let Some(cert) = map.get(&host) {
         return Some(cert.clone());
     }
-    // One-label wildcard match (TLS wildcards cover exactly one label).
-    if let Some((_, rest)) = host.split_once('.') {
-        let wildcard = format!("*.{rest}");
-        if let Some(cert) = map.get(&wildcard) {
-            return Some(cert.clone());
-        }
-    }
-    None
+    domain::wildcard_for(&host).and_then(|wildcard| map.get(&wildcard).cloned())
 }
 
 #[derive(Debug)]
@@ -129,61 +197,63 @@ impl ResolvesServerCert for SniResolver {
     }
 }
 
-pub fn pem_blocks(pem: &str, label: &str) -> Vec<Vec<u8>> {
-    let begin = format!("-----BEGIN {label}-----");
-    let end = format!("-----END {label}-----");
-    let mut blocks = Vec::new();
-    let mut rest = pem;
-    while let Some(start) = rest.find(&begin) {
-        rest = &rest[start + begin.len()..];
-        let Some(stop) = rest.find(&end) else {
-            break;
-        };
-        let body: String = rest[..stop]
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .collect();
-        if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(body) {
-            blocks.push(bytes);
-        }
-        rest = &rest[stop + end.len()..];
-    }
-    blocks
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn localhost_fixture() -> PemPair {
+        PemPair {
+            cert: include_str!("../tests/fixtures/localhost.crt").to_string(),
+            key: include_str!("../tests/fixtures/localhost.key").to_string(),
+        }
+    }
+
+    fn localhost_key() -> Arc<CertifiedKey> {
+        let pair = localhost_fixture();
+        parse_certified_key(&pair.cert, &pair.key).unwrap()
+    }
+
     #[test]
-    fn pem_blocks_extract_multiple_certificates() {
-        let pem = "-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----\n\
-                   -----BEGIN CERTIFICATE-----\nBAUG\n-----END CERTIFICATE-----\n";
-        let blocks = pem_blocks(pem, "CERTIFICATE");
-        assert_eq!(blocks, vec![vec![1, 2, 3], vec![4, 5, 6]]);
+    fn cert_file_paths_are_stable_for_wildcards() {
+        let (cert, key) = cert_file_paths(Path::new("/certs"), "*.example.com");
+        assert!(cert.ends_with("_.example.com.crt"));
+        assert!(key.ends_with("_.example.com.key"));
+        let (plain, _) = cert_file_paths(Path::new("/certs"), "example.com");
+        assert!(plain.ends_with("example.com.crt"));
+        assert_ne!(cert, plain);
     }
 
     #[test]
     fn wildcard_lookup_matches_one_label() {
-        // Only checks the key lookup logic; the certified key value is a dummy.
-        let key = dummy_key();
+        let key = localhost_key();
         let mut map = HashMap::new();
-        map.insert("*.example.com".to_string(), key.clone());
+        map.insert("*.example.com".to_string(), key);
         assert!(lookup_cert(&map, "a.example.com").is_some());
         assert!(lookup_cert(&map, "a.b.example.com").is_none());
     }
 
-    fn dummy_key() -> Arc<CertifiedKey> {
-        let cert = rcgen_self_signed();
-        parse_certified_key(&cert.0, &cert.1).unwrap()
+    #[test]
+    fn fixture_certificate_validity_is_read_from_the_leaf() {
+        let pair = localhost_fixture();
+        let (not_before, not_after) = cert_validity(&pair.cert).unwrap();
+        assert!(not_after > not_before);
+        assert!(not_after > UNIX_EPOCH);
     }
 
-    fn rcgen_self_signed() -> (String, String) {
-        // Minimal self-signed cert generated via openssl would be heavier; use
-        // rcgen through instant-acme's transitive dependency isn't direct, so
-        // skip the actual key test if unavailable.
-        let cert = include_str!("../tests/fixtures/localhost.crt");
-        let key = include_str!("../tests/fixtures/localhost.key");
-        (cert.to_string(), key.to_string())
+    #[test]
+    fn renewal_is_due_after_two_thirds_of_the_validity() {
+        let start = UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let end = start + Duration::from_secs(90 * 24 * 3600);
+        assert!(!renewal_due(
+            start,
+            end,
+            start + Duration::from_secs(59 * 24 * 3600)
+        ));
+        assert!(renewal_due(
+            start,
+            end,
+            start + Duration::from_secs(61 * 24 * 3600)
+        ));
+        assert!(renewal_due(start, end, end + Duration::from_secs(1)));
     }
 }

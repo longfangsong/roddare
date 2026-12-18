@@ -1591,13 +1591,13 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
- "base64 0.22.1",
  "clap",
  "flate2",
  "hex",
  "oci-distribution",
  "reqwest 0.13.5",
  "roddare-sdk",
+ "roddare-wire",
  "rustls",
  "serde",
  "serde_json",
@@ -1612,7 +1612,6 @@ name = "roddare-gateway"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "base64 0.22.1",
  "bytes",
  "clap",
  "http",
@@ -1621,12 +1620,16 @@ dependencies = [
  "hyper-util",
  "instant-acme",
  "reqwest 0.13.5",
+ "roddare-sdk",
+ "roddare-wire",
  "rustls",
+ "sanitise-file-name",
  "serde",
  "serde_json",
  "serde_yaml",
  "tokio",
  "tokio-rustls",
+ "x509-parser",
 ]
 
 [[package]]
@@ -1636,6 +1639,13 @@ dependencies = [
  "reqwest 0.13.5",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "roddare-wire"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
 ]
 
 [[package]]
@@ -1772,6 +1782,12 @@ checksum = "93fc1dc3aaa9bfed95e02e6eadabb4baf7e3078b0bd1b4d7b6b0b68378900502"
 dependencies = [
  "winapi-util",
 ]
+
+[[package]]
+name = "sanitise-file-name"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "19d36299972b96b8ae7e8f04ecbf75fb41a27bf3781af00abcf57609774cb911"
 
 [[package]]
 name = "schannel"

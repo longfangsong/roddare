@@ -1,0 +1,176 @@
+//! The running gateway: startup and config reload, the gateway state the
+//! listeners read, and certificate management.
+
+mod certificates;
+mod http;
+mod listeners;
+mod tcp;
+mod udp;
+
+use crate::acme::Http01Challenges;
+use crate::certs::{CertMap, SniResolver};
+use crate::config::{self, Ports, ResolvedConfig};
+use anyhow::{Context, Result};
+use bytes::Bytes;
+use http_body_util::Full;
+use hyper_util::client::legacy::Client as HyperClient;
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::rt::TokioExecutor;
+use rustls::server::ResolvesServerCert;
+use rustls::sign::CertifiedKey;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+use tokio::sync::Notify;
+use tokio_rustls::TlsAcceptor;
+
+pub(crate) type HttpClient = HyperClient<HttpConnector, Full<Bytes>>;
+
+pub struct GatewayState {
+    config: RwLock<Arc<ResolvedConfig>>,
+    certs: CertMap,
+    challenges: Http01Challenges,
+    client: HttpClient,
+    tls: TlsAcceptor,
+    cert_notify: Notify,
+}
+
+impl GatewayState {
+    pub fn new(config: ResolvedConfig) -> Result<Self> {
+        let certs: CertMap = Arc::new(RwLock::new(certificates::build_cert_map(&config, None)?));
+        let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let resolver = Arc::new(SniResolver {
+            certs: certs.clone(),
+        }) as Arc<dyn ResolvesServerCert>;
+        let tls_config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .context("selecting TLS protocol versions")?
+            .with_no_client_auth()
+            .with_cert_resolver(resolver);
+        let client = HyperClient::builder(TokioExecutor::new()).build_http();
+        Ok(GatewayState {
+            config: RwLock::new(Arc::new(config)),
+            certs,
+            challenges: Http01Challenges::new(),
+            client,
+            tls: TlsAcceptor::from(Arc::new(tls_config)),
+            cert_notify: Notify::new(),
+        })
+    }
+
+    pub fn config(&self) -> Arc<ResolvedConfig> {
+        self.config.read().unwrap().clone()
+    }
+
+    pub fn set_config(&self, config: ResolvedConfig, certs: HashMap<String, Arc<CertifiedKey>>) {
+        *self.config.write().unwrap() = Arc::new(config);
+        *self.certs.write().unwrap() = certs;
+    }
+
+    pub fn certs_snapshot(&self) -> HashMap<String, Arc<CertifiedKey>> {
+        self.certs.read().unwrap().clone()
+    }
+
+    pub fn cert_for(&self, host: &str) -> Option<Arc<CertifiedKey>> {
+        self.certs.read().unwrap().get(host).cloned()
+    }
+
+    pub fn has_cert(&self, host: &str) -> bool {
+        self.certs.read().unwrap().contains_key(host)
+    }
+
+    pub fn set_cert(&self, host: String, certified: Arc<CertifiedKey>) {
+        self.certs.write().unwrap().insert(host, certified);
+    }
+
+    pub fn challenges(&self) -> &Http01Challenges {
+        &self.challenges
+    }
+
+    pub fn client(&self) -> &HttpClient {
+        &self.client
+    }
+
+    pub fn tls(&self) -> TlsAcceptor {
+        self.tls.clone()
+    }
+
+    pub fn notify_certs(&self) {
+        self.cert_notify.notify_one();
+    }
+
+    pub async fn wait_for_cert_notify(&self) {
+        self.cert_notify.notified().await;
+    }
+}
+
+pub async fn run(config_path: PathBuf, ports: Ports) -> Result<()> {
+    let initial = config::load(&config_path, ports)?;
+    let state = Arc::new(GatewayState::new(initial.clone())?);
+    let mut listeners = listeners::ListenerSet::default();
+    let prepared = listeners.prepare(&initial).await?;
+    listeners.commit(prepared, &state);
+    certificates::spawn_cnames(&initial);
+    log!(
+        "started with {} HTTP route(s), {} TCP route(s), {} UDP route(s)",
+        initial.http_routes.len(),
+        initial.tcp_routes.len(),
+        initial.udp_routes.len()
+    );
+    certificates::log_routes(&initial);
+
+    let cert_shared = state.clone();
+    tokio::spawn(async move {
+        certificates::cert_loop(cert_shared).await;
+    });
+    state.notify_certs();
+
+    let mut last_text = std::fs::read_to_string(&config_path)
+        .with_context(|| format!("reading gateway config {}", config_path.display()))?;
+    loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let Ok(text) = std::fs::read_to_string(&config_path) else {
+            continue;
+        };
+        if text == last_text {
+            continue;
+        }
+        last_text = text;
+        match config::load(&config_path, ports) {
+            Ok(new_config) => match apply_config(&state, &mut listeners, new_config).await {
+                Ok(()) => {
+                    let cfg = state.config();
+                    log!(
+                        "config reloaded: {} HTTP route(s), {} TCP route(s), {} UDP route(s)",
+                        cfg.http_routes.len(),
+                        cfg.tcp_routes.len(),
+                        cfg.udp_routes.len()
+                    );
+                    certificates::log_routes(&cfg);
+                }
+                Err(e) => {
+                    log!("config rejected, keeping previous routes: {e:#}");
+                }
+            },
+            Err(e) => {
+                log!("config rejected, keeping previous routes: {e:#}");
+            }
+        }
+    }
+}
+
+async fn apply_config(
+    state: &Arc<GatewayState>,
+    listeners: &mut listeners::ListenerSet,
+    new_config: ResolvedConfig,
+) -> Result<()> {
+    let existing = state.certs_snapshot();
+    let new_certs = certificates::build_cert_map(&new_config, Some(&existing))?;
+    let prepared = listeners.prepare(&new_config).await?;
+    state.set_config(new_config.clone(), new_certs);
+    listeners.commit(prepared, state);
+    certificates::spawn_cnames(&new_config);
+    state.notify_certs();
+    Ok(())
+}

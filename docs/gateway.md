@@ -1,6 +1,6 @@
 # roddare-gateway（官方入口网关）
 
-官方入口网关是一个普通的 **Container Service**：通过 **Machine ports** 暴露到集群外，按域名/端口把流量转发到 `<service>.roddare:<port>`，并负责 TLS 终止与 ACME 证书。
+官方入口网关是一个普通的 **Container Service**：通过 **Machine ports** 暴露到集群外，按域名/端口把流量转发到 `<service>.roddare:<port>`，并负责 TLS 终止与 ACME 证书。数据面只依赖集群 DNS，不调用 Coordinator API，因此 Coordinator 宕机时仍可继续转发。
 
 实现遵循 PRD 0004 与 ADR 0009。它是 **Pinned Service**：配置和证书放在一个 **Volume** 里，因此固定在 Volume 所在的 **Machine**。
 
@@ -22,7 +22,7 @@
      --volume gateway:/etc/roddare-gateway
    ```
 
-   HTTP 固定监听 80、HTTPS 固定监听 443；raw TCP/UDP 路由各自在配置里写 `listen` 端口。需要额外端口时在 Service 上补对应的 `--port`。
+   HTTP 默认监听 80、HTTPS 默认监听 443（可用 `--http-port` / `--https-port` 覆盖，主要用于测试或非 root 运行）；raw TCP/UDP 路由各自在配置里写 `listen` 端口。需要额外端口时在 Service 上补对应的 `--port`。
 
 3. 外部 DNS 指向网关所在 Machine 的地址（Dynu DDNS 等由 operator 负责），并让 80/443 从公网可达。需要稳定地址时用 `--on m1` 或 Placement constraint 把 Service 固定到该 Machine。
 
@@ -39,7 +39,7 @@
 - `acme`:
   - `challenge: auto`：配置了 DNS provider 时用 DNS-01（支持通配符），否则用 HTTP-01（要求 80 可达）。
   - `storage_dir` 默认 `/etc/roddare-gateway/certs`；ACME 账户和证书都存这里。
-  - 证书超过 60 天会自动续期。
+  - 证书在剩余有效期不足 1/3 时自动续期（90 天证书约 60 天后）。
 
 ## DNS provider
 
@@ -74,7 +74,7 @@ acme:
 - 修改 `config.yaml` 后约 1 秒内生效，不需要重启；路由变化不中断现有连接。
 - 新配置解析/校验失败（包括手动证书读取失败）时保留旧路由，并在日志里打印原因。
 - 未知域名返回 404；目标 Service 未运行时 HTTP 返回 502，TCP/UDP 连接失败。
-- 日志输出到容器的 stderr，包含启动/重载的路由列表与证书申请结果。
+- 日志输出到容器的 stderr，包含启动/重载的路由列表与每个自动证书的状态（已存储的到期时间、是否该续期或尚未签发）以及证书申请结果。
 
 ## 当前限制
 
@@ -83,3 +83,4 @@ acme:
 - 网关是 **Pinned Service**；换 Machine 需要在新 Machine 上创建 Volume 与 Service。
 - 配置里的 `dns_provider` 凭据暂用环境变量或 Volume 文件（Secret 尚未实现）。
 - 路由 Web UI 以后再做。
+- 监听器目前只绑定 IPv4；IPv6 支持留待以后。

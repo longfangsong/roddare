@@ -8,6 +8,7 @@ cluster on PORT, so scenarios must not run concurrently.
 from __future__ import annotations
 
 import atexit
+import json
 import os
 import shutil
 import subprocess
@@ -15,13 +16,18 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Callable, List, Optional
+from typing import Callable, Dict, List, Optional
 
 E2E_DIR = Path(__file__).resolve().parent
 BIN = Path(
     os.environ.get("RODDARE_BIN")
     or E2E_DIR.parent.parent / "target" / "release" / "roddare"
 )
+GATEWAY_BIN = Path(
+    os.environ.get("RODDARE_GATEWAY_BIN")
+    or E2E_DIR.parent.parent / "target" / "release" / "roddare-gateway"
+)
+STATE_DIR = Path(os.environ.get("RODDARE_STATE_DIR") or "/var/lib/roddare")
 PORT = 17777
 COORD = f"http://127.0.0.1:{PORT}"
 
@@ -195,3 +201,45 @@ def boot_two_machines() -> None:
     join_machine("m2")
     retry(15, "m1 visible in machine ls", lambda: "m1" in roddare("machine", "ls").stdout)
     retry(15, "m2 visible in machine ls", lambda: "m2" in roddare("machine", "ls").stdout)
+
+def start_process(cmd: List[str], log_name: str) -> subprocess.Popen:
+    """Start an auxiliary process (the gateway) and clean it up at exit."""
+    with open(WORK / log_name, "wb") as log:
+        proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
+    _procs.append(proc)
+    return proc
+
+
+def instance_ip(service: str) -> str:
+    """The bridge address allocated to one running Service's Instance, or ""."""
+    path = STATE_DIR / "network-allocations.json"
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return ""
+    return data.get(service) or ""
+
+
+def volume_dir(name: str) -> Path:
+    """The host directory holding one Volume's data."""
+    return STATE_DIR / "volumes" / name
+
+
+def add_hosts(entries: Dict[str, str]) -> Callable[[], None]:
+    """Append host entries for the scenario and return a restore callback.
+
+    E2E scenarios run as root (the Keeper needs it for bridges and iptables),
+    so /etc/hosts is writable. The gateway process runs on the host, outside a
+    cluster container, so this is how its cluster DNS names resolve to the
+    Services' Instance addresses.
+    """
+    path = Path("/etc/hosts")
+    original = path.read_text()
+    lines = [f"{ip} {name}" for name, ip in entries.items()]
+    path.write_text(original.rstrip() + "\n# roddare e2e gateway\n" + "\n".join(lines) + "\n")
+
+    def restore() -> None:
+        path.write_text(original)
+
+    atexit.register(restore)
+    return restore

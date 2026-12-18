@@ -17,7 +17,7 @@ PRD 0001 put "routing by domain name and certificate management" out of scope fo
 
 ## Solution
 
-roddare offers an official gateway **Service**, which the operator installs like any other **Service**. It is not a new cluster concept: it is an ordinary **Service** that knows the cluster through the programmatic interface and the SDK (PRD 0003).
+roddare offers an official gateway **Service**, which the operator installs like any other **Service**. It is not a new cluster concept: it is an ordinary **Service** that forwards to other **Services** through the cluster's DNS names (PRD 0003).
 
 The gateway takes outside traffic and routes it to **Services** by name:
 
@@ -34,7 +34,7 @@ The gateway also supports a pre-set n-level `base_domain`: a route with `subdoma
 ### Installing and running the gateway
 
 1. As an operator, I want the official gateway to be installed like any other **Service**, so that I learn nothing new to use it.
-2. As an operator, I want the gateway to be an ordinary **Service** that uses the cluster API, so that it needs no special support in the core.
+2. As an operator, I want the gateway to be an ordinary **Service** that uses the cluster's DNS names, so that it needs no special support in the core.
 3. As an operator, I want to expose the gateway to clients outside the cluster with **Machine ports** on 80 and 443, so that it is reachable the same way as any other **Service**.
 4. As an operator, I want to choose which **Machine** runs the gateway by creating its configuration **Volume** there, so that I control its address.
 5. As an operator, I want to pin the gateway to a **Machine** with a **Placement constraint** when I need a stable address, so that the choice is mine.
@@ -54,7 +54,7 @@ The gateway also supports a pre-set n-level `base_domain`: a route with `subdoma
 
 14. As an operator, I want the gateway to obtain certificates for my domains automatically, so that I do not issue and renew them by hand.
 15. As an operator, I want certificates renewed automatically before they expire, so that renewals need no attention.
-16. As an operator, I want HTTP-01 as the default way of proving I control a domain, so that a reachable port 80 is enough.
+16. As an operator, I want HTTP-01 as the default way of proving I control a domain when no DNS provider is configured, so that a reachable port 80 is enough.
 17. As an operator, I want DNS-01 as an option, with DNS credentials read from an environment variable or a file in the gateway's **Volume**, so that domains behind a proxy or on port 80 can still get certificates (Secrets are not implemented yet).
 18. As an operator, I want to supply a certificate and key by hand, so that I can use certificates obtained elsewhere.
 19. As an operator, I want certificate acquisition failures to be visible to me, so that I notice a domain that never got its certificate.
@@ -107,13 +107,13 @@ The gateway also supports a pre-set n-level `base_domain`: a route with `subdoma
 - High availability, several gateways sharing traffic, or load spreading.
 - Route declarations in the core's **Desired state**; routes belong to the gateway's own configuration.
 - Building a web interface for routes in this version.
-- Automatic DNS record management; the operator points domains at the gateway's address.
+- Automatic DNS management beyond the DNS provider's `_acme-challenge` TXT records and generated-subdomain CNAMEs; the operator points domains at the gateway's address.
 - Certificates or routes for **Services** reached only inside the cluster.
 
 ## Further Notes
 
 - The gateway is an ordinary **Service**; `CONTEXT.md` gains no new concept for it.
-- It depends on PRD 0003 for reaching the cluster API and for the SDK; its data plane forwards to `<service>.roddare:<port>` using the cluster's DNS responder.
+- It uses PRD 0003's cluster DNS responder to forward to `<service>.roddare:<port>`; it does not call the Coordinator API.
 - It is delivered as a separate `roddare-gateway` binary and container image (`crates/roddare-gateway`).
 - Being backed by a **Volume**, it is a **Pinned Service**; failover requires creating the **Volume** and **Service** on another **Machine**.
 - **Secrets** are not implemented yet, so DNS provider credentials come from environment variables or a file in the gateway's **Volume**.

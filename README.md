@@ -48,4 +48,4 @@ The command line is only a client of the Coordinator's HTTP/JSON API, so everyth
 ## Testing
 
 - Unit tests: `cargo test`
-- End-to-end verification runs against real Machines by hand; see the ADRs in `docs/adr/` for what each change was validated against.
+- End-to-end verification runs against real Machines by hand; see the ADRs in `docs/adr/` for what each change was validated against. The gateway scenarios (`scripts/e2e/scenarios/gateway_*.py`) also need `cargo build --release -p roddare-gateway`.
