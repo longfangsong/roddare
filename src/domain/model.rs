@@ -6,7 +6,9 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub use roddare_sdk::{LabelConstraint, MachinePort, Mount, PortBind, PortProtocol, ServiceSpec};
+pub use roddare_sdk::{
+    DeclaredFile, LabelConstraint, MachinePort, Mount, PortBind, PortProtocol, ServiceSpec,
+};
 
 /// An Access key as stored in the Desired state: its name and the SHA-256 hash
 /// of its secret. The secret itself is shown once at creation.

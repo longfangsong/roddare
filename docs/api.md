@@ -140,11 +140,14 @@ Authorization: Bearer <access-key>
   "on": "m1",
   "constraints": [ { "key": "gpu", "value": "true" } ],
   "ports": [ { "port": 8080, "protocol": "tcp", "bind": "any" } ],
-  "mounts": [ { "volume": "data", "path": "/data" } ]
+  "mounts": [ { "volume": "data", "path": "/data" } ],
+  "files": [ { "path": "/etc/app/config.yaml", "content": "listen: 8080\n" } ]
 }
 ```
 
 除 `name`、`image` 外都可省略。`ports[].protocol` 为 `tcp`（默认）或 `udp`；`ports[].bind` 为 `any`（默认）或 `loopback`。
+
+`files` 是 **Declared File**（PRD 0006）：内容内联写在声明里，随 **Desired state** 一起导出，以只读方式挂进 Instance 的绝对路径；内容变化即重启 Instance。每个文件上限 65536 字节；路径必须绝对、不以 `/` 结尾、不含 `.`/`..`，不得与自身、另一个 Declared File 或某个 Volume 的挂载路径重合或互为父子，也不得落在 roddare 自己挂载的 `/proc`、`/dev`、`/sys`、`/etc/hosts`、`/etc/resolv.conf` 上。Declared File 不会把 Service 固定到某台 Machine。
 
 `ServiceView` 在 `ServiceSpec` 字段之外增加：
 

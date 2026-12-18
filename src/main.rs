@@ -11,7 +11,9 @@ mod infra;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use domain::{LabelConstraint, MachinePort, Mount, PortBind, PortProtocol, ServiceSpec};
+use domain::{
+    DeclaredFile, LabelConstraint, MachinePort, Mount, PortBind, PortProtocol, ServiceSpec,
+};
 use roddare_sdk::{COORDINATOR_PORT, Client as ApiClient};
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -186,6 +188,8 @@ enum NetworkCmd {
 }
 
 #[derive(Subcommand)]
+// `Run` carries every declaration flag; the other variants are one name each.
+#[allow(clippy::large_enum_variant)]
 enum ServiceCmd {
     /// Declare a Container Service; on an existing name, updates it.
     Run {
@@ -216,6 +220,11 @@ enum ServiceCmd {
         /// Service then only ever runs on that Volume's Machine.
         #[arg(long = "volume")]
         volumes: Vec<String>,
+        /// Declared File to write into the Instance, as PATH=LOCAL_FILE: PATH is
+        /// absolute inside the Instance, LOCAL_FILE's content is read now and
+        /// sent inline. Repeatable. The file is read-only in the Instance.
+        #[arg(long = "file")]
+        files: Vec<String>,
         /// Command for the container, after `--`. Replaces the image's Cmd;
         /// the image's Entrypoint still comes first.
         #[arg(last = true, allow_hyphen_values = true)]
@@ -353,6 +362,7 @@ async fn main() -> Result<()> {
                 constraints,
                 ports,
                 volumes,
+                files,
                 command,
             } => {
                 let spec = ServiceSpec {
@@ -369,6 +379,7 @@ async fn main() -> Result<()> {
                     constraints: parse_constraints(&constraints)?,
                     ports: parse_machine_ports(&ports)?,
                     mounts: parse_mounts(&volumes)?,
+                    files: parse_declared_files(&files)?,
                 };
                 client::upsert_service(&api, &spec).await
             }
@@ -770,6 +781,28 @@ fn parse_mounts(items: &[String]) -> Result<Vec<Mount>> {
         .collect()
 }
 
+/// Parse `--file` items: `PATH=LOCAL_FILE`, where PATH is absolute inside the
+/// Instance and LOCAL_FILE's content is read now and sent inline (PRD 0006).
+fn parse_declared_files(items: &[String]) -> Result<Vec<DeclaredFile>> {
+    items
+        .iter()
+        .map(|item| {
+            let Some((path, local)) = item.split_once('=') else {
+                bail!("invalid Declared File {item:?}: expected PATH=LOCAL_FILE");
+            };
+            if path.is_empty() || local.is_empty() {
+                bail!("invalid Declared File {item:?}: expected PATH=LOCAL_FILE");
+            }
+            let content = std::fs::read_to_string(local)
+                .with_context(|| format!("reading {local} for Declared File {path}"))?;
+            Ok(DeclaredFile {
+                path: path.to_string(),
+                content,
+            })
+        })
+        .collect()
+}
+
 fn parse_constraints(items: &[String]) -> Result<Vec<LabelConstraint>> {
     items
         .iter()
@@ -888,6 +921,33 @@ mod tests {
                 "{bad} should be rejected"
             );
         }
+    }
+
+    #[test]
+    fn declared_files_parse_from_the_command_line() {
+        let local =
+            std::env::temp_dir().join(format!("roddare-cli-file-{}.yaml", std::process::id()));
+        std::fs::write(&local, "listen: 8080\n").unwrap();
+        let item = format!("/etc/app/config.yaml={}", local.display());
+        let parsed = parse_declared_files(&[item]).unwrap();
+        assert_eq!(
+            parsed,
+            vec![DeclaredFile {
+                path: "/etc/app/config.yaml".into(),
+                content: "listen: 8080\n".into(),
+            }]
+        );
+        assert_eq!(parsed[0].label(), "/etc/app/config.yaml");
+        let _ = std::fs::remove_file(&local);
+
+        for bad in ["config.yaml", "=/etc/x", "/etc/x="] {
+            assert!(
+                parse_declared_files(&[bad.to_string()]).is_err(),
+                "{bad} should be rejected"
+            );
+        }
+        // A missing local file is an error, not an empty Declared File.
+        assert!(parse_declared_files(&["/etc/x=/no/such/file".to_string()]).is_err());
     }
 
     #[test]

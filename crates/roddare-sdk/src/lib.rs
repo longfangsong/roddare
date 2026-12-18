@@ -107,6 +107,23 @@ impl Mount {
     }
 }
 
+/// A body of content declared inline in a Service and mounted read-only at a
+/// path in its Instance (PRD 0006). It travels with the Desired state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeclaredFile {
+    /// Where it appears inside the Instance: an absolute path.
+    pub path: String,
+    /// The file's content, written verbatim.
+    pub content: String,
+}
+
+impl DeclaredFile {
+    /// How the operator writes it: `/etc/app/config.yaml`.
+    pub fn label(&self) -> String {
+        self.path.clone()
+    }
+}
+
 /// A Container Service as declared by the operator.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ServiceSpec {
@@ -136,6 +153,10 @@ pub struct ServiceSpec {
     /// that Volume's Machine.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mounts: Vec<Mount>,
+    /// Declared Files: content declared inline and mounted read-only into the
+    /// Instance (PRD 0006). Unlike a Volume, it does not pin the Service.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<DeclaredFile>,
 }
 
 impl ServiceSpec {
@@ -167,6 +188,10 @@ pub struct ServiceView {
     /// that Volume's Machine.
     #[serde(default)]
     pub mounts: Vec<Mount>,
+    /// Declared Files: content declared inline and mounted read-only into the
+    /// Instance (PRD 0006).
+    #[serde(default)]
+    pub files: Vec<DeclaredFile>,
     /// The Machine this Service is assigned to.
     pub machine: Option<String>,
     pub state: ServiceStateView,

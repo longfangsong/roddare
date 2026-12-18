@@ -42,12 +42,16 @@ pub enum ContainerState {
     Missing,
 }
 
-/// A directory on the Machine bind-mounted into the Instance: a Volume.
+/// A path on the Machine bind-mounted into the Instance: a Volume's directory,
+/// or a Declared File.
 pub struct BindMount {
-    /// The directory on the Machine holding the data.
+    /// The directory or file on the Machine holding the content.
     pub source: PathBuf,
     /// Where it appears inside the Instance.
     pub destination: String,
+    /// Read-only mounts are the Instance's Declared Files (PRD 0006); Volumes
+    /// stay writable.
+    pub read_only: bool,
 }
 
 /// Everything needed to start one Instance, assembled by the caller.
@@ -332,15 +336,21 @@ fn generate_spec(spec: &ContainerSpec<'_>, resolv_conf: &Path, hosts: &Path) -> 
              "source": hosts.to_string_lossy(),
              "options": ["rbind", "rprivate"]}
     ]);
-    // The Volumes the Service declares: each is a directory on this Machine
-    // bind-mounted where the operator asked for it.
+    // The Volumes the Service declares (directories, writable) and its Declared
+    // Files (single files, read-only): each is a bind mount where the operator
+    // asked for it.
     let mounts = mounts.as_array_mut().expect("a JSON array");
     for mount in spec.mounts {
+        let options: &[&str] = if mount.read_only {
+            &["rbind", "rprivate", "ro"]
+        } else {
+            &["rbind", "rprivate"]
+        };
         mounts.push(serde_json::json!({
             "destination": mount.destination,
             "type": "bind",
             "source": mount.source.to_string_lossy(),
-            "options": ["rbind", "rprivate"]
+            "options": options
         }));
     }
 
@@ -561,6 +571,7 @@ mod tests {
         let mounts = [BindMount {
             source: PathBuf::from("/var/lib/roddare/volumes/data"),
             destination: "/config".to_string(),
+            read_only: false,
         }];
         let s = ContainerSpec {
             mounts: &mounts,
@@ -578,6 +589,47 @@ mod tests {
             .expect("volume mount");
         assert_eq!(volume["type"], "bind");
         assert_eq!(volume["source"], "/var/lib/roddare/volumes/data");
+        // A Volume stays writable: the Instance's data lives there.
+        assert!(
+            !volume["options"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|o| o == "ro")
+        );
+    }
+
+    #[test]
+    fn spec_mounts_a_declared_file_read_only() {
+        let env: [(String, String); 0] = [];
+        let mounts = [BindMount {
+            source: PathBuf::from("/var/lib/roddare/instances/web/files/0"),
+            destination: "/etc/app/config.yaml".to_string(),
+            read_only: true,
+        }];
+        let s = ContainerSpec {
+            mounts: &mounts,
+            ..spec(None, &env)
+        };
+        let config = generate_spec(
+            &s,
+            Path::new("/run/roddare/bundles/web/resolv.conf"),
+            Path::new("/run/roddare/bundles/web/hosts"),
+        );
+        let mounts = config["mounts"].as_array().unwrap();
+        let file = mounts
+            .iter()
+            .find(|m| m["destination"] == "/etc/app/config.yaml")
+            .expect("declared file mount");
+        assert_eq!(file["type"], "bind");
+        assert_eq!(file["source"], "/var/lib/roddare/instances/web/files/0");
+        assert!(
+            file["options"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|o| o == "ro")
+        );
     }
 
     #[test]

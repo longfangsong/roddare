@@ -383,6 +383,7 @@ impl CoordinatorAppService {
             constraints: spec.constraints.clone(),
             ports: spec.ports.clone(),
             mounts: spec.mounts.clone(),
+            files: spec.files.clone(),
             machine: desired.services[name].machine.clone(),
             state,
             restarts,

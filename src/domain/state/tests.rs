@@ -17,6 +17,7 @@ fn sample_state() -> DesiredState {
         "web".to_string(),
         Service {
             spec: ServiceSpec {
+                files: Vec::new(),
                 mounts: Vec::new(),
                 ports: Vec::new(),
                 name: "web".into(),
@@ -74,6 +75,7 @@ async fn missing_file_is_an_empty_cluster() {
 #[test]
 fn validation_rejects_bad_names_and_images() {
     let mut spec = ServiceSpec {
+        files: Vec::new(),
         mounts: Vec::new(),
         ports: Vec::new(),
         name: "web-1".into(),
@@ -113,6 +115,7 @@ fn machine(name: &str, labels: &[(&str, &str)]) -> MachineRecord {
 
 fn spec(name: &str) -> ServiceSpec {
     ServiceSpec {
+        files: Vec::new(),
         mounts: Vec::new(),
         ports: Vec::new(),
         name: name.into(),
@@ -168,6 +171,7 @@ fn least_loaded_qualifying_machine_wins() {
         .into(),
     };
     let gpu = ServiceSpec {
+        files: Vec::new(),
         mounts: Vec::new(),
         constraints: vec![LabelConstraint {
             key: "gpu".into(),
@@ -186,6 +190,7 @@ fn least_loaded_qualifying_machine_wins() {
         "g2".into(),
         Service {
             spec: ServiceSpec {
+                files: Vec::new(),
                 mounts: Vec::new(),
                 ports: Vec::new(),
                 constraints: gpu.constraints.clone(),
@@ -204,6 +209,7 @@ fn least_loaded_qualifying_machine_wins() {
 fn on_constraint_pins_to_the_named_machine() {
     let mut state = state_with_machines(&["m1", "m2"]);
     let pinned = ServiceSpec {
+        files: Vec::new(),
         mounts: Vec::new(),
         on: Some("m2".into()),
         ..spec("p")
@@ -237,6 +243,7 @@ fn existing_assignment_is_kept_even_when_another_machine_is_emptier() {
 fn unplaceable_service_waits_with_a_reason() {
     let mut state = state_with_machines(&["m1"]);
     let gpu = ServiceSpec {
+        files: Vec::new(),
         mounts: Vec::new(),
         constraints: vec![LabelConstraint {
             key: "gpu".into(),
@@ -270,6 +277,7 @@ fn unplaceable_service_waits_with_a_reason() {
 fn waiting_reasons_name_the_missing_machine_or_label() {
     let state = state_with_machines(&["m1"]);
     let missing_machine = ServiceSpec {
+        files: Vec::new(),
         mounts: Vec::new(),
         on: Some("m9".into()),
         ..spec("x")
@@ -281,6 +289,7 @@ fn waiting_reasons_name_the_missing_machine_or_label() {
 
     let mut m1 = machine("m1", &[]);
     let lacks_label = ServiceSpec {
+        files: Vec::new(),
         mounts: Vec::new(),
         on: Some("m1".into()),
         constraints: vec![LabelConstraint {
@@ -300,6 +309,7 @@ fn waiting_reasons_name_the_missing_machine_or_label() {
 fn machine_satisfies_checks_every_constraint() {
     let m = machine("m1", &[("gpu", "true"), ("tier", "fast")]);
     let both = ServiceSpec {
+        files: Vec::new(),
         mounts: Vec::new(),
         on: Some("m1".into()),
         constraints: vec![
@@ -316,6 +326,7 @@ fn machine_satisfies_checks_every_constraint() {
     };
     assert!(!machine_satisfies(&m, &both, &BTreeMap::new())); // tier mismatch
     let ok = ServiceSpec {
+        files: Vec::new(),
         mounts: Vec::new(),
         on: Some("m1".into()),
         constraints: vec![LabelConstraint {
@@ -384,6 +395,7 @@ fn create_rejects_duplicates_and_update_clears_bad_assignment() {
 
     // An update whose constraints no longer fit clears the assignment.
     let gpu_only = ServiceSpec {
+        files: Vec::new(),
         mounts: Vec::new(),
         constraints: vec![LabelConstraint {
             key: "gpu".into(),
@@ -667,6 +679,7 @@ fn a_machine_port_keeps_a_service_off_the_machine_that_claims_it() {
         Service {
             spec: with_ports(
                 ServiceSpec {
+                    files: Vec::new(),
                     mounts: Vec::new(),
                     on: Some("m1".into()),
                     ..spec("a")
@@ -751,6 +764,7 @@ fn a_pinned_machine_port_conflict_is_rejected_at_submission() {
     );
     let pinned = with_ports(
         ServiceSpec {
+            files: Vec::new(),
             mounts: Vec::new(),
             on: Some("m1".into()),
             ..spec("b")
@@ -775,6 +789,7 @@ fn updating_a_service_into_a_claimed_port_moves_it_off_that_machine() {
         Service {
             spec: with_ports(
                 ServiceSpec {
+                    files: Vec::new(),
                     mounts: Vec::new(),
                     on: Some("m1".into()),
                     ..spec("a")
@@ -953,6 +968,7 @@ fn a_service_cannot_reach_two_machines_data_or_contradict_its_volume() {
 
     // A declaration pinned elsewhere can never be placed: refused now.
     let contradicting = ServiceSpec {
+        files: Vec::new(),
         on: Some("m2".into()),
         ..with_mount(spec("b"), "data", "/config")
     };
@@ -1009,6 +1025,7 @@ fn access_keys_are_hashed_and_revocable() {
 fn coordinator_is_a_reserved_service_name() {
     let mut state = DesiredState::default();
     let spec = ServiceSpec {
+        files: Vec::new(),
         name: "coordinator".into(),
         image: "alpine".into(),
         command: None,
@@ -1020,4 +1037,131 @@ fn coordinator_is_a_reserved_service_name() {
         mounts: Vec::new(),
     };
     assert!(state.create_service(spec).is_err());
+}
+
+// ---- Declared Files (PRD 0006) ---------------------------------------------
+
+fn with_file(mut spec: ServiceSpec, path: &str, content: &str) -> ServiceSpec {
+    spec.files.push(crate::domain::DeclaredFile {
+        path: path.into(),
+        content: content.into(),
+    });
+    spec
+}
+
+#[test]
+fn a_declared_file_needs_an_absolute_path_and_travels_with_the_service() {
+    let mut state = state_with_machines(&["m1"]);
+    state
+        .create_service(with_file(spec("web"), "/etc/app/config.yaml", "a: 1\n"))
+        .unwrap();
+    assert_eq!(state.services["web"].spec.files[0].content, "a: 1\n");
+
+    for bad in ["etc/app.yaml", "/", "/etc/app/", "/etc/../x", "/etc/./x"] {
+        let err = state
+            .create_service(with_file(spec("bad"), bad, "x"))
+            .unwrap_err();
+        assert!(
+            err.contains("Declared File path"),
+            "{bad:?} should be rejected: {err}"
+        );
+    }
+    // roddare mounts these itself.
+    for reserved in ["/etc/hosts", "/etc/resolv.conf", "/proc/self/status"] {
+        assert!(
+            state
+                .create_service(with_file(spec("res"), reserved, "x"))
+                .is_err(),
+            "{reserved:?} should be rejected"
+        );
+    }
+}
+
+#[test]
+fn declared_files_must_not_overlap_each_other_or_a_volume() {
+    let mut state = state_with_volume(&["m1"], "data", "m1");
+    let twice = with_file(
+        with_file(spec("web"), "/etc/app/config.yaml", "a"),
+        "/etc/app/config.yaml",
+        "b",
+    );
+    assert!(
+        state
+            .create_service(twice)
+            .unwrap_err()
+            .contains("overlaps another Declared File")
+    );
+
+    // One path the parent of the other: the mount order would be a guess.
+    let nested = with_file(
+        with_file(spec("web"), "/etc/app", "a"),
+        "/etc/app/config.yaml",
+        "b",
+    );
+    assert!(state.create_service(nested).is_err());
+
+    // A Declared File inside a Volume, and the other way round.
+    let inside = with_file(
+        with_mount(spec("web"), "data", "/config"),
+        "/config/app.yaml",
+        "a",
+    );
+    let err = state.create_service(inside).unwrap_err();
+    assert!(err.contains("overlaps Volume 'data'"), "{err}");
+
+    // Siblings that only share a name prefix do not overlap.
+    let siblings = with_file(
+        with_file(spec("web"), "/etc/app/config.yaml", "a"),
+        "/etc/apps/config.yaml",
+        "b",
+    );
+    assert!(state.create_service(siblings).is_ok());
+}
+
+#[test]
+fn a_declared_file_does_not_pin_the_service() {
+    let mut state = state_with_machines(&["m1", "m2"]);
+    state
+        .create_service(with_file(spec("web"), "/etc/app/config.yaml", "a"))
+        .unwrap();
+    place_unassigned_services(&mut state);
+    assert!(state.volumes.is_empty());
+    assert!(state.services["web"].machine.is_some());
+    // Not pinned: the Machine it landed on is not a constraint of the spec.
+    assert!(machine_satisfies(
+        &machine("m2", &[]),
+        &state.services["web"].spec,
+        &state.volumes
+    ));
+}
+
+#[test]
+fn a_declared_file_beyond_the_size_limit_is_rejected() {
+    let mut state = state_with_machines(&["m1"]);
+    let big = "x".repeat(super::placement::MAX_DECLARED_FILE_BYTES + 1);
+    let err = state
+        .create_service(with_file(spec("web"), "/etc/app/big.txt", &big))
+        .unwrap_err();
+    assert!(err.contains("too large"), "{err}");
+    let at_limit = "x".repeat(super::placement::MAX_DECLARED_FILE_BYTES);
+    assert!(
+        state
+            .create_service(with_file(spec("web"), "/etc/app/at.txt", &at_limit))
+            .is_ok()
+    );
+}
+
+#[test]
+fn changing_a_declared_file_replaces_the_instance() {
+    // The Keeper replaces an Instance whose spec changed, and the spec carries
+    // the Declared File's content, so new content reaches the Instance with the
+    // restart (PRD 0006).
+    let mut state = state_with_machines(&["m1"]);
+    state
+        .create_service(with_file(spec("web"), "/etc/app/config.yaml", "a: 1\n"))
+        .unwrap();
+    let before = state.services["web"].spec.spec_json();
+    let changed = with_file(spec("web"), "/etc/app/config.yaml", "a: 2\n");
+    assert!(state.update_service("web", changed).unwrap());
+    assert_ne!(state.services["web"].spec.spec_json(), before);
 }

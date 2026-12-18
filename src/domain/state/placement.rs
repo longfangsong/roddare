@@ -30,8 +30,26 @@ pub fn validate_volume_name(name: &str) -> Result<(), String> {
     ))
 }
 
-/// The paths roddare mounts itself, so a Volume must not be mounted over them.
+/// The paths roddare mounts itself, so a Volume or a Declared File must not be
+/// mounted over them.
 const RESERVED_PATHS: &[&str] = &["/proc", "/dev", "/sys", "/etc/resolv.conf", "/etc/hosts"];
+
+/// The largest content a Declared File may carry. It travels in the Desired
+/// state and in every heartbeat, so it stays small (PRD 0006).
+pub const MAX_DECLARED_FILE_BYTES: usize = 65536;
+
+/// Whether two paths inside an Instance overlap: the same path, or one the
+/// parent of the other. `/config` and `/config/app.yaml` overlap; `/config`
+/// and `/configs` do not.
+fn paths_overlap(a: &str, b: &str) -> bool {
+    let within = |parent: &str, child: &str| {
+        child == parent
+            || child
+                .strip_prefix(parent)
+                .is_some_and(|rest| rest.starts_with('/'))
+    };
+    within(a, b) || within(b, a)
+}
 
 /// Reject declarations the cluster cannot honour. The name doubles as part of
 /// a container name (`roddare-<name>`), so it follows Docker's rules and then
@@ -111,6 +129,52 @@ pub fn validate_spec(spec: &ServiceSpec, volumes: &BTreeMap<String, Volume>) -> 
             "declared on {on}, but Volume '{}' is on {pinned}",
             spec.mounts[0].volume
         ));
+    }
+    // Declared Files (PRD 0006): read-only files written into the Instance at
+    // submission. They never pin the Service, but they must not collide with
+    // each other, with a Volume, or with what roddare mounts itself.
+    for (i, file) in spec.files.iter().enumerate() {
+        let path = file.path.as_str();
+        if !path.starts_with('/') || path == "/" || path.ends_with('/') {
+            return Err(format!(
+                "Declared File path {path:?} must be an absolute path other than /, not ending in /"
+            ));
+        }
+        if path
+            .split('/')
+            .any(|segment| segment == "." || segment == "..")
+        {
+            return Err(format!(
+                "Declared File path {path:?} must not contain . or .. segments"
+            ));
+        }
+        if RESERVED_PATHS.iter().any(|r| paths_overlap(r, path)) {
+            return Err(format!(
+                "Declared File path {path:?} is mounted by roddare itself"
+            ));
+        }
+        if spec.files[..i]
+            .iter()
+            .any(|other| paths_overlap(&other.path, path))
+        {
+            return Err(format!(
+                "Declared File path {path:?} overlaps another Declared File"
+            ));
+        }
+        for mount in &spec.mounts {
+            if paths_overlap(&mount.path, path) {
+                return Err(format!(
+                    "Declared File path {path:?} overlaps Volume '{}' mounted at {:?}",
+                    mount.volume, mount.path
+                ));
+            }
+        }
+        if file.content.len() > MAX_DECLARED_FILE_BYTES {
+            return Err(format!(
+                "Declared File {path:?} is too large ({} bytes; the limit is {MAX_DECLARED_FILE_BYTES})",
+                file.content.len()
+            ));
+        }
     }
     Ok(())
 }

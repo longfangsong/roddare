@@ -5,7 +5,7 @@
 use super::SharedKeeperState;
 use super::reconcile::Keeper;
 use crate::domain::restart::RestartTracker;
-use crate::domain::{InstancePhase, Mount, ServiceSpec};
+use crate::domain::{DeclaredFile, InstancePhase, Mount, ServiceSpec};
 use crate::infra::{container, network};
 use anyhow::{Context, Result, bail};
 use std::collections::{BTreeMap, HashMap};
@@ -87,11 +87,16 @@ impl Keeper {
 
         // Each Volume the Service mounts is a directory on this Machine, made
         // ready before the container is created so the mount source exists.
-        let mounts = spec
+        let mut mounts = spec
             .mounts
             .iter()
             .map(|mount| self.prepare_volume_mount(mount, rootfs, user))
             .collect::<Result<Vec<_>>>()?;
+        // Declared Files are written under the Instance's own directory and
+        // mounted read-only at the path the declaration names (PRD 0006).
+        for (index, file) in spec.files.iter().enumerate() {
+            mounts.push(self.prepare_declared_file(&spec.name, index, file)?);
+        }
 
         eprintln!(
             "roddare: creating Instance '{}' on {} ({})",
@@ -201,6 +206,34 @@ impl Keeper {
         Ok(container::BindMount {
             source: dir,
             destination: mount.path.clone(),
+            read_only: false,
+        })
+    }
+
+    /// Write one Declared File's content under the Instance's directory and
+    /// return the read-only bind mount that puts it where the declaration says.
+    /// The file lives in the Instance's directory, so removing the Instance
+    /// removes it; a changed content replaces the Instance and rewrites it.
+    fn prepare_declared_file(
+        &self,
+        svc_name: &str,
+        index: usize,
+        file: &DeclaredFile,
+    ) -> Result<container::BindMount> {
+        let dir = self
+            .state_dir
+            .join("instances")
+            .join(svc_name)
+            .join("files");
+        std::fs::create_dir_all(&dir)
+            .with_context(|| format!("creating Declared File directory {}", dir.display()))?;
+        let source = dir.join(index.to_string());
+        std::fs::write(&source, &file.content)
+            .with_context(|| format!("writing Declared File {}", source.display()))?;
+        Ok(container::BindMount {
+            source,
+            destination: file.path.clone(),
+            read_only: true,
         })
     }
 }

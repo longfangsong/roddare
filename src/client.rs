@@ -81,6 +81,10 @@ pub async fn show_service(client: &Client, name: &str, json: bool) -> Result<()>
             joined(view.mounts.iter().map(|m| m.label()).collect()),
         ),
         (
+            "FILES",
+            joined(view.files.iter().map(|f| f.label()).collect()),
+        ),
+        (
             "MACHINE",
             view.machine.clone().unwrap_or_else(|| "-".into()),
         ),
