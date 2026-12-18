@@ -116,8 +116,7 @@ fn dual_stack_tcp(port: u16) -> Result<TcpListener> {
     socket.set_nonblocking(true)?;
     socket.bind(&SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), port).into())?;
     socket.listen(1024)?;
-    TcpListener::from_std(socket.into())
-        .with_context(|| format!("binding TCP port {port}"))
+    TcpListener::from_std(socket.into()).with_context(|| format!("binding TCP port {port}"))
 }
 
 fn dual_stack_udp(port: u16) -> Result<UdpSocket> {
@@ -125,8 +124,7 @@ fn dual_stack_udp(port: u16) -> Result<UdpSocket> {
     socket.set_only_v6(false)?;
     socket.set_nonblocking(true)?;
     socket.bind(&SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), port).into())?;
-    UdpSocket::from_std(socket.into())
-        .with_context(|| format!("binding UDP port {port}"))
+    UdpSocket::from_std(socket.into()).with_context(|| format!("binding UDP port {port}"))
 }
 
 async fn tcp_accept_loop(port: u16, listener: TcpListener, state: Arc<GatewayState>) {
