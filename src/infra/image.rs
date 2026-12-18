@@ -794,12 +794,11 @@ mod tests {
         assert_eq!(config.command(None), None);
     }
 
+    const NULL_RUN_FIELDS_CONFIG: &str = r#"{"config":{"Env":null,"Entrypoint":null,"Cmd":null}}"#;
+
     #[test]
     fn config_with_null_run_fields_is_empty_not_an_error() {
-        let config = ImageConfig::parse(
-            br#"{"config":{"Env":null,"Entrypoint":null,"Cmd":null}}"#,
-        )
-        .unwrap();
+        let config = ImageConfig::parse(NULL_RUN_FIELDS_CONFIG.as_bytes()).unwrap();
         assert_eq!(config, ImageConfig::default());
         assert_eq!(config.command(None), None);
     }
