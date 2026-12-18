@@ -2,8 +2,10 @@
 
 use crate::config::{Listener, ResolvedConfig};
 use crate::runtime::{GatewayState, tcp, udp};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
+use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::{BTreeSet, HashMap};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::{TcpListener, UdpSocket};
@@ -32,19 +34,13 @@ impl ListenerSet {
             if self.tasks.contains_key(key) {
                 continue;
             }
-            // IPv4 for now; IPv6 listeners (dual-stack or [::]) are a future
-            // addition.
             match *key {
                 Listener::Tcp(port) => {
-                    let listener = TcpListener::bind(("0.0.0.0", port))
-                        .await
-                        .with_context(|| format!("binding TCP port {port}"))?;
+                    let listener = bind_tcp(port).await?;
                     bound.push((*key, Bound::Tcp(port, listener)));
                 }
                 Listener::Udp(port) => {
-                    let socket = UdpSocket::bind(("0.0.0.0", port))
-                        .await
-                        .with_context(|| format!("binding UDP port {port}"))?;
+                    let socket = bind_udp(port).await?;
                     bound.push((*key, Bound::Udp(port, socket)));
                 }
             }
@@ -78,6 +74,59 @@ impl ListenerSet {
             self.tasks.insert(key, handle);
         }
     }
+}
+
+/// Bind a dual-stack TCP listener (`[::]` with `IPV6_V6ONLY` off), falling
+/// back to IPv4 only on hosts where IPv6 is unavailable.
+async fn bind_tcp(port: u16) -> Result<TcpListener> {
+    match dual_stack_tcp(port) {
+        Ok(listener) => Ok(listener),
+        Err(v6_err) => match TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).await {
+            Ok(listener) => {
+                log!("TCP port {port}: IPv6 unavailable ({v6_err}), listening on IPv4 only");
+                Ok(listener)
+            }
+            Err(v4_err) => Err(anyhow!(
+                "binding TCP port {port}: IPv6 dual-stack failed ({v6_err}); IPv4 fallback failed ({v4_err})"
+            )),
+        },
+    }
+}
+
+/// Bind a dual-stack UDP listener, falling back to IPv4 only on hosts where
+/// IPv6 is unavailable.
+async fn bind_udp(port: u16) -> Result<UdpSocket> {
+    match dual_stack_udp(port) {
+        Ok(socket) => Ok(socket),
+        Err(v6_err) => match UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).await {
+            Ok(socket) => {
+                log!("UDP port {port}: IPv6 unavailable ({v6_err}), listening on IPv4 only");
+                Ok(socket)
+            }
+            Err(v4_err) => Err(anyhow!(
+                "binding UDP port {port}: IPv6 dual-stack failed ({v6_err}); IPv4 fallback failed ({v4_err})"
+            )),
+        },
+    }
+}
+
+fn dual_stack_tcp(port: u16) -> Result<TcpListener> {
+    let socket = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP))?;
+    socket.set_only_v6(false)?;
+    socket.set_nonblocking(true)?;
+    socket.bind(&SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), port).into())?;
+    socket.listen(1024)?;
+    TcpListener::from_std(socket.into())
+        .with_context(|| format!("binding TCP port {port}"))
+}
+
+fn dual_stack_udp(port: u16) -> Result<UdpSocket> {
+    let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
+    socket.set_only_v6(false)?;
+    socket.set_nonblocking(true)?;
+    socket.bind(&SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), port).into())?;
+    UdpSocket::from_std(socket.into())
+        .with_context(|| format!("binding UDP port {port}"))
 }
 
 async fn tcp_accept_loop(port: u16, listener: TcpListener, state: Arc<GatewayState>) {

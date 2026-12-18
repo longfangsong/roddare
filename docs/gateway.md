@@ -83,4 +83,4 @@ acme:
 - 网关是 **Pinned Service**；换 Machine 需要在新 Machine 上创建 Volume 与 Service。
 - 配置里的 `dns_provider` 凭据暂用环境变量或 Volume 文件（Secret 尚未实现）。
 - 路由 Web UI 以后再做。
-- 监听器目前只绑定 IPv4；IPv6 支持留待以后。
+- 网关监听器默认双栈（IPv6 不可用时回退为仅 IPv4），UDP 上游按目标地址族选择 socket；集群内部 Instance 网络与 `<service>.roddare` 的 A 记录仍为 IPv4。

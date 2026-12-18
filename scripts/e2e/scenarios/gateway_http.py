@@ -22,14 +22,15 @@ HTTP_PORT = 18080
 HTTPS_PORT = 18443
 
 
-def request(host: str, path: str = "/", https: bool = False):
+def request(host: str, path: str = "/", https: bool = False, connect_host=None):
+    target = connect_host or host
     if https:
         ctx = ssl._create_unverified_context()
-        conn = http.client.HTTPSConnection(host, HTTPS_PORT, context=ctx, timeout=10)
+        conn = http.client.HTTPSConnection(target, HTTPS_PORT, context=ctx, timeout=10)
     else:
-        conn = http.client.HTTPConnection(host, HTTP_PORT, timeout=10)
+        conn = http.client.HTTPConnection(target, HTTP_PORT, timeout=10)
     try:
-        conn.request("GET", path)
+        conn.request("GET", path, headers={"Host": host})
         response = conn.getresponse()
         body = response.read()
         return response.status, dict(response.getheaders()), body
@@ -37,12 +38,12 @@ def request(host: str, path: str = "/", https: bool = False):
         conn.close()
 
 
-def wait_status(host: str, want: int, timeout: float = 30, https: bool = False) -> tuple:
+def wait_status(host: str, want: int, timeout: float = 30, https: bool = False, connect_host=None) -> tuple:
     deadline = time.monotonic() + timeout
     last = None
     while True:
         try:
-            status, headers, body = request(host, https=https)
+            status, headers, body = request(host, https=https, connect_host=connect_host)
             last = status
             if status == want:
                 return status, headers, body
@@ -126,6 +127,12 @@ def main() -> None:
         if body_a == body_b:
             lib.fail("a.test and b.test returned the same body; routing did not hit two Services")
         print("PASS: two domains on one gateway reach two different Services")
+
+        if lib.ipv6_available():
+            wait_status("a.test", 200, connect_host="::1")
+            print("PASS: IPv6 clients reach HTTP routes")
+        else:
+            print("SKIP: IPv6 loopback is not available on this host")
 
         wait_status("unknown.test", 404)
         print("PASS: unknown domains are refused with 404")

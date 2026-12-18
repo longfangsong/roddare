@@ -21,11 +21,13 @@ RAW_TCP_PORT = 15432
 SNI_PORT = 18444
 UDP_LISTEN_PORT = 15354
 UDP_BACKEND_PORT = 15353
+UDP_LISTEN_V6_PORT = 15356
+UDP_BACKEND_V6_PORT = 15355
 
 
-def udp_echo(stop: threading.Event) -> None:
-    server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    server.bind(("127.0.0.1", UDP_BACKEND_PORT))
+def udp_echo(stop: threading.Event, family: int, host: str, port: int) -> None:
+    server = socket.socket(family, socket.SOCK_DGRAM)
+    server.bind((host, port))
     server.settimeout(0.2)
     try:
         while not stop.is_set():
@@ -62,16 +64,33 @@ def main() -> None:
     lib.retry(30, "web1 has a network address", lambda: lib.instance_ip("web1"))
     lib.retry(30, "web2 has a network address", lambda: lib.instance_ip("web2"))
 
-    restore_hosts = lib.add_hosts(
-        {
-            "web1.roddare": lib.instance_ip("web1"),
-            "web2.roddare": lib.instance_ip("web2"),
-            "udpecho.roddare": "127.0.0.1",
-        }
-    )
+    hosts = {
+        "web1.roddare": lib.instance_ip("web1"),
+        "web2.roddare": lib.instance_ip("web2"),
+        "udpecho.roddare": "127.0.0.1",
+    }
+    ipv6 = lib.ipv6_available()
+    if ipv6:
+        hosts["udpecho6.roddare"] = "::1"
+    restore_hosts = lib.add_hosts(hosts)
     stop = threading.Event()
-    thread = threading.Thread(target=udp_echo, args=(stop,), daemon=True)
-    thread.start()
+    threads = [
+        threading.Thread(
+            target=udp_echo,
+            args=(stop, socket.AF_INET, "127.0.0.1", UDP_BACKEND_PORT),
+            daemon=True,
+        )
+    ]
+    if ipv6:
+        threads.append(
+            threading.Thread(
+                target=udp_echo,
+                args=(stop, socket.AF_INET6, "::1", UDP_BACKEND_V6_PORT),
+                daemon=True,
+            )
+        )
+    for thread in threads:
+        thread.start()
     try:
         work = lib.WORK / "gateway-tcp-udp"
         work.mkdir(parents=True, exist_ok=True)
@@ -104,6 +123,13 @@ udp:
       service: udpecho
       port: {UDP_BACKEND_PORT}
 """
+            + (
+                f"    - listen: {UDP_LISTEN_V6_PORT}\n"
+                f"      service: udpecho6\n"
+                f"      port: {UDP_BACKEND_V6_PORT}\n"
+                if ipv6
+                else ""
+            )
         )
         lib.start_process(
             [
@@ -127,6 +153,16 @@ udp:
         )
         print("PASS: raw TCP traffic is forwarded by listening port")
 
+        if ipv6:
+            lib.retry(
+                30,
+                "raw TCP route answers over IPv6",
+                lambda: b"HTTP/1.1 200" in raw_http(RAW_TCP_PORT, None, "web1", "::1"),
+            )
+            print("PASS: IPv6 clients reach raw TCP routes")
+        else:
+            print("SKIP: IPv6 loopback is not available on this host")
+
         body_sni = raw_http(SNI_PORT, "sni.test", "sni.test")
         body_sni2 = raw_http(SNI_PORT, "sni2.test", "sni2.test")
         if b"HTTP/1.1 200" not in body_sni or b"HTTP/1.1 200" not in body_sni2:
@@ -146,15 +182,39 @@ udp:
         if data != b"ping":
             lib.fail(f"UDP echo returned {data!r}")
         print("PASS: UDP traffic is forwarded by listening port")
+
+        if ipv6:
+            client = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+            client.settimeout(5)
+            try:
+                client.sendto(b"ping6", ("::1", UDP_LISTEN_PORT))
+                data, _ = client.recvfrom(1024)
+            finally:
+                client.close()
+            if data != b"ping6":
+                lib.fail(f"IPv6 UDP echo returned {data!r}")
+            print("PASS: IPv6 clients reach UDP routes")
+
+            client = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            client.settimeout(5)
+            try:
+                client.sendto(b"ping-upstream6", ("127.0.0.1", UDP_LISTEN_V6_PORT))
+                data, _ = client.recvfrom(1024)
+            finally:
+                client.close()
+            if data != b"ping-upstream6":
+                lib.fail(f"UDP echo via IPv6 upstream returned {data!r}")
+            print("PASS: UDP forwards to IPv6 upstreams")
     finally:
         stop.set()
-        thread.join(timeout=2)
+        for thread in threads:
+            thread.join(timeout=2)
         restore_hosts()
 
 
-def raw_http(port: int, sni, host: str) -> bytes:
+def raw_http(port: int, sni, host: str, connect_host: str = "127.0.0.1") -> bytes:
     """Send one HTTP request to `port`, optionally through TLS with SNI."""
-    sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+    sock = socket.create_connection((connect_host, port), timeout=5)
     try:
         if sni is not None:
             ctx = ssl._create_unverified_context()

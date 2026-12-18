@@ -11,6 +11,7 @@ import atexit
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -131,6 +132,21 @@ def join_machine(name: str, *extra_args: str) -> subprocess.Popen:
         )
     _procs.append(proc)
     return proc
+
+
+def ipv6_available() -> bool:
+    """Whether this host can use IPv6 loopback (for dual-stack e2e checks)."""
+    if not socket.has_ipv6:
+        return False
+    try:
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as server:
+            server.bind(("::1", 0))
+            server.listen(1)
+            with socket.create_connection(("::1", server.getsockname()[1]), timeout=1):
+                pass
+        return True
+    except OSError:
+        return False
 
 
 def retry(timeout_secs: float, description: str, check: Callable[[], object]) -> None:

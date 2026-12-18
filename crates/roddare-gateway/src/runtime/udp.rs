@@ -2,6 +2,7 @@
 
 use crate::address::ServiceAddr;
 use crate::runtime::GatewayState;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::{UdpSocket, lookup_host};
@@ -28,8 +29,12 @@ pub(super) async fn serve(port: u16, socket: UdpSocket, state: Arc<GatewayState>
                     let Some(addr) = addrs.next() else {
                         return;
                     };
-                    // IPv4 for now; an IPv6 target would need a [::]:0 bind.
-                    let Ok(upstream) = UdpSocket::bind("0.0.0.0:0").await else {
+                    let local = if addr.is_ipv4() {
+                        SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0)
+                    } else {
+                        SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 0)
+                    };
+                    let Ok(upstream) = UdpSocket::bind(local).await else {
                         return;
                     };
                     if upstream.connect(addr).await.is_err() || upstream.send(&data).await.is_err()
