@@ -265,6 +265,26 @@ fn prepare_bundle(spec: &ContainerSpec<'_>) -> Result<PathBuf> {
     Ok(bundle)
 }
 
+/// The capabilities a small container normally has (Docker's defaults). An
+/// empty set leaves root unable to bind privileged ports, chown, or setuid,
+/// which breaks the ingress gateway and stock images such as nginx.
+const CAPABILITIES: [&str; 14] = [
+    "CAP_AUDIT_WRITE",
+    "CAP_CHOWN",
+    "CAP_DAC_OVERRIDE",
+    "CAP_FOWNER",
+    "CAP_FSETID",
+    "CAP_KILL",
+    "CAP_MKNOD",
+    "CAP_NET_BIND_SERVICE",
+    "CAP_NET_RAW",
+    "CAP_SETFCAP",
+    "CAP_SETGID",
+    "CAP_SETPCAP",
+    "CAP_SETUID",
+    "CAP_SYS_CHROOT",
+];
+
 /// Generate a minimal OCI runtime spec. Compliance bar: runc 1.x accepts it
 /// (verified on the target Machines), not full spec conformance.
 fn generate_spec(spec: &ContainerSpec<'_>, resolv_conf: &Path, hosts: &Path) -> serde_json::Value {
@@ -332,7 +352,12 @@ fn generate_spec(spec: &ContainerSpec<'_>, resolv_conf: &Path, hosts: &Path) -> 
             "args": args,
             "env": env,
             "cwd": spec.cwd,
-            "capabilities": {"bounding": [], "effective": []},
+            "capabilities": {
+                "bounding": CAPABILITIES,
+                "effective": CAPABILITIES,
+                "inheritable": CAPABILITIES,
+                "permitted": CAPABILITIES
+            },
             "rlimits": [{"type": "RLIMIT_NOFILE", "hard": 65536, "soft": 65536}]
         },
         // The rootfs is an overlay stacked on the shared image store (see
@@ -449,6 +474,32 @@ mod tests {
         assert_eq!(config["process"]["user"]["uid"], 65532);
         assert_eq!(config["process"]["user"]["gid"], 65532);
         assert_eq!(config["process"]["cwd"], "/config");
+    }
+
+    #[test]
+    fn spec_gives_the_container_normal_container_capabilities() {
+        let env: [(String, String); 0] = [];
+        let s = spec(None, &env);
+        let config = generate_spec(
+            &s,
+            Path::new("/run/roddare/bundles/web/resolv.conf"),
+            Path::new("/run/roddare/bundles/web/hosts"),
+        );
+        let capabilities = &config["process"]["capabilities"];
+        for set in ["bounding", "effective", "inheritable", "permitted"] {
+            let caps = capabilities[set].as_array().unwrap();
+            for required in [
+                "CAP_NET_BIND_SERVICE",
+                "CAP_CHOWN",
+                "CAP_SETUID",
+                "CAP_SETGID",
+            ] {
+                assert!(
+                    caps.iter().any(|c| c == required),
+                    "{set} is missing {required}"
+                );
+            }
+        }
     }
 
     #[test]
