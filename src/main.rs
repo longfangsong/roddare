@@ -1404,4 +1404,19 @@ mod tests {
         assert_eq!(normalize_url("10.0.0.1:7777"), "http://10.0.0.1:7777");
         assert_eq!(normalize_url("http://host:1"), "http://host:1");
     }
+
+    #[test]
+    fn init_and_join_daemonize_unless_foreground_is_given() {
+        let init = Cli::try_parse_from(["roddare", "init", "--name", "m1"]).unwrap();
+        assert!(!init.foreground);
+        let join = Cli::try_parse_from(["roddare", "join", "--name", "m2"]).unwrap();
+        assert!(!join.foreground);
+
+        let init_fg =
+            Cli::try_parse_from(["roddare", "init", "--name", "m1", "--foreground"]).unwrap();
+        assert!(init_fg.foreground);
+        let join_fg =
+            Cli::try_parse_from(["roddare", "--foreground", "join", "--name", "m2"]).unwrap();
+        assert!(join_fg.foreground);
+    }
 }
