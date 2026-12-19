@@ -1,12 +1,14 @@
-//! Installing roddare as a systemd service so the Coordinator and Keeper come
-//! back after a reboot. A Machine has exactly one roddare process, so both
-//! roles use the same unit name (`roddare.service`).
+//! Installing roddare as a boot service so the Coordinator and Keeper come back
+//! after a reboot: systemd on Linux (`roddare.service`), launchd on macOS
+//! (`org.roddare`). A Machine has exactly one roddare process, so both roles
+//! use the same service.
 
 use anyhow::{Context, Result, bail};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub const UNIT_NAME: &str = "roddare.service";
 
 /// The description of one generated systemd unit. Kept separate from the file
@@ -69,7 +71,9 @@ impl Unit {
     }
 }
 
-/// Write the unit and access-key file, then enable the unit with systemctl.
+/// Write the service file and access-key file, then enable it with systemd or
+/// launchd.
+#[cfg(not(target_os = "macos"))]
 pub fn install(unit: &Unit, access_key: Option<&str>) -> Result<PathBuf> {
     if let (Some(file), Some(key)) = (&unit.access_key_file, access_key) {
         write_access_key_file(file, key)?;
@@ -86,16 +90,60 @@ pub fn install(unit: &Unit, access_key: Option<&str>) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// Stop/disabling is left to systemctl; remove the unit file and the access-key
-/// file roddare wrote for it, then reload systemd.
+#[cfg(target_os = "macos")]
+pub fn install(unit: &Unit, access_key: Option<&str>) -> Result<PathBuf> {
+    if let (Some(file), Some(key)) = (&unit.access_key_file, access_key) {
+        write_access_key_file(file, key)?;
+    }
+    let path = launchd_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating launchd directory {}", parent.display()))?;
+    }
+    let log_path = service_log_path(unit);
+    if let Some(parent) = log_path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating log directory {}", parent.display()))?;
+    }
+    std::fs::write(&path, unit.render_launchd(&log_path))
+        .with_context(|| format!("writing launchd plist {}", path.display()))?;
+    let path_text = path.to_string_lossy().into_owned();
+    run_launchctl(&["bootstrap", "system", path_text.as_str()]);
+    run_launchctl(&["enable", "system/org.roddare"]);
+    Ok(path)
+}
+
+/// Stop/disabling is left to systemctl/launchctl; remove the service file and
+/// the access-key file roddare wrote for it.
+#[cfg(not(target_os = "macos"))]
 pub fn uninstall() -> Result<()> {
     run_systemctl(&["disable", UNIT_NAME]);
     let path = unit_path();
-    match std::fs::remove_file(&path) {
+    remove_service_file(&path)?;
+    remove_access_key_file();
+    run_systemctl(&["daemon-reload"]);
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub fn uninstall() -> Result<()> {
+    run_launchctl(&["bootout", "system/org.roddare"]);
+    let path = launchd_path();
+    remove_service_file(&path)?;
+    remove_access_key_file();
+    Ok(())
+}
+
+fn remove_service_file(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e).with_context(|| format!("removing {}", path.display())),
     }
+    Ok(())
+}
+
+fn remove_access_key_file() {
     let key_file = default_access_key_file();
     match std::fs::remove_file(&key_file) {
         Ok(()) => {}
@@ -110,8 +158,6 @@ pub fn uninstall() -> Result<()> {
     if let Some(parent) = key_file.parent() {
         let _ = std::fs::remove_dir(parent);
     }
-    run_systemctl(&["daemon-reload"]);
-    Ok(())
 }
 
 pub fn write_access_key_file(path: &Path, key: &str) -> Result<()> {
@@ -154,6 +200,7 @@ pub fn default_access_key_file() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/etc/roddare/access-key"))
 }
 
+#[cfg(not(target_os = "macos"))]
 fn unit_path() -> PathBuf {
     let dir = std::env::var_os("RODDARE_SYSTEMD_DIR")
         .or_else(|| std::env::var_os("RODDARE_UNIT_DIR"))
@@ -163,6 +210,52 @@ fn unit_path() -> PathBuf {
     dir.join(UNIT_NAME)
 }
 
+#[cfg(target_os = "macos")]
+fn launchd_path() -> PathBuf {
+    let dir = std::env::var_os("RODDARE_LAUNCHD_DIR")
+        .or_else(|| std::env::var_os("RODDARE_UNIT_DIR"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/Library/LaunchDaemons"));
+    dir.join("org.roddare.plist")
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn service_log_path(unit: &Unit) -> PathBuf {
+    let dir = unit
+        .environment
+        .get("RODDARE_STATE_DIR")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("RODDARE_STATE_DIR").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("/var/lib/roddare"));
+    dir.join("roddare.log")
+}
+
+#[cfg(target_os = "macos")]
+fn run_launchctl(args: &[&str]) {
+    let program = std::env::var_os("RODDARE_LAUNCHCTL").unwrap_or_else(|| "launchctl".into());
+    match Command::new(&program).args(args).output() {
+        Ok(output) if output.status.success() => {}
+        Ok(output) => {
+            let detail = String::from_utf8_lossy(&output.stderr);
+            let detail = detail.trim();
+            if detail.is_empty() {
+                eprintln!(
+                    "roddare: warning: launchctl {} exited with {}",
+                    args.join(" "),
+                    output.status
+                );
+            } else {
+                eprintln!("roddare: warning: launchctl {}: {detail}", args.join(" "));
+            }
+        }
+        Err(e) => eprintln!(
+            "roddare: warning: could not run launchctl {}: {e}",
+            args.join(" ")
+        ),
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
 fn run_systemctl(args: &[&str]) {
     let program = std::env::var_os("RODDARE_SYSTEMCTL").unwrap_or_else(|| "systemctl".into());
     match Command::new(&program).args(args).output() {
@@ -185,6 +278,74 @@ fn run_systemctl(args: &[&str]) {
             args.join(" ")
         ),
     }
+}
+
+impl Unit {
+    #[cfg(any(target_os = "macos", test))]
+    pub fn render_launchd(&self, log_path: &Path) -> String {
+        let mut program = Vec::new();
+        if let Some(file) = &self.access_key_file {
+            program.push("/bin/sh".to_string());
+            program.push("-c".to_string());
+            program.push(format!(
+                ". {}; exec \"$@\"",
+                shell_quote(&file.to_string_lossy())
+            ));
+            program.push("sh".to_string());
+        }
+        program.push(self.executable.to_string_lossy().to_string());
+        program.extend(self.args.iter().cloned());
+
+        let mut out = String::new();
+        out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+        out.push_str("<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n");
+        out.push_str("<plist version=\"1.0\">\n<dict>\n");
+        out.push_str("  <key>Label</key>\n  <string>org.roddare</string>\n");
+        out.push_str("  <key>UserName</key>\n  <string>root</string>\n");
+        out.push_str("  <key>ProgramArguments</key>\n  <array>\n");
+        for arg in &program {
+            out.push_str(&format!("    <string>{}</string>\n", xml_escape(arg)));
+        }
+        out.push_str("  </array>\n");
+        out.push_str("  <key>RunAtLoad</key>\n  <true/>\n");
+        out.push_str("  <key>KeepAlive</key>\n  <true/>\n");
+        out.push_str(&format!(
+            "  <key>StandardOutPath</key>\n  <string>{}</string>\n",
+            xml_escape(&log_path.to_string_lossy())
+        ));
+        out.push_str(&format!(
+            "  <key>StandardErrorPath</key>\n  <string>{}</string>\n",
+            xml_escape(&log_path.to_string_lossy())
+        ));
+        if !self.environment.is_empty() {
+            out.push_str("  <key>EnvironmentVariables</key>\n  <dict>\n");
+            for (key, value) in &self.environment {
+                out.push_str(&format!(
+                    "    <key>{}</key>\n    <string>{}</string>\n",
+                    xml_escape(key),
+                    xml_escape(value)
+                ));
+            }
+            out.push_str("  </dict>\n");
+        }
+        out.push_str("</dict>\n</plist>\n");
+        out
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn xml_escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 /// Escape one ExecStart argument according to systemd's command-line rules.
@@ -283,6 +444,35 @@ mod tests {
         assert_eq!(escape_arg("100%"), "\"100%%\"");
         assert_eq!(escape_arg("a$b"), "\"a$$b\"");
         assert_eq!(escape_arg("a\"b"), "\"a\\\"b\"");
+    }
+
+    #[test]
+    fn launchd_plist_runs_foreground_and_sources_the_key() {
+        let unit = Unit {
+            description: "roddare Keeper for m2".into(),
+            executable: PathBuf::from("/usr/local/bin/roddare"),
+            args: vec![
+                "--foreground".into(),
+                "join".into(),
+                "--name".into(),
+                "m2".into(),
+            ],
+            environment: BTreeMap::from([("RODDARE_STATE_DIR".into(), "/tmp/state".into())]),
+            access_key_file: Some(PathBuf::from("/etc/roddare/access-key")),
+        };
+        let log_path = service_log_path(&unit);
+        assert_eq!(log_path, Path::new("/tmp/state/roddare.log"));
+        let text = unit.render_launchd(&log_path);
+        assert!(text.contains("<key>RunAtLoad</key>\n  <true/>"));
+        assert!(text.contains("<key>KeepAlive</key>\n  <true/>"));
+        assert!(text.contains(
+            "<string>. &apos;/etc/roddare/access-key&apos;; exec &quot;$@&quot;</string>"
+        ));
+        assert!(text.contains("<string>--foreground</string>"));
+        assert!(
+            text.contains("<key>StandardOutPath</key>\n  <string>/tmp/state/roddare.log</string>")
+        );
+        assert!(text.contains("<key>RODDARE_STATE_DIR</key>\n    <string>/tmp/state</string>"));
     }
 
     #[test]

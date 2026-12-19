@@ -546,7 +546,7 @@ async fn async_main(cli: Cli, preset_init_key: Option<String>) -> Result<()> {
             }
             ServiceCmd::Uninstall => {
                 infra::systemd::uninstall()?;
-                println!("systemd unit '{}' removed", infra::systemd::UNIT_NAME);
+                println!("service unit removed");
                 Ok(())
             }
         },
@@ -1008,7 +1008,10 @@ fn build_keeper_unit(
 
 fn install_unit(unit: &infra::systemd::Unit, access_key: Option<&str>) -> Result<()> {
     let path = infra::systemd::install(unit, access_key)?;
-    println!("installed systemd unit {}", path.display());
+    println!("installed service unit {}", path.display());
+    #[cfg(target_os = "macos")]
+    println!("start it with `sudo launchctl kickstart -k system/org.roddare`");
+    #[cfg(not(target_os = "macos"))]
     println!(
         "start it with `systemctl start {}`; follow logs with `journalctl -u {} -f`",
         infra::systemd::UNIT_NAME,
