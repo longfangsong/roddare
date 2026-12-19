@@ -77,7 +77,7 @@ async fn handle_request(
     };
 
     if !is_https && !route.tls.is_off() && route.redirect_https && state.cert_for(&host).is_some() {
-        let location = format!("https://{host}{path}");
+        let location = https_redirect_location(&host, &path, config.ports.https);
         return Response::builder()
             .status(StatusCode::MOVED_PERMANENTLY)
             .header(header::LOCATION, location)
@@ -276,6 +276,15 @@ where
     }
 }
 
+fn https_redirect_location(host: &str, path: &str, https_port: u16) -> String {
+    let authority = if https_port == 443 {
+        host.to_string()
+    } else {
+        format!("{host}:{https_port}")
+    };
+    format!("https://{authority}{path}")
+}
+
 fn request_host(req: &Request<Incoming>) -> Option<String> {
     let raw = req
         .headers()
@@ -317,6 +326,22 @@ fn text_response(status: StatusCode, text: String) -> Response<GatewayBody> {
 mod tests {
     use super::*;
     use http::HeaderValue;
+
+    #[test]
+    fn https_redirect_omits_default_port() {
+        assert_eq!(
+            https_redirect_location("magpie.example.com", "/path?q=1", 443),
+            "https://magpie.example.com/path?q=1"
+        );
+    }
+
+    #[test]
+    fn https_redirect_includes_non_default_port() {
+        assert_eq!(
+            https_redirect_location("magpie.example.com", "/path?q=1", 8443),
+            "https://magpie.example.com:8443/path?q=1"
+        );
+    }
 
     #[test]
     fn hop_by_hop_headers_are_detected() {
