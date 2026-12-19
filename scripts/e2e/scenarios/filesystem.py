@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Scenario: a container has a writable rootfs, /tmp, /dev and /sys
-(step 8 of the original)."""
+"""Scenario: a container has a writable rootfs, /tmp, /dev and /sys, and
+loopback works inside it (step 8 of the original)."""
 
 import sys
 from pathlib import Path
@@ -11,7 +11,7 @@ import lib
 
 
 def main() -> None:
-    print("=== a container has a writable rootfs, /tmp, /dev and /sys ===")
+    print("=== a container has a writable rootfs, /tmp, /dev and /sys, and loopback ===")
     lib.boot_two_machines()
     # The container only stays running when every check passes: if one fails
     # the command exits at once and the Service shows as restarting instead of
@@ -28,12 +28,17 @@ def main() -> None:
         "-c",
         'set -e; echo hi > /tmp/probe; echo hi > /etc/probe; cat /dev/null; '
         "head -c 16 /dev/urandom > /dev/null; ls /sys > /dev/null; "
-        'grep -q "roddare-fscheck" /etc/hosts; sleep 3600',
+        'grep -q "roddare-fscheck" /etc/hosts; '
+        'ip link show lo | grep -q "<LOOPBACK,UP"; '
+        'mkdir -p /tmp/www; echo loopback-ok > /tmp/www/index.html; '
+        'busybox httpd -p 127.0.0.1:18081 -h /tmp/www; '
+        'wget -q -O - http://127.0.0.1:18081/ | grep -q loopback-ok; '
+        "sleep 3600",
     )
     lib.wait_service_state("fscheck", "running", 90)
     print(
         "PASS: container wrote to its rootfs and /tmp, opened /dev/null, "
-        "read /sys and /etc/hosts"
+        "read /sys and /etc/hosts, and reached 127.0.0.1 over loopback"
     )
 
 

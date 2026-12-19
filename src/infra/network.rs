@@ -381,6 +381,9 @@ pub fn setup_instance(
     }
 
     run_ip(&["netns", "add", &netns])?;
+    // `ip netns add` leaves loopback down with no address, so anything inside
+    // the Instance binding or dialing 127.0.0.1 would fail.
+    run_ip(&["netns", "exec", &netns, "ip", "link", "set", "lo", "up"])?;
     // Create the pair with its temporary peer name, move the peer into the
     // namespace, then rename it to eth0 there.
     run_ip(&[
