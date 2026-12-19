@@ -1594,6 +1594,7 @@ dependencies = [
  "clap",
  "flate2",
  "hex",
+ "libc",
  "oci-distribution",
  "reqwest 0.13.5",
  "roddare-sdk",

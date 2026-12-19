@@ -94,6 +94,7 @@ def start_init() -> subprocess.Popen:
         INIT_PROC = subprocess.Popen(
             [
                 str(BIN),
+                "--foreground",
                 "init",
                 "--name",
                 "m1",
@@ -126,7 +127,7 @@ def join_machine(name: str, *extra_args: str) -> subprocess.Popen:
     """Join a Machine to the cluster in the background."""
     with open(WORK / f"{name}.log", "wb") as log:
         proc = subprocess.Popen(
-            [str(BIN), "join", COORD, "--name", name, *extra_args],
+            [str(BIN), "--foreground", "join", COORD, "--name", name, *extra_args],
             stdout=log,
             stderr=subprocess.STDOUT,
         )

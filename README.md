@@ -26,23 +26,28 @@ On each additional Machine:
 roddare join <coordinator addr> --name m2
 ```
 
-To have a Machine come back after a reboot, add `--install-service` to `init`
-or `join`. It writes and enables a systemd unit (`roddare.service`) that
-re-runs the same role with the flags used, writes the Access key to
-`/etc/roddare/access-key` (loaded through `EnvironmentFile`, not the command
-line), restarts on failure, and logs to the journal. The foreground command
-still runs; stop it and use the unit afterwards:
+`roddare init` and `roddare join` detach into a background process by default
+on both Linux and macOS; their output goes to `<state-dir>/roddare.log` (by
+default `/var/lib/roddare/roddare.log`). Pass `--foreground` to keep the process
+in the foreground for debugging or to let another supervisor manage it.
+
+On Linux, add `--install-service` to `init` or `join` to also write and enable
+a systemd unit (`roddare.service`) that re-runs the same role at boot with the
+flags used, writes the Access key to `/etc/roddare/access-key` (loaded through
+`EnvironmentFile`, not the command line), restarts on failure, and logs to the
+journal. The unit runs the process with `--foreground`:
 
 ```sh
-systemctl start roddare       # stop the foreground process first
 systemctl status roddare
 journalctl -u roddare -f
 ```
 
-To install the unit without running the process in the foreground, use
+To install the unit without running the process in the background, use
 `roddare service install` with the same flags (`--name`, `--listen`, `--state`,
 `--label`, `--coordinator`). Remove it with `roddare service uninstall`, which
-disables the unit and removes the unit and Access key files.
+disables the unit and removes the unit and Access key files. systemd is
+Linux-only; on macOS the default background process handles normal runs, but
+boot autostart still needs launchd.
 
 Then declare Services from anywhere that can reach the Coordinator:
 

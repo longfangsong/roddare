@@ -48,6 +48,10 @@ struct Cli {
     #[arg(long, global = true, env = "RODDARE_COORDINATOR_CERT")]
     coordinator_cert: Option<PathBuf>,
 
+    /// Run init/join in the foreground instead of detaching to the background.
+    #[arg(long, global = true)]
+    foreground: bool,
+
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -339,12 +343,39 @@ enum KeyCmd {
     Revoke { name: String },
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     // Both rustls providers are compiled in by our dependencies; pick one
     // explicitly so HTTPS clients and the optional TLS listener agree.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let cli = Cli::parse();
+
+    // `init` and `join` run as background daemons by default on both Linux and
+    // macOS. The systemd unit (optional, Linux only) passes `--foreground` so
+    // systemd itself supervises the process.
+    let mut preset_init_key = None;
+    if !cli.foreground && matches!(&cli.cmd, Cmd::Init { .. } | Cmd::Join { .. }) {
+        if let Cmd::Init { state, .. } = &cli.cmd {
+            let key = prepare_initial_access_key(state)?;
+            if let Some(key) = &key {
+                println!("Access key 'default': {key}");
+                let _ = std::io::Write::flush(&mut std::io::stdout());
+            }
+            preset_init_key = key;
+        }
+        match daemonize()? {
+            Daemonize::Parent => return Ok(()),
+            Daemonize::Child => {}
+        }
+    }
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("building Tokio runtime")?;
+    runtime.block_on(async_main(cli, preset_init_key))
+}
+
+async fn async_main(cli: Cli, preset_init_key: Option<String>) -> Result<()> {
     let api = build_api_client(
         &cli.coordinator,
         cli.access_key.as_deref(),
@@ -370,6 +401,7 @@ async fn main() -> Result<()> {
                 tls_cert,
                 tls_key,
                 install_service,
+                preset_init_key,
             )
             .await
         }
@@ -626,6 +658,7 @@ async fn cmd_init(
     tls_cert: Option<PathBuf>,
     tls_key: Option<PathBuf>,
     install_service: bool,
+    preset_key: Option<String>,
 ) -> Result<()> {
     let mut desired = domain::load(&state_path).await?;
     let initial_key = if desired.access_keys.is_empty() {
@@ -638,7 +671,7 @@ async fn cmd_init(
     } else {
         None
     };
-    let keeper_key = access_key.or(initial_key);
+    let keeper_key = access_key.or(preset_key).or(initial_key);
 
     if install_service {
         let (key_file, key) = resolve_access_key(keeper_key.clone(), None);
@@ -786,6 +819,81 @@ async fn cmd_init(
     }
 }
 
+/// Generate and persist the initial Access key before detaching, so the
+/// operator still sees it on stdout even though the daemon's own output goes
+/// to its log file. The child loads the saved state and uses the key passed
+/// through memory (and, for `--install-service`, the key file).
+fn prepare_initial_access_key(state_path: &Path) -> Result<Option<String>> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("building Tokio runtime")?;
+    runtime.block_on(async {
+        let mut desired = domain::load(state_path).await?;
+        if desired.access_keys.is_empty() {
+            let key = desired
+                .create_access_key("default".to_string())
+                .map_err(anyhow::Error::msg)?;
+            domain::save_atomic(state_path, &desired).await?;
+            Ok(Some(key))
+        } else {
+            Ok(None)
+        }
+    })
+}
+
+enum Daemonize {
+    Parent,
+    Child,
+}
+
+/// Detach `init`/`join` into the background. The parent returns immediately;
+/// the child starts a new session and sends its output to
+/// `<state-dir>/roddare.log` so it keeps running after the terminal closes.
+#[cfg(unix)]
+fn daemonize() -> Result<Daemonize> {
+    use std::os::unix::io::AsRawFd;
+
+    let log_path = default_state_dir().join("roddare.log");
+    if let Some(parent) = log_path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating log directory {}", parent.display()))?;
+    }
+
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return Err(std::io::Error::last_os_error()).context("forking roddare daemon");
+    }
+    if pid > 0 {
+        return Ok(Daemonize::Parent);
+    }
+
+    if unsafe { libc::setsid() } < 0 {
+        return Err(std::io::Error::last_os_error()).context("detaching roddare daemon");
+    }
+    let devnull = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/null")
+        .context("opening /dev/null")?;
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .with_context(|| format!("opening log file {}", log_path.display()))?;
+    unsafe {
+        libc::dup2(devnull.as_raw_fd(), libc::STDIN_FILENO);
+        libc::dup2(log.as_raw_fd(), libc::STDOUT_FILENO);
+        libc::dup2(log.as_raw_fd(), libc::STDERR_FILENO);
+    }
+    Ok(Daemonize::Child)
+}
+
+#[cfg(not(unix))]
+fn daemonize() -> Result<Daemonize> {
+    Ok(Daemonize::Child)
+}
+
 fn resolve_access_key(
     provided: Option<String>,
     explicit_file: Option<&Path>,
@@ -823,6 +931,8 @@ fn unit_environment() -> BTreeMap<String, String> {
 }
 
 fn push_global_unit_args(args: &mut Vec<String>, coordinator_cert: Option<&Path>) -> Result<()> {
+    // systemd supervises the foreground process, so it must not fork itself.
+    args.push("--foreground".to_string());
     if let Some(cert) = coordinator_cert {
         args.push("--coordinator-cert".to_string());
         args.push(display_absolute(cert)?);
