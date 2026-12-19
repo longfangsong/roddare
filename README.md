@@ -14,10 +14,11 @@ The result is a single binary, `target/release/roddare`. Container Services run 
 
 ## Installing a Machine
 
-On Linux, the install script downloads and verifies the matching release,
-installs the runtime dependencies (`runc`, `iptables`, `iproute2`), installs
-`/usr/local/bin/roddare`, creates `/var/lib/roddare`, and enables
-`roddare.service` under systemd:
+The install script downloads and verifies the matching release, installs
+`/usr/local/bin/roddare`, creates `/var/lib/roddare`, and runs roddare as a
+service that starts at boot: `roddare.service` under systemd on Linux,
+`org.roddare` under launchd on macOS. On Linux it also installs the runtime
+dependencies (`runc`, `iptables`, `iproute2`):
 
 ```sh
 curl -fsSL https://github.com/longfangsong/roddare/raw/main/scripts/install.sh | sudo sh -s -- init --name m1
@@ -25,9 +26,23 @@ curl -fsSL https://github.com/longfangsong/roddare/raw/main/scripts/install.sh |
 ```
 
 On first `init` the script prints the Access key and saves it to
-`/etc/roddare/access-key`. Pass the key when joining with
-`RODDARE_ACCESS_KEY=...` or `--access-key ...`. Pin a release with
-`RODDARE_VERSION=v0.0.1`; otherwise the latest release is installed.
+`/etc/roddare/access-key`; the service reads it from there, never from its
+command line. Pass the key when joining with `RODDARE_ACCESS_KEY=...` or
+`--access-key ...`. Pin a release with `RODDARE_VERSION=v0.0.1`; otherwise the
+latest release is installed.
+
+The service restarts on failure and logs to the journal on Linux or
+`/var/lib/roddare/roddare.log` on macOS:
+
+```sh
+systemctl status roddare           # Linux
+journalctl -u roddare -f           # Linux
+sudo launchctl print system/org.roddare  # macOS
+tail -f /var/lib/roddare/roddare.log      # macOS
+```
+
+`sudo sh -s -- uninstall` stops and disables the service and removes the
+service file and the Access key file.
 
 ## Trying it out
 

@@ -1,10 +1,13 @@
 #!/bin/sh
-# Install roddare on a Linux Machine and run it as a systemd service.
+# Install roddare on a Machine and run it as a service: systemd on Linux
+# (`roddare.service`), launchd on macOS (`org.roddare`).
 #
 #   curl -fsSL https://github.com/longfangsong/roddare/raw/main/scripts/install.sh \
 #     | sudo sh -s -- init --name m1
 #   curl -fsSL https://github.com/longfangsong/roddare/raw/main/scripts/install.sh \
 #     | sudo sh -s -- join 192.168.0.100:7777 --name m2
+#   curl -fsSL https://github.com/longfangsong/roddare/raw/main/scripts/install.sh \
+#     | sudo sh -s -- uninstall
 #
 # Set RODDARE_VERSION=v0.0.1 to pin a release; the latest release is used
 # otherwise. Set RODDARE_ACCESS_KEY (or pass --access-key) when joining a
@@ -16,11 +19,8 @@ BIN_NAME="roddare"
 BIN_DIR="${RODDARE_BIN_DIR:-/usr/local/bin}"
 BIN_PATH="$BIN_DIR/$BIN_NAME"
 STATE_DIR="${RODDARE_STATE_DIR:-/var/lib/roddare}"
-UNIT_NAME="${RODDARE_UNIT_NAME:-roddare.service}"
-UNIT_DIR="${RODDARE_SYSTEMD_DIR:-${RODDARE_UNIT_DIR:-${RODDARE_SYSTEMD_UNIT_DIR:-/etc/systemd/system}}}"
-UNIT_PATH="$UNIT_DIR/$UNIT_NAME"
+LOG_FILE="$STATE_DIR/roddare.log"
 ACCESS_KEY_FILE="${RODDARE_ACCESS_KEY_FILE:-/etc/roddare/access-key}"
-SYSTEMCTL="${RODDARE_SYSTEMCTL:-systemctl}"
 VERSION="${RODDARE_VERSION:-}"
 TMP_DIR=""
 
@@ -37,11 +37,31 @@ die() {
   exit 1
 }
 
+OS="$(uname -s)"
+case "$OS" in
+  Linux)
+    UNIT_NAME="${RODDARE_UNIT_NAME:-roddare.service}"
+    UNIT_DIR="${RODDARE_SYSTEMD_DIR:-${RODDARE_UNIT_DIR:-${RODDARE_SYSTEMD_UNIT_DIR:-/etc/systemd/system}}}"
+    UNIT_PATH="$UNIT_DIR/$UNIT_NAME"
+    SYSTEMCTL="${RODDARE_SYSTEMCTL:-systemctl}"
+    ;;
+  Darwin)
+    LABEL="org.roddare"
+    UNIT_DIR="${RODDARE_LAUNCHD_DIR:-${RODDARE_UNIT_DIR:-/Library/LaunchDaemons}}"
+    UNIT_PATH="$UNIT_DIR/$LABEL.plist"
+    LAUNCHCTL="${RODDARE_LAUNCHCTL:-launchctl}"
+    ;;
+  *)
+    die "unsupported OS '$OS' (supported: Linux, macOS)"
+    ;;
+ esac
+
 usage() {
   cat <<'EOF'
 Usage:
   install.sh init --name MACHINE [roddare init options]
   install.sh join COORDINATOR --name MACHINE [roddare join options]
+  install.sh uninstall
 
 Environment:
   RODDARE_VERSION      release tag to install (default: latest)
@@ -66,17 +86,42 @@ case "$1" in
     usage
     exit 0
     ;;
-  init|join)
+  init|join|uninstall)
     ACTION="$1"
     ;;
   *)
     usage >&2
-    die "expected init or join, got '$1'"
+    die "expected init, join or uninstall, got '$1'"
     ;;
 esac
 
 if [ "$(id -u)" -ne 0 ]; then
   die "must be run as root (try piping to sudo sh -s -- ...)"
+fi
+
+uninstall_service() {
+  if [ "$OS" = "Darwin" ]; then
+    if command -v "$LAUNCHCTL" >/dev/null 2>&1; then
+      "$LAUNCHCTL" bootout "system/$LABEL" >/dev/null 2>&1 || true
+      "$LAUNCHCTL" disable "system/$LABEL" >/dev/null 2>&1 || true
+    fi
+  else
+    if command -v "$SYSTEMCTL" >/dev/null 2>&1; then
+      "$SYSTEMCTL" disable --now "$UNIT_NAME" >/dev/null 2>&1 || true
+    fi
+  fi
+  rm -f "$UNIT_PATH"
+  if [ "$OS" != "Darwin" ] && command -v "$SYSTEMCTL" >/dev/null 2>&1; then
+    "$SYSTEMCTL" daemon-reload >/dev/null 2>&1 || true
+  fi
+  rm -f "$ACCESS_KEY_FILE"
+  rmdir "$(dirname "$ACCESS_KEY_FILE")" 2>/dev/null || true
+  log "removed $UNIT_PATH and $ACCESS_KEY_FILE"
+}
+
+if [ "$ACTION" = "uninstall" ]; then
+  uninstall_service
+  exit 0
 fi
 
 # Pick out options we need to know about while still passing every argument
@@ -122,6 +167,26 @@ else
   esac
 fi
 
+# The arguments the service re-runs, minus `--access-key`: the key belongs in
+# the access-key file, not on the command line.
+service_args=""
+skip_next=0
+for arg in "$@"; do
+  if [ "$skip_next" = 1 ]; then
+    skip_next=0
+    continue
+  fi
+  case "$arg" in
+    --access-key)
+      skip_next=1
+      continue
+      ;;
+    --access-key=*) continue ;;
+  esac
+  service_args="$service_args
+$arg"
+done
+
 is_musl() {
   if [ -f /etc/alpine-release ]; then
     return 0
@@ -138,24 +203,32 @@ is_musl() {
 }
 
 arch=$(uname -m)
-case "$arch" in
-  x86_64|amd64)
-    if is_musl; then
-      TARGET="x86_64-unknown-linux-musl"
-    else
-      TARGET="x86_64-unknown-linux-gnu"
-    fi
-    ;;
-  aarch64|arm64)
-    TARGET="aarch64-unknown-linux-gnu"
-    if is_musl; then
-      warn "no aarch64 musl release is published; using $TARGET (needs glibc)"
-    fi
-    ;;
-  *)
-    die "unsupported architecture '$arch' (supported: x86_64, aarch64)"
-    ;;
-esac
+if [ "$OS" = "Darwin" ]; then
+  case "$arch" in
+    arm64) TARGET="aarch64-apple-darwin" ;;
+    x86_64) TARGET="x86_64-apple-darwin" ;;
+    *) die "unsupported architecture '$arch' (supported: arm64, x86_64)" ;;
+  esac
+else
+  case "$arch" in
+    x86_64|amd64)
+      if is_musl; then
+        TARGET="x86_64-unknown-linux-musl"
+      else
+        TARGET="x86_64-unknown-linux-gnu"
+      fi
+      ;;
+    aarch64|arm64)
+      TARGET="aarch64-unknown-linux-gnu"
+      if is_musl; then
+        warn "no aarch64 musl release is published; using $TARGET (needs glibc)"
+      fi
+      ;;
+    *)
+      die "unsupported architecture '$arch' (supported: x86_64, aarch64)"
+      ;;
+  esac
+fi
 
 download() {
   url="$1"
@@ -273,7 +346,9 @@ install_dependencies() {
   warn "could not install runtime dependencies automatically; install them with your package manager:$packages"
 }
 
-install_dependencies
+if [ "$OS" = "Linux" ]; then
+  install_dependencies
+fi
 
 mkdir -p "$TMP_DIR/extract"
 tar -xzf "$TAR_FILE" -C "$TMP_DIR/extract"
@@ -314,8 +389,8 @@ if [ "$ACTION" = "join" ]; then
 else
   # On a fresh init, let roddare create the Desired state and its default
   # Access key once in the foreground, capture the key (it is only printed
-  # once), then stop it and let systemd take over with the key persisted in
-  # the EnvironmentFile.
+  # once), then stop it and let the service manager take over with the key
+  # persisted in the access-key file.
   if [ ! -s "$ACCESS_KEY_FILE" ] || [ ! -f "$state_path" ]; then
     pre_log="$TMP_DIR/pre-run.log"
     (cd "$STATE_DIR" && exec "$BIN_PATH" "$@") >"$pre_log" 2>&1 &
@@ -378,10 +453,21 @@ systemd_escape_arg() {
 }
 
 exec_start=$(systemd_escape_arg "$BIN_PATH")
-for arg in "$@"; do
-  escaped_arg=$(systemd_escape_arg "$arg")
-  exec_start="$exec_start $escaped_arg"
-done
+
+xml_escape() {
+  printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g' -e "s/'/\&apos;/g"
+}
+
+# launchd has no EnvironmentFile, so the Access key value goes into the plist's
+# EnvironmentVariables.
+access_key_value() {
+  [ -s "$ACCESS_KEY_FILE" ] || return 0
+  value=$(sed -n 's/^RODDARE_ACCESS_KEY=//p' "$ACCESS_KEY_FILE" | head -n 1)
+  if [ -z "$value" ] && ! grep -q '=' "$ACCESS_KEY_FILE"; then
+    value=$(tr -d '\r\n' < "$ACCESS_KEY_FILE")
+  fi
+  printf '%s' "$value"
+}
 
 if [ "$ACTION" = "init" ]; then
   description="roddare Coordinator and Keeper"
@@ -391,43 +477,107 @@ fi
 if [ -n "$machine_name" ]; then
   description="$description for $machine_name"
 fi
-description=$(printf '%s' "$description" | sed 's/%/%%/g')
 
 mkdir -p "$UNIT_DIR"
-{
-  printf '%s\n' '[Unit]'
-  printf 'Description=%s\n' "$description"
-  printf '%s\n' 'After=network-online.target'
-  printf '%s\n' 'Wants=network-online.target'
-  printf '\n'
-  printf '%s\n' '[Service]'
-  printf '%s\n' 'Type=simple'
-  printf '%s\n' 'User=root'
-  printf 'WorkingDirectory=%s\n' "$STATE_DIR"
-  printf 'Environment=RODDARE_STATE_DIR=%s\n' "$STATE_DIR"
-  printf 'EnvironmentFile=%s\n' "$ACCESS_KEY_FILE"
-  printf 'ExecStart=%s\n' "$exec_start"
-  printf '%s\n' 'Restart=always'
-  printf '%s\n' 'RestartSec=2'
-  printf '%s\n' 'StandardOutput=journal'
-  printf '%s\n' 'StandardError=journal'
-  printf '\n'
-  printf '%s\n' '[Install]'
-  printf '%s\n' 'WantedBy=multi-user.target'
-} > "$UNIT_PATH"
-log "installed systemd unit $UNIT_PATH"
-
-if command -v "$SYSTEMCTL" >/dev/null 2>&1; then
-  if ! "$SYSTEMCTL" daemon-reload >/dev/null 2>&1; then
-    warn "systemctl daemon-reload failed"
-  fi
-  if ! "$SYSTEMCTL" enable "$UNIT_NAME" >/dev/null 2>&1; then
-    warn "systemctl enable $UNIT_NAME failed; enable it manually"
-  fi
-  if ! "$SYSTEMCTL" restart "$UNIT_NAME" >/dev/null 2>&1; then
-    warn "systemctl restart $UNIT_NAME failed; start it manually"
-  fi
-  log "enabled and started $UNIT_NAME (logs: journalctl -u $UNIT_NAME -f)"
+old_ifs=$IFS
+IFS='
+'
+if [ "$OS" = "Darwin" ]; then
+  key=$(access_key_value)
+  {
+    printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>'
+    printf '%s\n' '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">'
+    printf '%s\n' '<plist version="1.0">'
+    printf '%s\n' '<dict>'
+    printf '  <key>Label</key>\n  <string>%s</string>\n' "$LABEL"
+    printf '%s\n' '  <key>UserName</key>'
+    printf '%s\n' '  <string>root</string>'
+    printf '  <key>WorkingDirectory</key>\n  <string>%s</string>\n' "$(xml_escape "$STATE_DIR")"
+    printf '%s\n' '  <key>ProgramArguments</key>'
+    printf '%s\n' '  <array>'
+    printf '    <string>%s</string>\n' "$(xml_escape "$BIN_PATH")"
+    for arg in $service_args; do
+      printf '    <string>%s</string>\n' "$(xml_escape "$arg")"
+    done
+    printf '%s\n' '  </array>'
+    printf '%s\n' '  <key>RunAtLoad</key>'
+    printf '%s\n' '  <true/>'
+    printf '%s\n' '  <key>KeepAlive</key>'
+    printf '%s\n' '  <true/>'
+    printf '%s\n' '  <key>ThrottleInterval</key>'
+    printf '%s\n' '  <integer>2</integer>'
+    printf '  <key>StandardOutPath</key>\n  <string>%s</string>\n' "$(xml_escape "$LOG_FILE")"
+    printf '  <key>StandardErrorPath</key>\n  <string>%s</string>\n' "$(xml_escape "$LOG_FILE")"
+    printf '%s\n' '  <key>EnvironmentVariables</key>'
+    printf '%s\n' '  <dict>'
+    printf '    <key>RODDARE_STATE_DIR</key>\n    <string>%s</string>\n' "$(xml_escape "$STATE_DIR")"
+    if [ -n "$key" ]; then
+      printf '    <key>RODDARE_ACCESS_KEY</key>\n    <string>%s</string>\n' "$(xml_escape "$key")"
+    fi
+    printf '%s\n' '  </dict>'
+    printf '%s\n' '</dict>'
+    printf '%s\n' '</plist>'
+  } > "$UNIT_PATH"
+  IFS=$old_ifs
+  # The plist carries the Access key.
+  chmod 0600 "$UNIT_PATH"
+  log "installed launchd job $UNIT_PATH"
 else
-  warn "systemctl not found; enable and start $UNIT_NAME manually"
+  description=$(printf '%s' "$description" | sed 's/%/%%/g')
+  for arg in $service_args; do
+    exec_start="$exec_start $(systemd_escape_arg "$arg")"
+  done
+  IFS=$old_ifs
+  {
+    printf '%s\n' '[Unit]'
+    printf 'Description=%s\n' "$description"
+    printf '%s\n' 'After=network-online.target'
+    printf '%s\n' 'Wants=network-online.target'
+    printf '\n'
+    printf '%s\n' '[Service]'
+    printf '%s\n' 'Type=simple'
+    printf '%s\n' 'User=root'
+    printf 'WorkingDirectory=%s\n' "$STATE_DIR"
+    printf 'Environment=RODDARE_STATE_DIR=%s\n' "$STATE_DIR"
+    printf 'EnvironmentFile=%s\n' "$ACCESS_KEY_FILE"
+    printf 'ExecStart=%s\n' "$exec_start"
+    printf '%s\n' 'Restart=always'
+    printf '%s\n' 'RestartSec=2'
+    printf '%s\n' 'StandardOutput=journal'
+    printf '%s\n' 'StandardError=journal'
+    printf '\n'
+    printf '%s\n' '[Install]'
+    printf '%s\n' 'WantedBy=multi-user.target'
+  } > "$UNIT_PATH"
+  log "installed systemd unit $UNIT_PATH"
+fi
+
+if [ "$OS" = "Darwin" ]; then
+  if command -v "$LAUNCHCTL" >/dev/null 2>&1; then
+    "$LAUNCHCTL" bootout "system/$LABEL" >/dev/null 2>&1 || true
+    if ! "$LAUNCHCTL" enable "system/$LABEL" >/dev/null 2>&1; then
+      warn "launchctl enable system/$LABEL failed"
+    fi
+    if ! "$LAUNCHCTL" bootstrap system "$UNIT_PATH" >/dev/null 2>&1; then
+      warn "launchctl bootstrap system $UNIT_PATH failed; load it manually"
+    fi
+    log "loaded $LABEL (logs: $LOG_FILE)"
+  else
+    warn "launchctl not found; load $UNIT_PATH manually"
+  fi
+else
+  if command -v "$SYSTEMCTL" >/dev/null 2>&1; then
+    if ! "$SYSTEMCTL" daemon-reload >/dev/null 2>&1; then
+      warn "systemctl daemon-reload failed"
+    fi
+    if ! "$SYSTEMCTL" enable "$UNIT_NAME" >/dev/null 2>&1; then
+      warn "systemctl enable $UNIT_NAME failed; enable it manually"
+    fi
+    if ! "$SYSTEMCTL" restart "$UNIT_NAME" >/dev/null 2>&1; then
+      warn "systemctl restart $UNIT_NAME failed; start it manually"
+    fi
+    log "enabled and started $UNIT_NAME (logs: journalctl -u $UNIT_NAME -f)"
+  else
+    warn "systemctl not found; enable and start $UNIT_NAME manually"
+  fi
 fi
