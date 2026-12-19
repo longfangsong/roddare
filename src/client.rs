@@ -3,8 +3,8 @@
 
 use anyhow::Result;
 use roddare_sdk::{
-    AccessKeyView, Client, Error, MachineView, ServiceSpec, ServiceStateView, ServiceView,
-    VolumeView,
+    AccessKeyView, Client, Error, ExecStreamKind, MachineView, ServiceSpec, ServiceStateView,
+    ServiceView, VolumeView,
 };
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -44,6 +44,107 @@ pub async fn exec_service(client: &Client, name: &str, command: &[String]) -> Re
         std::process::exit(result.exit_code);
     }
     Ok(())
+}
+
+/// `service exec -i` / `-t`: use the streaming exec path so stdin is forwarded
+/// and output appears as the command produces it.
+pub async fn exec_service_stream(
+    client: &Client,
+    name: &str,
+    command: &[String],
+    interactive: bool,
+    tty: bool,
+) -> Result<()> {
+    let (stdin_tx, stdin_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    if interactive {
+        let tx = stdin_tx.clone();
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut stdin = std::io::stdin();
+            let mut buf = [0u8; 8192];
+            loop {
+                match stdin.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if tx.send(buf[..n].to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+    }
+    drop(stdin_tx);
+    let raw = if tty && interactive {
+        RawMode::enable()
+    } else {
+        None
+    };
+    let exit_code = client
+        .service_exec_stream(name, command, tty, stdin_rx, |kind, data| match kind {
+            ExecStreamKind::Stdout => {
+                let _ = std::io::stdout().write_all(&data);
+                let _ = std::io::stdout().flush();
+            }
+            ExecStreamKind::Stderr => {
+                let _ = std::io::stderr().write_all(&data);
+                let _ = std::io::stderr().flush();
+            }
+        })
+        .await?;
+    drop(raw);
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    if exit_code != 0 {
+        std::process::exit(exit_code);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+struct RawMode {
+    original: libc::termios,
+}
+
+#[cfg(unix)]
+impl RawMode {
+    fn enable() -> Option<Self> {
+        use std::io::IsTerminal;
+        if !std::io::stdin().is_terminal() {
+            return None;
+        }
+        unsafe {
+            let mut termios: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(libc::STDIN_FILENO, &mut termios) != 0 {
+                return None;
+            }
+            let original = termios;
+            libc::cfmakeraw(&mut termios);
+            if libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &termios) != 0 {
+                return None;
+            }
+            Some(RawMode { original })
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for RawMode {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.original);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+struct RawMode;
+
+#[cfg(not(unix))]
+impl RawMode {
+    fn enable() -> Option<Self> {
+        None
+    }
 }
 
 /// `service show`: everything one Service declares and how it is doing — the

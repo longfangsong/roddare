@@ -246,10 +246,16 @@ enum ServiceCmd {
     },
     /// Remove a Service.
     Rm { name: String },
-    /// Run a one-shot command inside a Service's Instance.
+    /// Run a command inside a Service's Instance.
     Exec {
         /// Unique Service name.
         name: String,
+        /// Keep stdin open and forward it to the command.
+        #[arg(short = 'i', long = "interactive")]
+        interactive: bool,
+        /// Allocate a pseudo-TTY for the command.
+        #[arg(short = 't', long = "tty")]
+        tty: bool,
         /// Command to run, after `--`.
         #[arg(last = true, allow_hyphen_values = true)]
         command: Vec<String>,
@@ -394,11 +400,20 @@ async fn main() -> Result<()> {
             ServiceCmd::Ls { json } => client::list_services(&api, json).await,
             ServiceCmd::Show { name, json } => client::show_service(&api, &name, json).await,
             ServiceCmd::Rm { name } => client::remove_service(&api, &name).await,
-            ServiceCmd::Exec { name, command } => {
+            ServiceCmd::Exec {
+                name,
+                interactive,
+                tty,
+                command,
+            } => {
                 if command.is_empty() {
                     bail!("service exec needs a command after `--`");
                 }
-                client::exec_service(&api, &name, &command).await
+                if interactive || tty {
+                    client::exec_service_stream(&api, &name, &command, interactive, tty).await
+                } else {
+                    client::exec_service(&api, &name, &command).await
+                }
             }
         },
         Cmd::Machine { cmd } => match cmd {

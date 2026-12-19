@@ -18,22 +18,28 @@
 //! available programmatically from day one. Lock discipline: always take
 //! `desired` before `observed`, never the reverse.
 
-use super::keeper::{ExecCommand, ExecOutcome, HeartbeatRequest, HeartbeatResponse, JoinRequest};
+use super::keeper::{
+    CoordinatorMessage, ExecOutputStream, HeartbeatRequest, HeartbeatResponse, JoinRequest,
+    KeeperMessage,
+};
 use crate::domain::{self, DesiredState, LabelChangeError, ObservedState, ServiceStatus};
 use crate::domain::{DnsEntry, InstanceReport, RoutingPeer, ServiceSpec};
 use anyhow::Result;
-use axum::extract::{ConnectInfo, Path, Request, State};
+use axum::extract::{ConnectInfo, Path, Query, Request, State};
 use axum::http::StatusCode;
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
+use base64::Engine as _;
+use bytes::Bytes;
+use futures_util::StreamExt;
 use roddare_sdk::{
     AccessKeyCreated, AccessKeyRequest, AccessKeyView, COORDINATOR_NAME, ErrorResponse,
-    ExecRequest, ExecResult, LabelsRequest, MachineView, ServiceStateView, ServiceView,
-    VolumeRequest, VolumeView,
+    ExecRequest, ExecResult, ExecStreamMessage, LabelsRequest, MachineView, ServiceStateView,
+    ServiceView, VolumeRequest, VolumeView,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -41,19 +47,43 @@ use std::time::SystemTime;
 
 pub type CoordinatorAppServiceRef = Arc<CoordinatorAppService>;
 
-/// Exec requests waiting to be carried to a Keeper, and the HTTP callers
-/// waiting for their outcomes. In memory only, like the observed state.
+/// Exec requests waiting for their Keeper to stream output and finish. In
+/// memory only, like the observed state.
 #[derive(Default)]
 struct ExecQueue {
     next_id: u64,
     pending: BTreeMap<u64, PendingExec>,
-    waiters: BTreeMap<u64, tokio::sync::oneshot::Sender<ExecResult>>,
 }
 
 struct PendingExec {
     machine: String,
-    service: String,
-    command: Vec<String>,
+    events: tokio::sync::mpsc::UnboundedSender<ExecEvent>,
+}
+
+enum ExecEvent {
+    Output {
+        stream: ExecOutputStream,
+        data: Vec<u8>,
+    },
+    Finished {
+        exit_code: i32,
+    },
+    Failed {
+        message: String,
+    },
+}
+
+/// Active bidirectional Keeper streams, one per Machine (the latest connection
+/// wins if a Keeper reconnects before its old stream is torn down).
+#[derive(Default)]
+struct StreamHub {
+    next_connection: u64,
+    machines: HashMap<String, MachineStream>,
+}
+
+struct MachineStream {
+    connection_id: u64,
+    tx: tokio::sync::mpsc::UnboundedSender<CoordinatorMessage>,
 }
 
 pub struct CoordinatorAppService {
@@ -66,8 +96,10 @@ pub struct CoordinatorAppService {
     /// What Keepers report. In memory only; rebuilt from heartbeats after a
     /// Coordinator restart (ADR 0003).
     observed: tokio::sync::Mutex<ObservedState>,
-    /// One-shot exec commands on their way to Keepers and back.
+    /// Exec commands in flight and the callers waiting for their output.
     exec: tokio::sync::Mutex<ExecQueue>,
+    /// The long-lived stream each Machine's Keeper opened to receive commands.
+    streams: tokio::sync::Mutex<StreamHub>,
 }
 
 impl CoordinatorAppService {
@@ -78,6 +110,7 @@ impl CoordinatorAppService {
             desired: tokio::sync::Mutex::new(desired),
             observed: tokio::sync::Mutex::new(ObservedState::default()),
             exec: tokio::sync::Mutex::new(ExecQueue::default()),
+            streams: tokio::sync::Mutex::new(StreamHub::default()),
         }
     }
 
@@ -197,31 +230,7 @@ impl CoordinatorAppService {
         labels: BTreeMap<String, String>,
         instances: Vec<InstanceReport>,
         lan_ip: Option<String>,
-        exec_results: Vec<ExecOutcome>,
     ) -> Result<Option<HeartbeatReply>> {
-        // Deliver finished exec results before collecting pending commands, so
-        // a result and its request never ride the same heartbeat.
-        {
-            let mut exec = self.exec.lock().await;
-            for outcome in exec_results {
-                let matches_machine = exec
-                    .pending
-                    .get(&outcome.id)
-                    .is_some_and(|pending| pending.machine == name);
-                if !matches_machine {
-                    continue;
-                }
-                exec.pending.remove(&outcome.id);
-                if let Some(tx) = exec.waiters.remove(&outcome.id) {
-                    let _ = tx.send(ExecResult {
-                        exit_code: outcome.exit_code,
-                        stdout: outcome.stdout,
-                        stderr: outcome.stderr,
-                    });
-                }
-            }
-        }
-
         let mut desired = self.desired.lock().await;
         if !desired.merge_detected_labels(&name, labels) {
             return Ok(None);
@@ -250,33 +259,135 @@ impl CoordinatorAppService {
         // Peers are computed after recording this heartbeat so a Machine that has
         // just reported its LAN address becomes a route target immediately.
         let peers = domain::routing_peers(&desired, &observed, &name);
-        let exec_requests = {
-            let exec = self.exec.lock().await;
-            exec.pending
-                .iter()
-                .filter(|(_, pending)| pending.machine == name)
-                .map(|(id, pending)| ExecCommand {
-                    id: *id,
-                    service: pending.service.clone(),
-                    command: pending.command.clone(),
-                })
-                .collect()
-        };
         Ok(Some(HeartbeatReply {
             services,
             dns_entries,
             subnet_index,
             peers,
             volumes,
-            exec_requests,
         }))
     }
 
-    /// Queue a one-shot command for the Instance of Service `name` and wait
-    /// for its Keeper to report the outcome. The request travels to the Keeper
-    /// in a heartbeat response and the result returns in the next heartbeat
-    /// (ADR 0001 — Keepers initiate all communication).
-    pub async fn exec_service(&self, name: String, command: Vec<String>) -> Result<ExecResult> {
+    /// Whether a Machine has joined the cluster.
+    async fn has_machine(&self, name: &str) -> bool {
+        self.desired.lock().await.machines.contains_key(name)
+    }
+
+    async fn register_stream(
+        &self,
+        name: String,
+        tx: tokio::sync::mpsc::UnboundedSender<CoordinatorMessage>,
+    ) -> u64 {
+        let mut hub = self.streams.lock().await;
+        let connection_id = hub.next_connection;
+        hub.next_connection = hub.next_connection.wrapping_add(1);
+        hub.machines
+            .insert(name, MachineStream { connection_id, tx });
+        connection_id
+    }
+
+    async fn unregister_stream(&self, name: &str, connection_id: u64) {
+        let removed = {
+            let mut hub = self.streams.lock().await;
+            if hub
+                .machines
+                .get(name)
+                .is_some_and(|stream| stream.connection_id == connection_id)
+            {
+                hub.machines.remove(name);
+                true
+            } else {
+                false
+            }
+        };
+        if !removed {
+            return;
+        }
+        let mut exec = self.exec.lock().await;
+        let ids: Vec<u64> = exec
+            .pending
+            .iter()
+            .filter(|(_, pending)| pending.machine == name)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            if let Some(pending) = exec.pending.remove(&id) {
+                let _ = pending.events.send(ExecEvent::Failed {
+                    message: format!("Keeper stream for Machine '{name}' closed"),
+                });
+            }
+        }
+    }
+
+    async fn send_to_machine(&self, machine: &str, message: CoordinatorMessage) -> Result<()> {
+        let tx = {
+            let hub = self.streams.lock().await;
+            hub.machines.get(machine).map(|stream| stream.tx.clone())
+        };
+        let Some(tx) = tx else {
+            anyhow::bail!("Machine '{machine}' has no active stream");
+        };
+        tx.send(message)
+            .map_err(|_| anyhow::anyhow!("Machine '{machine}' stream is closed"))
+    }
+
+    async fn handle_keeper_message(&self, name: &str, message: KeeperMessage) {
+        match message {
+            KeeperMessage::Hello => {}
+            KeeperMessage::ExecOutput { id, stream, data } => {
+                let data = match base64::engine::general_purpose::STANDARD.decode(data.as_bytes()) {
+                    Ok(data) => data,
+                    Err(e) => {
+                        self.fail_exec(name, id, format!("invalid exec output encoding: {e}"))
+                            .await;
+                        return;
+                    }
+                };
+                let exec = self.exec.lock().await;
+                if let Some(pending) = exec.pending.get(&id)
+                    && pending.machine == name
+                {
+                    let _ = pending.events.send(ExecEvent::Output { stream, data });
+                }
+            }
+            KeeperMessage::ExecFinished { id, exit_code } => {
+                let mut exec = self.exec.lock().await;
+                if exec
+                    .pending
+                    .get(&id)
+                    .is_some_and(|pending| pending.machine == name)
+                    && let Some(pending) = exec.pending.remove(&id)
+                {
+                    let _ = pending.events.send(ExecEvent::Finished { exit_code });
+                }
+            }
+            KeeperMessage::ExecFailed { id, message } => {
+                self.fail_exec(name, id, message).await;
+            }
+        }
+    }
+
+    async fn fail_exec(&self, machine: &str, id: u64, message: String) {
+        let mut exec = self.exec.lock().await;
+        if exec
+            .pending
+            .get(&id)
+            .is_some_and(|pending| pending.machine == machine)
+            && let Some(pending) = exec.pending.remove(&id)
+        {
+            let _ = pending.events.send(ExecEvent::Failed { message });
+        }
+    }
+
+    /// Send one command to the assigned Machine's Keeper and wait for its
+    /// streamed output events.
+    async fn start_exec(
+        &self,
+        name: &str,
+        command: Vec<String>,
+        tty: bool,
+        interactive: bool,
+    ) -> Result<(u64, tokio::sync::mpsc::UnboundedReceiver<ExecEvent>)> {
         if command.is_empty() {
             return Err(anyhow::anyhow!("command must not be empty"));
         }
@@ -284,31 +395,110 @@ impl CoordinatorAppService {
             let desired = self.desired.lock().await;
             let service = desired
                 .services
-                .get(&name)
+                .get(name)
                 .ok_or_else(|| anyhow::anyhow!("service '{name}' does not exist"))?;
             service
                 .machine
                 .clone()
                 .ok_or_else(|| anyhow::anyhow!("service '{name}' is not assigned to a Machine"))?
         };
-        let rx = {
+        let (events_tx, events_rx) = tokio::sync::mpsc::unbounded_channel();
+        let id = {
             let mut exec = self.exec.lock().await;
             let id = exec.next_id;
             exec.next_id = exec.next_id.wrapping_add(1);
-            let (tx, rx) = tokio::sync::oneshot::channel();
             exec.pending.insert(
                 id,
                 PendingExec {
-                    machine,
-                    service: name,
-                    command,
+                    machine: machine.clone(),
+                    events: events_tx,
                 },
             );
-            exec.waiters.insert(id, tx);
-            rx
+            id
         };
-        rx.await
-            .map_err(|_| anyhow::anyhow!("exec request was dropped before it completed"))
+        let message = CoordinatorMessage::ExecStart {
+            id,
+            service: name.to_string(),
+            command,
+            tty,
+            interactive,
+        };
+        if let Err(e) = self.send_to_machine(&machine, message).await {
+            self.exec.lock().await.pending.remove(&id);
+            return Err(anyhow::anyhow!(
+                "Machine '{machine}' for service '{name}' has no active stream: {e:#}"
+            ));
+        }
+        Ok((id, events_rx))
+    }
+
+    async fn send_exec_stdin(&self, id: u64, data: Vec<u8>) -> Result<()> {
+        let machine = {
+            let exec = self.exec.lock().await;
+            exec.pending
+                .get(&id)
+                .map(|pending| pending.machine.clone())
+                .ok_or_else(|| anyhow::anyhow!("exec request is no longer active"))?
+        };
+        let data = base64::engine::general_purpose::STANDARD.encode(data);
+        self.send_to_machine(&machine, CoordinatorMessage::ExecStdin { id, data })
+            .await
+    }
+
+    async fn close_exec_stdin(&self, id: u64) {
+        let machine = {
+            let exec = self.exec.lock().await;
+            exec.pending.get(&id).map(|pending| pending.machine.clone())
+        };
+        if let Some(machine) = machine {
+            let _ = self
+                .send_to_machine(&machine, CoordinatorMessage::ExecCloseStdin { id })
+                .await;
+        }
+    }
+
+    async fn cancel_exec(&self, id: u64) {
+        let pending = {
+            let mut exec = self.exec.lock().await;
+            exec.pending.remove(&id)
+        };
+        if let Some(pending) = pending {
+            let _ = self
+                .send_to_machine(&pending.machine, CoordinatorMessage::ExecCancel { id })
+                .await;
+        }
+    }
+
+    /// Run a one-shot command for the Instance of Service `name` and wait for
+    /// its Keeper to report the outcome over the bidirectional stream.
+    pub async fn exec_service(&self, name: String, command: Vec<String>) -> Result<ExecResult> {
+        let (_id, mut events) = self.start_exec(&name, command, false, false).await?;
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        while let Some(event) = events.recv().await {
+            match event {
+                ExecEvent::Output { stream, data } => match stream {
+                    ExecOutputStream::Stdout => stdout.extend(data),
+                    ExecOutputStream::Stderr => stderr.extend(data),
+                },
+                ExecEvent::Finished { exit_code } => {
+                    return Ok(ExecResult {
+                        exit_code,
+                        stdout: String::from_utf8_lossy(&stdout).into_owned(),
+                        stderr: String::from_utf8_lossy(&stderr).into_owned(),
+                    });
+                }
+                ExecEvent::Failed { message } => {
+                    stderr.extend_from_slice(message.as_bytes());
+                    return Ok(ExecResult {
+                        exit_code: 1,
+                        stdout: String::from_utf8_lossy(&stdout).into_owned(),
+                        stderr: String::from_utf8_lossy(&stderr).into_owned(),
+                    });
+                }
+            }
+        }
+        Err(anyhow::anyhow!("Keeper stream closed before exec finished"))
     }
 
     /// Add or remove operator-set labels on a Machine (domain:
@@ -508,8 +698,6 @@ pub struct HeartbeatReply {
     /// The Volumes whose data lives on this Machine: their Keeper keeps a
     /// directory for each of them.
     pub volumes: Vec<String>,
-    /// One-shot exec commands waiting for this Machine's Keeper.
-    pub exec_requests: Vec<ExecCommand>,
 }
 
 // ---- HTTP layer -------------------------------------------------------------
@@ -521,6 +709,7 @@ pub fn router(coord: CoordinatorAppServiceRef) -> Router {
         .route("/api/v1/join", post(join))
         .route("/api/v1/machines", get(list_machines))
         .route("/api/v1/machines/{name}/heartbeat", post(handle_heartbeat))
+        .route("/api/v1/machines/{name}/stream", post(keeper_stream))
         .route("/api/v1/machines/{name}/labels", post(update_labels))
         .route("/api/v1/services", get(list_services).post(create_service))
         .route(
@@ -528,6 +717,10 @@ pub fn router(coord: CoordinatorAppServiceRef) -> Router {
             get(get_service).put(update_service).delete(delete_service),
         )
         .route("/api/v1/services/{name}/exec", post(exec_service))
+        .route(
+            "/api/v1/services/{name}/exec/stream",
+            post(exec_stream_service),
+        )
         .route("/api/v1/volumes", get(list_volumes).post(create_volume))
         .route("/api/v1/volumes/{name}", delete(delete_volume))
         .route("/api/v1/keys", get(list_keys).post(create_key))
@@ -623,13 +816,7 @@ async fn handle_heartbeat(
     Json(req): Json<HeartbeatRequest>,
 ) -> Result<Json<HeartbeatResponse>, ApiError> {
     let reply = match c
-        .handle_heartbeat(
-            name,
-            req.labels,
-            req.instances,
-            req.lan_ip,
-            req.exec_results,
-        )
+        .handle_heartbeat(name, req.labels, req.instances, req.lan_ip)
         .await?
     {
         Some(r) => r,
@@ -641,8 +828,72 @@ async fn handle_heartbeat(
         subnet_index: reply.subnet_index,
         peers: reply.peers,
         volumes: reply.volumes,
-        exec_requests: reply.exec_requests,
     }))
+}
+
+/// A Keeper opens a long-lived bidirectional stream: its request body carries
+/// Keeper messages up, its response body carries Coordinator commands down.
+async fn keeper_stream(
+    State(c): State<CoordinatorAppServiceRef>,
+    Path(name): Path<String>,
+    body: axum::body::Body,
+) -> Result<Response, ApiError> {
+    if !c.has_machine(&name).await {
+        return Err(ApiError::not_found(format!(
+            "Machine '{name}' has not joined"
+        )));
+    }
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<CoordinatorMessage>();
+    let connection_id = c.register_stream(name.clone(), tx.clone()).await;
+    let _ = tx.send(CoordinatorMessage::Hello);
+    let app = c.clone();
+    let machine = name.clone();
+    tokio::spawn(async move {
+        let mut stream = body.into_data_stream();
+        let mut buffer = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk = match chunk {
+                Ok(chunk) => chunk,
+                Err(_) => break,
+            };
+            buffer.extend_from_slice(&chunk);
+            while let Some(pos) = buffer.iter().position(|b| *b == b'\n') {
+                let line: Vec<u8> = buffer.drain(..=pos).collect();
+                let line = &line[..line.len() - 1];
+                if line.is_empty() {
+                    continue;
+                }
+                match serde_json::from_slice::<KeeperMessage>(line) {
+                    Ok(message) => app.handle_keeper_message(&machine, message).await,
+                    Err(e) => {
+                        eprintln!("roddare: bad Keeper stream message from {machine}: {e}")
+                    }
+                }
+            }
+        }
+        if !buffer.is_empty()
+            && let Ok(message) = serde_json::from_slice::<KeeperMessage>(&buffer)
+        {
+            app.handle_keeper_message(&machine, message).await;
+        }
+        app.unregister_stream(&machine, connection_id).await;
+    });
+    ndjson_response(rx)
+}
+
+fn ndjson_response<T: serde::Serialize + Send + 'static>(
+    rx: tokio::sync::mpsc::UnboundedReceiver<T>,
+) -> Result<Response, ApiError> {
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        let message = rx.recv().await?;
+        let mut line = serde_json::to_vec(&message).ok()?;
+        line.push(b'\n');
+        Some((Ok::<Bytes, std::io::Error>(Bytes::from(line)), rx))
+    });
+    Response::builder()
+        .header(axum::http::header::CONTENT_TYPE, "application/x-ndjson")
+        .body(axum::body::Body::from_stream(stream))
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
 /// Add or remove operator-set labels. `os` and `arch` are detected from the
@@ -744,6 +995,127 @@ async fn exec_service(
         }
         Err(e) => Err(e.into()),
     }
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct ExecStreamQuery {
+    #[serde(default)]
+    tty: bool,
+}
+
+/// Run a command with a bidirectional stream: the first request-body line is
+/// the `ExecRequest`, all remaining bytes are stdin; the response body is
+/// NDJSON `ExecStreamMessage` frames (base64 output, then the exit code).
+async fn exec_stream_service(
+    State(c): State<CoordinatorAppServiceRef>,
+    Path(name): Path<String>,
+    Query(query): Query<ExecStreamQuery>,
+    body: axum::body::Body,
+) -> Result<Response, ApiError> {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<ExecStreamMessage>();
+    let _ = tx.send(ExecStreamMessage::Started);
+    let app = c.clone();
+    tokio::spawn(async move {
+        let mut stream = body.into_data_stream();
+        let mut buffer = Vec::new();
+        let first_line = loop {
+            if let Some(pos) = buffer.iter().position(|b| *b == b'\n') {
+                let line: Vec<u8> = buffer.drain(..=pos).collect();
+                break Some(line[..line.len() - 1].to_vec());
+            }
+            match stream.next().await {
+                Some(Ok(chunk)) => buffer.extend_from_slice(&chunk),
+                _ => break None,
+            }
+        };
+        let Some(first_line) = first_line else {
+            let _ = tx.send(ExecStreamMessage::Error {
+                message: "missing exec command".to_string(),
+            });
+            return;
+        };
+        let request: ExecRequest = match serde_json::from_slice(&first_line) {
+            Ok(request) => request,
+            Err(e) => {
+                let _ = tx.send(ExecStreamMessage::Error {
+                    message: format!("invalid exec request: {e}"),
+                });
+                return;
+            }
+        };
+        let (id, mut events) = match app
+            .start_exec(&name, request.command, query.tty, true)
+            .await
+        {
+            Ok(started) => started,
+            Err(e) => {
+                let _ = tx.send(ExecStreamMessage::Error {
+                    message: format!("{e:#}"),
+                });
+                return;
+            }
+        };
+        if !buffer.is_empty() {
+            let _ = app.send_exec_stdin(id, buffer.clone()).await;
+            buffer.clear();
+        }
+        let mut body_done = false;
+        let mut finished = false;
+        loop {
+            tokio::select! {
+                event = events.recv() => {
+                    match event {
+                        Some(ExecEvent::Output { stream, data }) => {
+                            let data = base64::engine::general_purpose::STANDARD.encode(data);
+                            let message = match stream {
+                                ExecOutputStream::Stdout => ExecStreamMessage::Stdout { data },
+                                ExecOutputStream::Stderr => ExecStreamMessage::Stderr { data },
+                            };
+                            if tx.send(message).is_err() {
+                                break;
+                            }
+                        }
+                        Some(ExecEvent::Finished { exit_code }) => {
+                            let _ = tx.send(ExecStreamMessage::Finished { exit_code });
+                            finished = true;
+                            break;
+                        }
+                        Some(ExecEvent::Failed { message }) => {
+                            let _ = tx.send(ExecStreamMessage::Error { message });
+                            finished = true;
+                            break;
+                        }
+                        None => {
+                            let _ = tx.send(ExecStreamMessage::Error {
+                                message: "Keeper stream closed before exec finished".to_string(),
+                            });
+                            break;
+                        }
+                    }
+                }
+                chunk = stream.next(), if !body_done => {
+                    match chunk {
+                        Some(Ok(bytes)) => {
+                            if !bytes.is_empty() {
+                                let _ = app.send_exec_stdin(id, bytes.to_vec()).await;
+                            }
+                        }
+                        _ => {
+                            body_done = true;
+                            app.close_exec_stdin(id).await;
+                        }
+                    }
+                }
+            }
+        }
+        if !finished {
+            app.cancel_exec(id).await;
+        }
+        if !body_done {
+            app.close_exec_stdin(id).await;
+        }
+    });
+    ndjson_response(rx)
 }
 
 async fn list_machines(State(c): State<CoordinatorAppServiceRef>) -> Json<Vec<MachineView>> {
@@ -860,7 +1232,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn exec_requests_travel_through_heartbeats_and_return_their_result() {
+    async fn exec_requests_use_the_keeper_stream_and_stream_their_output() {
+        use base64::Engine as _;
+
         let path = std::env::temp_dir().join(format!(
             "roddare-coord-exec-test-{}.json",
             std::process::id()
@@ -884,6 +1258,9 @@ mod tests {
         };
         app.create_service(spec).await.unwrap();
 
+        let (stream_tx, mut stream_rx) = tokio::sync::mpsc::unbounded_channel();
+        app.register_stream("m1".to_string(), stream_tx).await;
+
         let exec_app = app.clone();
         let waiter = tokio::spawn(async move {
             exec_app
@@ -895,66 +1272,163 @@ mod tests {
                 .unwrap()
         });
 
-        // Wait for the HTTP caller to queue its request, then pick it up in a
-        // heartbeat response. It stays pending until the result arrives.
-        let reply = loop {
-            let reply = app
-                .handle_heartbeat(
-                    "m1".to_string(),
-                    BTreeMap::new(),
-                    Vec::new(),
-                    None,
-                    Vec::new(),
-                )
-                .await
-                .unwrap()
-                .unwrap();
-            if !reply.exec_requests.is_empty() {
-                break reply;
-            }
-            tokio::task::yield_now().await;
+        let request = stream_rx.recv().await.expect("exec start on stream");
+        let CoordinatorMessage::ExecStart {
+            id,
+            service,
+            command,
+            tty,
+            interactive,
+        } = request
+        else {
+            panic!("expected ExecStart, got {request:?}");
         };
-        assert_eq!(reply.exec_requests.len(), 1);
-        let request = &reply.exec_requests[0];
-        assert_eq!(request.service, "web");
-        assert_eq!(request.command, vec!["echo", "hi"]);
+        assert_eq!(service, "web");
+        assert_eq!(command, vec!["echo", "hi"]);
+        assert!(!tty);
+        assert!(!interactive);
 
-        let repeated = app
-            .handle_heartbeat(
-                "m1".to_string(),
-                BTreeMap::new(),
-                Vec::new(),
-                None,
-                Vec::new(),
-            )
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(repeated.exec_requests.len(), 1);
-        assert_eq!(repeated.exec_requests[0].id, request.id);
-
-        let done = app
-            .handle_heartbeat(
-                "m1".to_string(),
-                BTreeMap::new(),
-                Vec::new(),
-                None,
-                vec![ExecOutcome {
-                    id: request.id,
-                    service: "web".to_string(),
-                    exit_code: 0,
-                    stdout: "hi\n".to_string(),
-                    stderr: String::new(),
-                }],
-            )
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(done.exec_requests.is_empty());
+        app.handle_keeper_message(
+            "m1",
+            KeeperMessage::ExecOutput {
+                id,
+                stream: ExecOutputStream::Stdout,
+                data: base64::engine::general_purpose::STANDARD.encode(b"hi\n"),
+            },
+        )
+        .await;
+        app.handle_keeper_message("m1", KeeperMessage::ExecFinished { id, exit_code: 0 })
+            .await;
         let result = waiter.await.unwrap();
         assert_eq!(result.exit_code, 0);
         assert_eq!(result.stdout, "hi\n");
         assert!(result.stderr.is_empty());
+    }
+
+    #[tokio::test]
+    async fn exec_stream_round_trips_stdin_output_tty_and_exit_code() {
+        use base64::Engine as _;
+        use roddare_sdk::{Client, ExecStreamKind};
+        use std::time::Duration;
+
+        let path = std::env::temp_dir().join(format!(
+            "roddare-coord-exec-stream-test-{}.json",
+            std::process::id()
+        ));
+        let app = Arc::new(CoordinatorAppService::new(
+            path,
+            DesiredState::default(),
+            "m1".to_string(),
+        ));
+        app.join(
+            "m1".to_string(),
+            BTreeMap::new(),
+            Some("127.0.0.1".to_string()),
+        )
+        .await
+        .unwrap();
+        let spec = ServiceSpec {
+            name: "web".to_string(),
+            image: "nginx:alpine".to_string(),
+            command: None,
+            env: BTreeMap::new(),
+            user: None,
+            on: Some("m1".to_string()),
+            constraints: Vec::new(),
+            ports: Vec::new(),
+            mounts: Vec::new(),
+            files: Vec::new(),
+        };
+        app.create_service(spec).await.unwrap();
+
+        let (stream_tx, mut stream_rx) = tokio::sync::mpsc::unbounded_channel();
+        app.register_stream("m1".to_string(), stream_tx).await;
+        let keeper_app = app.clone();
+        let keeper = tokio::spawn(async move {
+            let request = stream_rx.recv().await.expect("ExecStart");
+            let CoordinatorMessage::ExecStart {
+                id,
+                service,
+                command,
+                tty,
+                interactive,
+            } = request
+            else {
+                panic!("expected ExecStart, got {request:?}");
+            };
+            assert_eq!(service, "web");
+            assert_eq!(command, vec!["cat"]);
+            assert!(tty);
+            assert!(interactive);
+            let mut stdin = Vec::new();
+            loop {
+                match stream_rx.recv().await.expect("stdin or close") {
+                    CoordinatorMessage::ExecStdin { id: got, data } => {
+                        assert_eq!(got, id);
+                        stdin.extend(
+                            base64::engine::general_purpose::STANDARD
+                                .decode(data.as_bytes())
+                                .unwrap(),
+                        );
+                    }
+                    CoordinatorMessage::ExecCloseStdin { id: got } => {
+                        assert_eq!(got, id);
+                        break;
+                    }
+                    other => panic!("unexpected message {other:?}"),
+                }
+            }
+            assert_eq!(stdin, b"hello\n");
+            keeper_app
+                .handle_keeper_message(
+                    "m1",
+                    KeeperMessage::ExecOutput {
+                        id,
+                        stream: ExecOutputStream::Stdout,
+                        data: base64::engine::general_purpose::STANDARD.encode(b"out"),
+                    },
+                )
+                .await;
+            keeper_app
+                .handle_keeper_message("m1", KeeperMessage::ExecFinished { id, exit_code: 7 })
+                .await;
+        });
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_app = app.clone();
+        let server = tokio::spawn(async move {
+            let make =
+                router(server_app).into_make_service_with_connect_info::<std::net::SocketAddr>();
+            let _ = axum::serve(listener, make).await;
+        });
+
+        let client = Client::at(&format!("http://{addr}"));
+        let (stdin_tx, stdin_rx) = tokio::sync::mpsc::unbounded_channel();
+        stdin_tx.send(b"hello\n".to_vec()).unwrap();
+        drop(stdin_tx);
+        let mut output = Vec::new();
+        let exit_code = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.service_exec_stream(
+                "web",
+                &["cat".to_string()],
+                true,
+                stdin_rx,
+                |kind, data| {
+                    if kind == ExecStreamKind::Stdout {
+                        output.extend(data);
+                    }
+                },
+            ),
+        )
+        .await
+        .expect("exec stream timed out")
+        .unwrap();
+        assert_eq!(exit_code, 7);
+        assert_eq!(output, b"out");
+        keeper.await.unwrap();
+        server.abort();
     }
 
     #[tokio::test]
@@ -969,13 +1443,7 @@ mod tests {
             .await
             .unwrap();
         let reply = app
-            .handle_heartbeat(
-                "m1".to_string(),
-                BTreeMap::new(),
-                Vec::new(),
-                None,
-                Vec::new(),
-            )
+            .handle_heartbeat("m1".to_string(), BTreeMap::new(), Vec::new(), None)
             .await
             .unwrap()
             .unwrap();

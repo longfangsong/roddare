@@ -30,14 +30,6 @@ use std::process::Command;
 /// Where runc keeps its per-container state. Survives Keeper restarts.
 const RUNC_ROOT: &str = "/run/roddare/runc";
 
-/// What one one-off command run inside a container produced.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExecOutput {
-    pub exit_code: i32,
-    pub stdout: String,
-    pub stderr: String,
-}
-
 /// What [`state`] found out about one container.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContainerState {
@@ -160,13 +152,17 @@ fn parse_list(output: &[u8]) -> Result<Vec<serde_json::Value>> {
     }
 }
 
-/// Run a one-off command inside a running container via `runc exec` and wait
-/// for it to finish. The command joins the container's namespaces (including
-/// the Instance's network namespace), rootfs, user, working directory and
-/// environment, so it sees the same Instance the Service is running in.
-///
-/// Output is captured non-interactively; stdin is not forwarded.
-pub fn exec(service: &str, command: &[String]) -> Result<ExecOutput> {
+/// The parts of an Instance's OCI config that `runc exec` must match.
+pub struct ExecSpec {
+    pub bundle: PathBuf,
+    pub user: String,
+    pub cwd: String,
+    pub env: Vec<String>,
+}
+
+/// Read the stamped container config for an Instance so an exec process can
+/// join it with the same user, working directory and environment.
+pub fn exec_spec(service: &str) -> Result<ExecSpec> {
     let bundle = bundle_dir(service);
     let config_path = bundle.join("config.json");
     let config_text = std::fs::read_to_string(&config_path)
@@ -176,7 +172,7 @@ pub fn exec(service: &str, command: &[String]) -> Result<ExecOutput> {
     let process = &config["process"];
     let uid = process["user"]["uid"].as_u64().unwrap_or(0);
     let gid = process["user"]["gid"].as_u64().unwrap_or(0);
-    let cwd = process["cwd"].as_str().unwrap_or("/");
+    let cwd = process["cwd"].as_str().unwrap_or("/").to_string();
     let env: Vec<String> = process["env"]
         .as_array()
         .map(|entries| {
@@ -186,35 +182,45 @@ pub fn exec(service: &str, command: &[String]) -> Result<ExecOutput> {
                 .collect()
         })
         .unwrap_or_default();
+    Ok(ExecSpec {
+        bundle,
+        user: format!("{uid}:{gid}"),
+        cwd,
+        env,
+    })
+}
 
-    let user = format!("{uid}:{gid}");
-    let mut cmd = Command::new("runc");
-    cmd.args(["--root", RUNC_ROOT, "exec", "--user", &user, "--cwd", cwd]);
-    for entry in &env {
+/// Spawn `runc exec` with piped stdio so its output can be streamed while it
+/// runs and its stdin fed incrementally. `interactive` keeps stdin open for the
+/// caller; otherwise the command sees an empty stdin and cannot block on it.
+pub fn spawn_exec(
+    service: &str,
+    command: &[String],
+    tty: bool,
+    interactive: bool,
+) -> Result<tokio::process::Child> {
+    let spec = exec_spec(service)?;
+    let mut cmd = tokio::process::Command::new("runc");
+    cmd.args(["--root", RUNC_ROOT, "exec"]);
+    if tty {
+        cmd.arg("--tty");
+    }
+    cmd.args(["--user", &spec.user, "--cwd", &spec.cwd]);
+    for entry in &spec.env {
         cmd.args(["--env", entry]);
     }
     cmd.arg(service);
     cmd.args(command);
-    cmd.current_dir(&bundle);
-    let output = cmd
-        .output()
-        .context("spawning runc exec (is runc installed?)")?;
-    let exit_code = output.status.code().unwrap_or_else(|| {
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::ExitStatusExt;
-            output.status.signal().map(|s| 128 + s).unwrap_or(1)
-        }
-        #[cfg(not(unix))]
-        {
-            1
-        }
+    cmd.current_dir(&spec.bundle);
+    cmd.stdin(if interactive {
+        std::process::Stdio::piped()
+    } else {
+        std::process::Stdio::null()
     });
-    Ok(ExecOutput {
-        exit_code,
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-    })
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::piped());
+    cmd.spawn()
+        .context("spawning runc exec (is runc installed?)")
 }
 
 /// Stop and delete one container, then remove its bundle. Best-effort on stop

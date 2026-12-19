@@ -16,6 +16,8 @@
 //!
 //! - [`heartbeat`]: how the Keeper talks to the Coordinator — the wire shapes
 //!   of the heartbeat and the join, and the loop that sends them;
+//! - [`stream`]: the long-lived bidirectional stream for on-demand operations
+//!   such as `exec`;
 //! - [`reconcile`]: one reconciliation pass — the domain's decisions, and the
 //!   restart policy for an Instance that exits;
 //! - [`instance`]: one Instance on this Machine — create, remove, and the spec
@@ -27,8 +29,10 @@ mod heartbeat;
 mod host_network;
 mod instance;
 mod reconcile;
+mod stream;
 
-pub use heartbeat::{ExecCommand, ExecOutcome, HeartbeatRequest, HeartbeatResponse, JoinRequest};
+pub use heartbeat::{HeartbeatRequest, HeartbeatResponse, JoinRequest};
+pub use stream::{CoordinatorMessage, ExecOutputStream, KeeperMessage};
 
 use crate::domain::restart::RestartTracker;
 use crate::domain::{InstanceReport, MachinePort, RoutingPeer, ServiceSpec};
@@ -36,7 +40,7 @@ use crate::infra::{dns, network};
 use anyhow::{Context, Result};
 use heartbeat::{format_labels, heartbeat_once, join};
 use reconcile::Keeper;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -88,12 +92,6 @@ struct KeeperState {
     /// the first heartbeat response (ADR 0006). `None` until one arrives: before
     /// that the Keeper does not know which subnet its Instances belong on.
     network: Option<MachineNetwork>,
-    /// Exec commands currently running in background tasks.
-    in_flight_execs: BTreeSet<u64>,
-    /// Finished exec results waiting for the next heartbeat. Kept until the
-    /// Coordinator stops repeating the id, so a lost heartbeat cannot lose a
-    /// result.
-    exec_results: BTreeMap<u64, ExecOutcome>,
 }
 
 /// The networking facts a Keeper learns from the Coordinator rather than
@@ -145,9 +143,7 @@ pub async fn run(cfg: Config) -> Result<()> {
     let dns_entries: dns::Entries = Default::default();
 
     // Heartbeat task. It runs independently of reconciliation so a slow image
-    // pull does not make the Machine look stale. Exec results wake it early so
-    // an operator's one-shot command does not wait out the interval.
-    let exec_notify = Arc::new(tokio::sync::Notify::new());
+    // pull does not make the Machine look stale.
     {
         let http = http.clone();
         let cfg = Config {
@@ -164,20 +160,34 @@ pub async fn run(cfg: Config) -> Result<()> {
         let dns_entries = dns_entries.clone();
         tokio::spawn(async move {
             loop {
-                heartbeat_once(
-                    &http,
-                    &cfg,
-                    &detected,
-                    &shared,
-                    &lan_ip,
-                    &dns_entries,
-                    &exec_notify,
-                )
-                .await;
-                tokio::select! {
-                    _ = tokio::time::sleep(HEARTBEAT_INTERVAL) => {}
-                    _ = exec_notify.notified() => {}
+                heartbeat_once(&http, &cfg, &detected, &shared, &lan_ip, &dns_entries).await;
+                tokio::time::sleep(HEARTBEAT_INTERVAL).await;
+            }
+        });
+    }
+
+    // Long-lived bidirectional stream for commands the Coordinator sends on
+    // demand (exec). Reconnect forever if it drops; heartbeats keep the
+    // Machine's assignment and observed state flowing independently.
+    {
+        let http = http.clone();
+        let cfg = Config {
+            machine: cfg.machine.clone(),
+            coordinator: cfg.coordinator.clone(),
+            labels: BTreeMap::new(),
+            state_dir: cfg.state_dir.clone(),
+            access_key: cfg.access_key.clone(),
+            coordinator_cert: cfg.coordinator_cert.clone(),
+        };
+        tokio::spawn(async move {
+            loop {
+                if let Err(e) = stream::run_stream(&http, &cfg).await {
+                    eprintln!(
+                        "roddare: stream to Coordinator for Machine '{}' closed: {e:#}",
+                        cfg.machine
+                    );
                 }
+                tokio::time::sleep(Duration::from_secs(1)).await;
             }
         });
     }

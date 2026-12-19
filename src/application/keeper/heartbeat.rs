@@ -3,11 +3,10 @@
 
 use super::{Config, MachineNetwork, SharedKeeperState};
 use crate::domain::{DnsEntry, InstanceReport, RoutingPeer, ServiceSpec};
-use crate::infra::{container, dns};
+use crate::infra::dns;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::collections::BTreeMap;
 
 pub(super) async fn heartbeat_once(
     http: &reqwest::Client,
@@ -16,20 +15,12 @@ pub(super) async fn heartbeat_once(
     shared: &SharedKeeperState,
     lan_ip: &str,
     dns_entries: &dns::Entries,
-    exec_notify: &Arc<tokio::sync::Notify>,
 ) {
-    let (reports, exec_results) = {
-        let state = shared.lock().await;
-        (
-            state.instances.values().cloned().collect(),
-            state.exec_results.values().cloned().collect(),
-        )
-    };
+    let reports = shared.lock().await.instances.values().cloned().collect();
     let body = HeartbeatRequest {
         labels: detected.clone(),
         instances: reports,
         lan_ip: Some(lan_ip.to_string()),
-        exec_results,
     };
     let url = format!(
         "{}/api/v1/machines/{}/heartbeat",
@@ -57,46 +48,22 @@ pub(super) async fn heartbeat_once(
                 subnet_index,
                 peers,
                 volumes,
-                exec_requests,
             }) => {
                 // Replace the responder's mapping in one go: it is sent in full
                 // every heartbeat, so a missed response is harmless (ADR 0001).
                 *dns_entries.write().unwrap() =
                     entries.into_iter().map(|e| (e.name, e.ip)).collect();
-                let to_run = {
-                    let mut state = shared.lock().await;
-                    state.assigned = services;
-                    state.volumes = volumes;
-                    // The subnet index arrives with every heartbeat but is assigned
-                    // once at join, so this only ever fills in the first time; the
-                    // peer list does change as Machines join and report IPs.
-                    if let Some(index) = subnet_index {
-                        state.network = Some(MachineNetwork {
-                            subnet_index: index,
-                            peers,
-                        });
-                    }
-                    // The Coordinator repeats a pending exec until it has the
-                    // result. Once an id disappears from its list the result
-                    // was received, so the stored copy can be dropped; a
-                    // repeated id must not run the command twice.
-                    let current: BTreeSet<u64> =
-                        exec_requests.iter().map(|request| request.id).collect();
-                    state.exec_results.retain(|id, _| current.contains(id));
-                    let mut to_run = Vec::new();
-                    for request in exec_requests {
-                        if state.exec_results.contains_key(&request.id)
-                            || state.in_flight_execs.contains(&request.id)
-                        {
-                            continue;
-                        }
-                        state.in_flight_execs.insert(request.id);
-                        to_run.push(request);
-                    }
-                    to_run
-                };
-                for request in to_run {
-                    spawn_exec(request, shared.clone(), exec_notify.clone());
+                let mut state = shared.lock().await;
+                state.assigned = services;
+                state.volumes = volumes;
+                // The subnet index arrives with every heartbeat but is assigned
+                // once at join, so this only ever fills in the first time; the
+                // peer list does change as Machines join and report IPs.
+                if let Some(index) = subnet_index {
+                    state.network = Some(MachineNetwork {
+                        subnet_index: index,
+                        peers,
+                    });
                 }
             }
             Err(e) => eprintln!("roddare: bad heartbeat response: {e}"),
@@ -161,10 +128,6 @@ pub struct HeartbeatRequest {
     /// This Machine's LAN address, as detected by its Keeper.
     #[serde(default, alias = "ip")]
     pub lan_ip: Option<String>,
-    /// Outcomes of exec commands this Keeper has finished, sent back until
-    /// the Coordinator stops asking for their ids.
-    #[serde(default)]
-    pub exec_results: Vec<ExecOutcome>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -201,69 +164,4 @@ pub struct HeartbeatResponse {
     /// heartbeat, like the assignment.
     #[serde(default)]
     pub volumes: Vec<String>,
-    /// Exec commands the Coordinator is waiting for this Machine to run.
-    /// Pending commands are repeated until their result arrives.
-    #[serde(default)]
-    pub exec_requests: Vec<ExecCommand>,
-}
-
-/// One command the Coordinator asks a Keeper to run inside an Instance.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ExecCommand {
-    pub id: u64,
-    pub service: String,
-    pub command: Vec<String>,
-}
-
-/// The outcome of one exec command, carried back in the heartbeat.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ExecOutcome {
-    pub id: u64,
-    pub service: String,
-    pub exit_code: i32,
-    pub stdout: String,
-    pub stderr: String,
-}
-
-fn spawn_exec(
-    request: ExecCommand,
-    shared: SharedKeeperState,
-    exec_notify: Arc<tokio::sync::Notify>,
-) {
-    tokio::spawn(async move {
-        let service = request.service.clone();
-        let command = request.command.clone();
-        let outcome =
-            match tokio::task::spawn_blocking(move || container::exec(&service, &command)).await {
-                Ok(Ok(output)) => ExecOutcome {
-                    id: request.id,
-                    service: request.service.clone(),
-                    exit_code: output.exit_code,
-                    stdout: output.stdout,
-                    stderr: output.stderr,
-                },
-                Ok(Err(e)) => ExecOutcome {
-                    id: request.id,
-                    service: request.service.clone(),
-                    exit_code: 1,
-                    stdout: String::new(),
-                    stderr: format!("{e:#}"),
-                },
-                Err(e) => ExecOutcome {
-                    id: request.id,
-                    service: request.service.clone(),
-                    exit_code: 1,
-                    stdout: String::new(),
-                    stderr: format!("exec task failed: {e}"),
-                },
-            };
-        {
-            let mut state = shared.lock().await;
-            state.in_flight_execs.remove(&request.id);
-            state.exec_results.insert(request.id, outcome);
-        }
-        // Wake the heartbeat loop so the result goes back promptly instead of
-        // waiting out the regular heartbeat interval.
-        exec_notify.notify_one();
-    });
 }
