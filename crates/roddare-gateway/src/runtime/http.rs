@@ -37,6 +37,7 @@ where
     });
     if let Err(e) = http1::Builder::new()
         .serve_connection(TokioIo::new(io), service)
+        .with_upgrades()
         .await
     {
         log!("HTTP connection ended: {e}");
@@ -90,11 +91,13 @@ async fn handle_request(
 }
 
 async fn proxy_http(
-    req: Request<Incoming>,
+    mut req: Request<Incoming>,
     route: &ResolvedHttpRoute,
     path: &str,
     state: &GatewayState,
 ) -> Response<GatewayBody> {
+    let wants_upgrade = is_upgrade_request(req.headers());
+    let client_upgrade = wants_upgrade.then(|| hyper::upgrade::on(&mut req));
     let (parts, body) = req.into_parts();
     let target = ServiceAddr::new(&route.service, route.port);
     let upstream_uri = match target.http_url(path).parse::<Uri>() {
@@ -119,9 +122,9 @@ async fn proxy_http(
             );
         }
     };
-    *upstream_req.headers_mut() = end_to_end_headers(&parts.headers);
+    *upstream_req.headers_mut() = end_to_end_headers(&parts.headers, wants_upgrade);
 
-    let upstream_response =
+    let mut upstream_response =
         match tokio::time::timeout(UPSTREAM_TIMEOUT, state.client().request(upstream_req)).await {
             Ok(Ok(resp)) => resp,
             Ok(Err(e)) => {
@@ -139,27 +142,61 @@ async fn proxy_http(
         };
     let status = upstream_response.status();
     let headers = upstream_response.headers().clone();
+    let is_upgrade_response = status == StatusCode::SWITCHING_PROTOCOLS;
+    let upstream_upgrade = is_upgrade_response.then(|| hyper::upgrade::on(&mut upstream_response));
     let body = timed_body(upstream_response.into_body(), UPSTREAM_BODY_IDLE_TIMEOUT);
     let mut response = match Response::builder().status(status).body(body) {
         Ok(response) => response,
         Err(_) => return text_response(StatusCode::INTERNAL_SERVER_ERROR, "response".into()),
     };
-    *response.headers_mut() = end_to_end_headers(&headers);
+    *response.headers_mut() = end_to_end_headers(&headers, is_upgrade_response);
+
+    if let (Some(client_upgrade), Some(upstream_upgrade)) = (client_upgrade, upstream_upgrade) {
+        tokio::spawn(tunnel_upgrade(client_upgrade, upstream_upgrade));
+    }
     response
+}
+
+async fn tunnel_upgrade(client: hyper::upgrade::OnUpgrade, upstream: hyper::upgrade::OnUpgrade) {
+    let (client, upstream) = match tokio::join!(client, upstream) {
+        (Ok(client), Ok(upstream)) => (client, upstream),
+        (Err(e), _) => {
+            log!("client upgrade failed: {e}");
+            return;
+        }
+        (_, Err(e)) => {
+            log!("upstream upgrade failed: {e}");
+            return;
+        }
+    };
+    let mut client = TokioIo::new(client);
+    let mut upstream = TokioIo::new(upstream);
+    if let Err(e) = tokio::io::copy_bidirectional(&mut client, &mut upstream).await {
+        log!("upgraded connection ended: {e}");
+    }
 }
 
 /// The headers to forward in either direction: everything but hop-by-hop
 /// headers and the original Content-Length, so Hyper frames the body from its
-/// size hint (Content-Length or chunked) as it streams.
-fn end_to_end_headers(headers: &HeaderMap) -> HeaderMap {
+/// size hint (Content-Length or chunked) as it streams. Connection and Upgrade
+/// are kept for protocol upgrades.
+fn end_to_end_headers(headers: &HeaderMap, keep_upgrade: bool) -> HeaderMap {
     let mut out = HeaderMap::new();
     for (name, value) in headers {
-        if is_hop_by_hop(name.as_str()) || name == header::CONTENT_LENGTH {
+        if name == header::CONTENT_LENGTH {
+            continue;
+        }
+        let is_upgrade_header = name == header::CONNECTION || name == header::UPGRADE;
+        if is_hop_by_hop(name.as_str()) && !(keep_upgrade && is_upgrade_header) {
             continue;
         }
         out.append(name.clone(), value.clone());
     }
     out
+}
+
+fn is_upgrade_request(headers: &HeaderMap) -> bool {
+    headers.contains_key(header::UPGRADE)
 }
 
 fn full_body(bytes: Bytes) -> GatewayBody {
@@ -294,9 +331,22 @@ mod tests {
         headers.insert(header::CONNECTION, HeaderValue::from_static("keep-alive"));
         headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("999"));
         headers.insert(header::HOST, HeaderValue::from_static("a.example.com"));
-        let out = end_to_end_headers(&headers);
+        let out = end_to_end_headers(&headers, false);
         assert!(!out.contains_key(header::CONNECTION));
         assert!(!out.contains_key(header::CONTENT_LENGTH));
         assert_eq!(out.get(header::HOST).unwrap(), "a.example.com");
+    }
+
+    #[test]
+    fn end_to_end_headers_keep_upgrade_headers_when_requested() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
+        headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+        headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
+        let out = end_to_end_headers(&headers, true);
+        assert_eq!(out.get(header::CONNECTION).unwrap(), "Upgrade");
+        assert_eq!(out.get(header::UPGRADE).unwrap(), "websocket");
+        assert!(!out.contains_key(header::CONTENT_LENGTH));
+        assert!(is_upgrade_request(&headers));
     }
 }

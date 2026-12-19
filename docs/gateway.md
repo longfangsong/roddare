@@ -41,6 +41,10 @@
   - `storage_dir` 默认 `/etc/roddare-gateway/certs`；ACME 账户和证书都存这里。
   - 证书在剩余有效期不足 1/3 时自动续期（90 天证书约 60 天后）。
 
+## HTTP 转发
+
+HTTP 路由流式转发请求和响应体（SSE 等不会被缓冲），并支持 WebSocket 等 `Connection: Upgrade` 协议升级；升级后的连接在客户端与后端之间双向透传。
+
 ## DNS provider
 
 ### Dynu（内置）
@@ -79,7 +83,6 @@ acme:
 ## 当前限制
 
 - TLS passthrough 不在本版本范围；HostSNI 路由都在网关终止 TLS。
-- 不支持 WebSocket 等需要协议升级（`Connection`/`Upgrade`）的协议：转发时会去掉 hop-by-hop 头，不做升级。
 - 没有高可用/多副本；网关是单 **Instance**。
 - 网关是 **Pinned Service**；换 Machine 需要在新 Machine 上创建 Volume 与 Service。
 - 配置里的 `dns_provider` 凭据暂用环境变量或 Volume 文件（Secret 尚未实现）。
