@@ -12,7 +12,8 @@ mod infra;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use domain::{
-    DeclaredFile, LabelConstraint, MachinePort, Mount, PortBind, PortProtocol, ServiceSpec,
+    DeclaredFile, EnvValue, LabelConstraint, MachinePort, Mount, PortBind, PortProtocol, SecretRef,
+    ServiceSpec,
 };
 use roddare_sdk::{COORDINATOR_PORT, Client as ApiClient};
 use std::collections::BTreeMap;
@@ -98,6 +99,11 @@ enum Cmd {
     Volume {
         #[command(subcommand)]
         cmd: VolumeCmd,
+    },
+    /// Manage Secrets: named sensitive values referenced by Services.
+    Secret {
+        #[command(subcommand)]
+        cmd: SecretCmd,
     },
     /// Manage Access keys: named credentials for operating the cluster from
     /// outside.
@@ -198,9 +204,14 @@ enum ServiceCmd {
         /// Image from a public registry.
         #[arg(long)]
         image: String,
-        /// Environment variable (K=V), repeatable.
+        /// Environment variable (K=V), repeatable. A value of `secret:NAME`
+        /// references a Secret instead of writing the value inline.
         #[arg(long = "env")]
         env: Vec<String>,
+        /// Environment variable whose value comes from a Secret, as NAME=SECRET.
+        /// Repeatable.
+        #[arg(long = "env-secret", visible_alias = "secret-env")]
+        env_secrets: Vec<String>,
         /// User to run the container as (uid, name, uid:gid or name:group);
         /// overrides the image's USER.
         #[arg(long)]
@@ -285,6 +296,51 @@ enum VolumeCmd {
 }
 
 #[derive(Subcommand)]
+enum SecretCmd {
+    /// Create or replace a Secret's value.
+    Set {
+        name: String,
+        /// Secret value; if omitted, read from stdin.
+        #[arg(value_name = "VALUE")]
+        value: Option<String>,
+        /// Secret value as an option instead of a positional argument.
+        #[arg(long = "value", value_name = "VALUE", conflicts_with = "value")]
+        value_option: Option<String>,
+    },
+    /// Create a new Secret; fails if it already exists.
+    Create {
+        name: String,
+        #[arg(value_name = "VALUE")]
+        value: Option<String>,
+        #[arg(long = "value", value_name = "VALUE", conflicts_with = "value")]
+        value_option: Option<String>,
+    },
+    /// Replace an existing Secret's value.
+    Update {
+        name: String,
+        #[arg(value_name = "VALUE")]
+        value: Option<String>,
+        #[arg(long = "value", value_name = "VALUE", conflicts_with = "value")]
+        value_option: Option<String>,
+    },
+    /// List Secrets by name and their referencing Services.
+    Ls {
+        /// Print the raw API response as JSON instead of a table.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show one Secret's name and referencing Services (never its value).
+    Show {
+        name: String,
+        /// Print the raw API response as JSON instead of a readable listing.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove a Secret.
+    Rm { name: String },
+}
+
+#[derive(Subcommand)]
 enum KeyCmd {
     /// Create a named Access key; prints the key once.
     Create { name: String },
@@ -357,6 +413,7 @@ async fn main() -> Result<()> {
                 name,
                 image,
                 env,
+                env_secrets,
                 user,
                 on,
                 constraints,
@@ -365,6 +422,10 @@ async fn main() -> Result<()> {
                 files,
                 command,
             } => {
+                let mut parsed_env = parse_env(&env)?;
+                for (key, secret) in parse_secret_env(&env_secrets)? {
+                    parsed_env.insert(key, secret);
+                }
                 let spec = ServiceSpec {
                     name,
                     image,
@@ -373,7 +434,7 @@ async fn main() -> Result<()> {
                     } else {
                         Some(command)
                     },
-                    env: parse_key_values(&env)?,
+                    env: parsed_env,
                     user,
                     on,
                     constraints: parse_constraints(&constraints)?,
@@ -398,6 +459,35 @@ async fn main() -> Result<()> {
             VolumeCmd::Create { name, on } => client::create_volume(&api, &name, &on).await,
             VolumeCmd::Ls { json } => client::list_volumes(&api, json).await,
             VolumeCmd::Rm { name } => client::remove_volume(&api, &name).await,
+        },
+        Cmd::Secret { cmd } => match cmd {
+            SecretCmd::Set {
+                name,
+                value,
+                value_option,
+            } => {
+                let value = read_secret_value(value, value_option)?;
+                client::set_secret(&api, &name, &value).await
+            }
+            SecretCmd::Create {
+                name,
+                value,
+                value_option,
+            } => {
+                let value = read_secret_value(value, value_option)?;
+                client::create_secret(&api, &name, &value).await
+            }
+            SecretCmd::Update {
+                name,
+                value,
+                value_option,
+            } => {
+                let value = read_secret_value(value, value_option)?;
+                client::update_secret(&api, &name, &value).await
+            }
+            SecretCmd::Ls { json } => client::list_secrets(&api, json).await,
+            SecretCmd::Show { name, json } => client::show_secret(&api, &name, json).await,
+            SecretCmd::Rm { name } => client::remove_secret(&api, &name).await,
         },
         Cmd::Key { cmd } => match cmd {
             KeyCmd::Create { name } => client::create_key(&api, &name).await,
@@ -716,7 +806,67 @@ fn normalize_url(addr: &str) -> String {
     }
 }
 
-/// Parse `k=v` items into a map. Used for `--label`, `--env`.
+/// Parse `--env` items: `K=V` is a literal value, `K=secret:NAME` references a
+/// Secret, and a JSON object value (`{"secret":"NAME"}`) also references one.
+fn parse_env(items: &[String]) -> Result<BTreeMap<String, EnvValue>> {
+    let mut map = BTreeMap::new();
+    for item in items {
+        let (k, v) = item
+            .split_once('=')
+            .with_context(|| format!("expected k=v, got {item:?}"))?;
+        if k.is_empty() {
+            bail!("key must not be empty in {item:?}");
+        }
+        let value = if let Some(secret) = v.strip_prefix("secret:") {
+            EnvValue::Secret(SecretRef {
+                secret: secret.to_string(),
+            })
+        } else if v.starts_with('{')
+            && let Ok(value) = serde_json::from_str::<EnvValue>(v)
+        {
+            value
+        } else {
+            EnvValue::Literal(v.to_string())
+        };
+        map.insert(k.to_string(), value);
+    }
+    Ok(map)
+}
+
+/// Parse `--env-secret` items: `NAME=SECRET`, yielding a Secret reference.
+fn parse_secret_env(items: &[String]) -> Result<BTreeMap<String, EnvValue>> {
+    let mut map = BTreeMap::new();
+    for item in items {
+        let (k, secret) = item
+            .split_once('=')
+            .with_context(|| format!("expected NAME=SECRET, got {item:?}"))?;
+        if k.is_empty() || secret.is_empty() {
+            bail!("expected NAME=SECRET, got {item:?}");
+        }
+        map.insert(
+            k.to_string(),
+            EnvValue::Secret(SecretRef {
+                secret: secret.to_string(),
+            }),
+        );
+    }
+    Ok(map)
+}
+
+/// Read a Secret value from the positional argument, `--value`, or stdin.
+fn read_secret_value(value: Option<String>, value_option: Option<String>) -> Result<String> {
+    if let Some(value) = value.or(value_option) {
+        return Ok(value);
+    }
+    use std::io::Read;
+    let mut input = String::new();
+    std::io::stdin()
+        .read_to_string(&mut input)
+        .context("reading Secret value from stdin")?;
+    Ok(input.trim_end_matches(['\r', '\n']).to_string())
+}
+
+/// Parse `k=v` items into a map. Used for `--label`.
 fn parse_key_values(items: &[String]) -> Result<BTreeMap<String, String>> {
     let mut map = BTreeMap::new();
     for item in items {

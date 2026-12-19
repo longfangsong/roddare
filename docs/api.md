@@ -135,7 +135,7 @@ Authorization: Bearer <access-key>
   "name": "web",
   "image": "nginx:latest",
   "command": ["nginx", "-g", "daemon off;"],
-  "env": { "A": "1" },
+  "env": { "A": "1", "DYNU_API_KEY": { "secret": "dynu-api-key" } },
   "user": "1000",
   "on": "m1",
   "constraints": [ { "key": "gpu", "value": "true" } ],
@@ -146,6 +146,8 @@ Authorization: Bearer <access-key>
 ```
 
 除 `name`、`image` 外都可省略。`ports[].protocol` 为 `tcp`（默认）或 `udp`；`ports[].bind` 为 `any`（默认）或 `loopback`。
+
+`env` 的值是普通字符串（字面量）或 `{ "secret": "名称" }`（引用一个 **Secret**）。引用在 Coordinator 下发给 Keeper 时解析为当前值；`service ls/show` 和 API 返回的仍是引用，不会出现 Secret 的值。引用不存在的 Secret 时，Service 保持等待并显示原因，直到 Secret 被创建。
 
 `files` 是 **Declared File**（PRD 0006）：内容内联写在声明里，随 **Desired state** 一起导出，以只读方式挂进 Instance 的绝对路径；内容变化即重启 Instance。每个文件上限 65536 字节；路径必须绝对、不以 `/` 结尾、不含 `.`/`..`，不得与自身、另一个 Declared File 或某个 Volume 的挂载路径重合或互为父子，也不得落在 roddare 自己挂载的 `/proc`、`/dev`、`/sys`、`/etc/hosts`、`/etc/resolv.conf` 上。Declared File 不会把 Service 固定到某台 Machine。
 
@@ -182,6 +184,46 @@ Authorization: Bearer <access-key>
 #### `DELETE /api/v1/volumes/{name}`
 
 成功返回 `204`；仍被 Service 挂载时返回 `409`。
+
+### Secrets
+
+**Secret** 是独立于 Service 声明的命名敏感值，只能写入/替换，任何端点都不返回它的值（只返回名称）。
+
+#### `GET /api/v1/secrets`
+
+返回 `SecretView[]`，按名称列出 Secret 及引用它的 Service：
+
+```json
+[ { "name": "dynu-api-key", "users": ["gateway"] } ]
+```
+
+没有 Service 引用时 `users` 省略。
+
+#### `GET /api/v1/secrets/{name}`
+
+返回一个 `SecretView`；不存在返回 `404`。
+
+#### `POST /api/v1/secrets`
+
+```json
+{ "name": "dynu-api-key", "value": "…" }
+```
+
+成功返回 `201` 和 `SecretView`；重名返回 `409`。
+
+#### `PUT /api/v1/secrets/{name}`
+
+```json
+{ "value": "新值" }
+```
+
+成功返回 `200` 和 `SecretView`（body 里的 `name` 可省略，若提供必须与路径一致）。替换值后，引用它的 Service 会在下一次心跳被 Keeper 重启。
+
+#### `DELETE /api/v1/secrets/{name}`
+
+成功返回 `204`；引用它的 Service 保持声明并等待，直到同名 Secret 再次创建。
+
+Secret 的值由 Coordinator 保存在 Desired state 文件中，以便下发给 Keeper；**导出 Desired state 时不带值**（只保留 Secret 名称/引用，重建集群时由 operator 重新提交值）。
 
 ### Access keys
 

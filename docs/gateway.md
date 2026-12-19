@@ -21,14 +21,16 @@
      storage_dir: /etc/roddare-gateway/certs
    ```
 
-3. 把网关声明为普通 Service；`--port` 必须和配置里的监听端口一致：
+3. 若配置里用 `api_key_env: DYNU_API_KEY`，先用 Secret 保存值；然后把网关声明为普通 Service；`--port` 必须和配置里的监听端口一致：
 
    ```sh
+   roddare secret set dynu-api-key <your-key>
    roddare service run gateway \
      --image ghcr.io/longfangsong/roddare-gateway:v0.0.1 \
      --port 80 --port 443 \
      --volume gateway-certs:/etc/roddare-gateway/certs \
-     --file /etc/roddare-gateway/config.yaml=./gateway.config.yaml
+     --file /etc/roddare-gateway/config.yaml=./gateway.config.yaml \
+     --env-secret DYNU_API_KEY=dynu-api-key
    ```
 
    **Declared File** 不能与 Volume 的挂载路径重合或互为父子，所以 Volume 挂在 `/etc/roddare-gateway/certs`，配置文件在 `/etc/roddare-gateway/config.yaml`，`storage_dir` 也显式设为 `/etc/roddare-gateway/certs`（它恰好也是默认值）。改 Volume 挂载路径时记得同步修改 `storage_dir`。
@@ -109,6 +111,6 @@ acme:
 - TLS passthrough 不在本版本范围；HostSNI 路由都在网关终止 TLS。
 - 没有高可用/多副本；网关是单 **Instance**。
 - 网关只有挂载 Volume 时才是 **Pinned Service**（ACME 账户与证书需要 `gateway-certs` Volume；不用 ACME、手动证书也放在 Volume 里时同样会固定）；换 Machine 需要在新 Machine 上创建 Volume 与 Service。只用 **Declared File** 且不挂 Volume 的网关不受此限制。
-- 配置里的 `dns_provider` 凭据暂用环境变量或 Volume 文件（Secret 尚未实现）。
+- `dns_provider` 凭据可以来自 Secret（通过 `api_key_env` 和 `--env-secret`）、普通环境变量，或 Volume 文件（`api_key_file`）。
 - 路由 Web UI 以后再做。
 - 网关监听器默认双栈（IPv6 不可用时回退为仅 IPv4），UDP 上游按目标地址族选择 socket；集群内部 Instance 网络与 `<service>.roddare` 的 A 记录仍为 IPv4。

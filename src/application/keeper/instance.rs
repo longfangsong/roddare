@@ -64,8 +64,20 @@ impl Keeper {
         let rootfs = &image.rootfs;
 
         // What the image declares is the base; the declaration overrides it.
+        // Secret references were resolved by the Coordinator before the
+        // heartbeat, so every value reaching the Keeper is a literal.
         let args = image.config.command(spec.command.as_deref());
-        let env = image.config.env_with(&spec.env);
+        let declared_env: BTreeMap<String, String> = spec
+            .env
+            .iter()
+            .map(|(key, value)| {
+                (
+                    key.clone(),
+                    value.as_literal().unwrap_or_default().to_string(),
+                )
+            })
+            .collect();
+        let env = image.config.env_with(&declared_env);
         let user = match spec.user.as_deref().or(image.config.user.as_deref()) {
             Some(user) => crate::infra::image::resolve_user(rootfs, user).with_context(|| {
                 format!("resolving the user of '{}/{}'", self.machine, spec.name)
