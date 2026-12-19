@@ -40,6 +40,18 @@ pub struct Secret {
     pub value: String,
 }
 
+/// A named group of Services and Volumes declared together and submitted as
+/// a whole. Membership is stored here so removing a Stack takes exactly what
+/// it declared with it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stack {
+    pub name: String,
+    #[serde(default)]
+    pub services: Vec<String>,
+    #[serde(default)]
+    pub volumes: Vec<String>,
+}
+
 /// A Service in the Desired state: its declaration plus where it is assigned.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Service {

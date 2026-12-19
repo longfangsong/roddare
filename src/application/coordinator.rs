@@ -35,9 +35,10 @@ use base64::Engine as _;
 use bytes::Bytes;
 use futures_util::StreamExt;
 use roddare_sdk::{
-    AccessKeyCreated, AccessKeyRequest, AccessKeyView, COORDINATOR_NAME, ErrorResponse,
-    ExecRequest, ExecResult, ExecStreamMessage, LabelsRequest, MachineView, SecretRequest,
-    SecretView, ServiceStateView, ServiceView, VolumeRequest, VolumeView,
+    AccessKeyCreated, AccessKeyRequest, AccessKeyView, COORDINATOR_NAME, DesiredStateExport,
+    ErrorResponse, ExecRequest, ExecResult, ExecStreamMessage, LabelsRequest, MachineView,
+    SecretRequest, SecretView, ServiceStateView, ServiceView, StackApplyResult, StackDiff,
+    StackSpec, StackView, VolumeRequest, VolumeView,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
@@ -642,6 +643,64 @@ impl CoordinatorAppService {
         self.save(&desired).await
     }
 
+    /// Every Stack as `stack ls` shows it.
+    pub async fn list_stacks(&self) -> Vec<StackView> {
+        let desired = self.desired.lock().await;
+        desired
+            .stacks
+            .keys()
+            .filter_map(|name| desired.stack_view(name))
+            .collect()
+    }
+
+    /// One Stack, or an error when it does not exist.
+    pub async fn get_stack(&self, name: String) -> Result<StackView> {
+        let desired = self.desired.lock().await;
+        desired
+            .stack_view(&name)
+            .ok_or_else(|| anyhow::anyhow!("stack '{name}' does not exist"))
+    }
+
+    /// Submit a Stack. A dry run applies it to a copy and returns only the
+    /// add/change/remove preview, without persisting anything.
+    pub async fn apply_stack(
+        &self,
+        name: String,
+        spec: StackSpec,
+        dry_run: bool,
+    ) -> Result<StackApplyOutcome> {
+        let mut desired = self.desired.lock().await;
+        if dry_run {
+            let mut preview = desired.clone();
+            let diff = preview
+                .apply_stack(&name, spec.services, spec.volumes)
+                .map_err(anyhow::Error::msg)?;
+            return Ok(StackApplyOutcome::Preview(diff));
+        }
+        let diff = desired
+            .apply_stack(&name, spec.services, spec.volumes)
+            .map_err(anyhow::Error::msg)?;
+        self.save(&desired).await?;
+        let stack = desired.stack_view(&name).expect("applied stack exists");
+        Ok(StackApplyOutcome::Applied(StackApplyResult { stack, diff }))
+    }
+
+    /// Remove a whole Stack: its Services and Volumes together.
+    pub async fn delete_stack(&self, name: String) -> Result<()> {
+        let mut desired = self.desired.lock().await;
+        desired.delete_stack(&name).map_err(anyhow::Error::msg)?;
+        self.save(&desired).await
+    }
+
+    /// The whole Desired state, or one Stack's slice of it, without Secret
+    /// values (ADR 0010).
+    pub async fn export_desired_state(&self, stack: Option<String>) -> Result<DesiredStateExport> {
+        let desired = self.desired.lock().await;
+        desired
+            .export_desired_state(stack.as_deref())
+            .map_err(anyhow::Error::msg)
+    }
+
     /// Everything `service ls` shows.
     pub async fn list_services(&self) -> Vec<ServiceView> {
         let desired = self.desired.lock().await;
@@ -723,6 +782,7 @@ impl CoordinatorAppService {
             mounts: spec.mounts.clone(),
             files: spec.files.clone(),
             machine: desired.services[name].machine.clone(),
+            stack: desired.stack_of_service(name).map(str::to_string),
             state,
             restarts,
         }
@@ -734,6 +794,7 @@ impl CoordinatorAppService {
             name: name.to_string(),
             machine: desired.volumes[name].machine.clone(),
             users: desired.volume_users(name),
+            stack: desired.stack_of_volume(name).map(str::to_string),
         }
     }
 
@@ -760,6 +821,12 @@ pub struct HeartbeatReply {
     /// The Volumes whose data lives on this Machine: their Keeper keeps a
     /// directory for each of them.
     pub volumes: Vec<String>,
+}
+
+/// What a Stack submission returns: a preview or the applied result.
+pub enum StackApplyOutcome {
+    Preview(StackDiff),
+    Applied(StackApplyResult),
 }
 
 // ---- HTTP layer -------------------------------------------------------------
@@ -790,6 +857,12 @@ pub fn router(coord: CoordinatorAppServiceRef) -> Router {
             "/api/v1/secrets/{name}",
             get(get_secret).put(update_secret).delete(delete_secret),
         )
+        .route("/api/v1/stacks", get(list_stacks))
+        .route(
+            "/api/v1/stacks/{name}",
+            get(get_stack).post(apply_stack).delete(delete_stack),
+        )
+        .route("/api/v1/desired-state", get(export_desired_state))
         .route("/api/v1/keys", get(list_keys).post(create_key))
         .route("/api/v1/keys/{name}", delete(revoke_key))
         .layer(middleware::from_fn_with_state(coord.clone(), require_auth))
@@ -1300,6 +1373,103 @@ async fn delete_secret(
     }
 }
 
+#[derive(Debug, serde::Deserialize)]
+struct DryRunQuery {
+    #[serde(default)]
+    dry_run: bool,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct ExportQuery {
+    #[serde(default)]
+    stack: Option<String>,
+}
+
+async fn list_stacks(State(c): State<CoordinatorAppServiceRef>) -> Json<Vec<StackView>> {
+    Json(c.list_stacks().await)
+}
+
+async fn get_stack(
+    State(c): State<CoordinatorAppServiceRef>,
+    Path(name): Path<String>,
+) -> Result<Json<StackView>, ApiError> {
+    match c.get_stack(name.clone()).await {
+        Ok(view) => Ok(Json(view)),
+        Err(e) if e.to_string().contains("does not exist") => Err(ApiError::not_found(format!(
+            "Stack '{name}' does not exist"
+        ))),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn parse_stack_body(body: &[u8]) -> Result<StackSpec, ApiError> {
+    if let Ok(spec) = serde_json::from_slice::<StackSpec>(body) {
+        return Ok(spec);
+    }
+    serde_yaml::from_slice::<StackSpec>(body)
+        .map_err(|e| ApiError::bad_request(format!("invalid Stack file: {e}")))
+}
+
+fn stack_error(e: anyhow::Error) -> ApiError {
+    let message = format!("{e:#}");
+    if message.contains("does not exist") {
+        ApiError::not_found(message)
+    } else if message.contains("already exists")
+        || message.contains("declared twice")
+        || message.contains("used by")
+        || message.contains("already a Machine port")
+    {
+        ApiError::new(StatusCode::CONFLICT, message)
+    } else {
+        ApiError::bad_request(message)
+    }
+}
+
+/// Submit or preview a Stack. The body is JSON or YAML; `?dry_run=true`
+/// returns what would be added, changed and removed without applying it.
+async fn apply_stack(
+    State(c): State<CoordinatorAppServiceRef>,
+    Path(name): Path<String>,
+    Query(query): Query<DryRunQuery>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let mut spec = parse_stack_body(&body)?;
+    if spec.name.is_empty() {
+        spec.name = name.clone();
+    }
+    if spec.name != name {
+        return Err(ApiError::bad_request(
+            "name in the Stack file does not match the path",
+        ));
+    }
+    let outcome = c
+        .apply_stack(name, spec, query.dry_run)
+        .await
+        .map_err(stack_error)?;
+    Ok(match outcome {
+        StackApplyOutcome::Preview(diff) => Json(diff).into_response(),
+        StackApplyOutcome::Applied(result) => Json(result).into_response(),
+    })
+}
+
+async fn delete_stack(
+    State(c): State<CoordinatorAppServiceRef>,
+    Path(name): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    c.delete_stack(name.clone()).await.map_err(stack_error)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn export_desired_state(
+    State(c): State<CoordinatorAppServiceRef>,
+    Query(query): Query<ExportQuery>,
+) -> Result<Json<DesiredStateExport>, ApiError> {
+    match c.export_desired_state(query.stack).await {
+        Ok(export) => Ok(Json(export)),
+        Err(e) => Err(stack_error(e)),
+    }
+}
+
 async fn list_keys(State(c): State<CoordinatorAppServiceRef>) -> Json<Vec<AccessKeyView>> {
     Json(c.list_access_keys().await)
 }
@@ -1564,6 +1734,30 @@ mod tests {
         assert_eq!(output, b"out");
         keeper.await.unwrap();
         server.abort();
+    }
+
+    #[test]
+    fn stack_body_parses_yaml_and_map_forms() {
+        let yaml = br#"
+name: app
+services:
+  web:
+    image: nginx:alpine
+    ports:
+      - port: 8080
+volumes:
+  data: m1
+"#;
+        let spec = parse_stack_body(yaml).unwrap();
+        assert_eq!(spec.name, "app");
+        assert_eq!(spec.services.len(), 1);
+        assert_eq!(spec.services[0].name, "web");
+        assert_eq!(spec.volumes[0].name, "data");
+        assert_eq!(spec.volumes[0].machine, "m1");
+
+        let json = br#"{"name":"app","services":[{"name":"api","image":"x"}]}"#;
+        let spec = parse_stack_body(json).unwrap();
+        assert_eq!(spec.services[0].name, "api");
     }
 
     #[tokio::test]

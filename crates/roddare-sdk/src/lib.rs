@@ -218,6 +218,280 @@ impl ServiceSpec {
     }
 }
 
+// ---- Stacks and Desired state ----------------------------------------------
+
+/// A named group of Services and Volumes submitted as a whole. A Stack file is
+/// this shape; Services may be written as a list or keyed by name, and Volumes
+/// as a list or keyed by name.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct StackSpec {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub services: Vec<ServiceSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volumes: Vec<VolumeRequest>,
+    /// Reserved for Tasks; empty until Tasks are implemented.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tasks: Vec<serde_json::Value>,
+}
+
+impl<'de> Deserialize<'de> for StackSpec {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        parse_stack_spec(value).map_err(serde::de::Error::custom)
+    }
+}
+
+fn parse_service_value(mut value: serde_json::Value) -> Result<ServiceSpec, String> {
+    if let Some(map) = value.as_object_mut() {
+        // An exported Service may carry its Stack membership; the declaration
+        // itself does not.
+        map.remove("stack");
+    }
+    serde_json::from_value(value).map_err(|e| format!("invalid Service declaration: {e}"))
+}
+
+fn parse_service_entry(name: &str, mut value: serde_json::Value) -> Result<ServiceSpec, String> {
+    let map = value
+        .as_object_mut()
+        .ok_or_else(|| format!("Service '{name}' must be an object"))?;
+    if !map
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|n| !n.is_empty())
+    {
+        map.insert(
+            "name".to_string(),
+            serde_json::Value::String(name.to_string()),
+        );
+    }
+    parse_service_value(value)
+}
+
+fn parse_volume_entry(name: &str, value: serde_json::Value) -> Result<VolumeRequest, String> {
+    let value = match value {
+        serde_json::Value::String(machine) => {
+            serde_json::json!({ "name": name, "machine": machine })
+        }
+        serde_json::Value::Object(mut map) => {
+            if !map
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|n| !n.is_empty())
+            {
+                map.insert(
+                    "name".to_string(),
+                    serde_json::Value::String(name.to_string()),
+                );
+            }
+            serde_json::Value::Object(map)
+        }
+        _ => {
+            return Err(format!(
+                "Volume '{name}' must be an object or a Machine name"
+            ));
+        }
+    };
+    serde_json::from_value(value).map_err(|e| format!("invalid Volume declaration: {e}"))
+}
+
+fn parse_stack_spec(value: serde_json::Value) -> Result<StackSpec, String> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| "Stack file must be an object".to_string())?;
+
+    // An exported desired-state document can be resubmitted per Stack: its
+    // Stacks section names the members, and the declarations live in the
+    // top-level Services and Volumes maps.
+    if let Some(stacks) = object.get("stacks").and_then(serde_json::Value::as_object) {
+        let name = object
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                if stacks.len() == 1 {
+                    stacks.keys().next().cloned()
+                } else {
+                    None
+                }
+            });
+        if let Some(name) = name
+            && let Some(stack) = stacks.get(&name).and_then(serde_json::Value::as_object)
+        {
+            let mut services = Vec::new();
+            if let Some(items) = stack.get("services").and_then(serde_json::Value::as_array) {
+                for item in items {
+                    if let Some(service_name) = item.as_str() {
+                        let value = object
+                            .get("services")
+                            .and_then(|s| s.get(service_name))
+                            .cloned()
+                            .ok_or_else(|| {
+                                format!("Service '{service_name}' is missing from export")
+                            })?;
+                        services.push(parse_service_value(value)?);
+                    } else {
+                        services.push(parse_service_value(item.clone())?);
+                    }
+                }
+            }
+            let mut volumes = Vec::new();
+            if let Some(items) = stack.get("volumes").and_then(serde_json::Value::as_array) {
+                for item in items {
+                    if let Some(volume_name) = item.as_str() {
+                        let value = object
+                            .get("volumes")
+                            .and_then(|v| v.get(volume_name))
+                            .cloned()
+                            .ok_or_else(|| {
+                                format!("Volume '{volume_name}' is missing from export")
+                            })?;
+                        volumes.push(parse_volume_entry(volume_name, value)?);
+                    } else {
+                        let volume_name = item
+                            .get("name")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("");
+                        volumes.push(parse_volume_entry(volume_name, item.clone())?);
+                    }
+                }
+            }
+            return Ok(StackSpec {
+                name,
+                services,
+                volumes,
+                tasks: Vec::new(),
+            });
+        }
+    }
+
+    let name = object
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_string();
+
+    let mut services = Vec::new();
+    match object.get("services") {
+        None | Some(serde_json::Value::Null) => {}
+        Some(serde_json::Value::Array(items)) => {
+            for item in items {
+                let service_name = item
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                services.push(parse_service_entry(service_name, item.clone())?);
+            }
+        }
+        Some(serde_json::Value::Object(map)) => {
+            for (service_name, value) in map {
+                services.push(parse_service_entry(service_name, value.clone())?);
+            }
+        }
+        Some(_) => return Err("Stack services must be a list or an object".to_string()),
+    }
+
+    let mut volumes = Vec::new();
+    match object.get("volumes") {
+        None | Some(serde_json::Value::Null) => {}
+        Some(serde_json::Value::Array(items)) => {
+            for item in items {
+                let volume_name = item
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                volumes.push(parse_volume_entry(volume_name, item.clone())?);
+            }
+        }
+        Some(serde_json::Value::Object(map)) => {
+            for (volume_name, value) in map {
+                volumes.push(parse_volume_entry(volume_name, value.clone())?);
+            }
+        }
+        Some(_) => return Err("Stack volumes must be a list or an object".to_string()),
+    }
+
+    let tasks = match object.get("tasks") {
+        Some(serde_json::Value::Array(items)) => items.clone(),
+        _ => Vec::new(),
+    };
+
+    Ok(StackSpec {
+        name,
+        services,
+        volumes,
+        tasks,
+    })
+}
+
+/// What a Stack submission would add, change or remove, by resource name.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StackDiff {
+    #[serde(default)]
+    pub add: Vec<String>,
+    #[serde(default)]
+    pub change: Vec<String>,
+    #[serde(default)]
+    pub remove: Vec<String>,
+}
+
+/// What `stack ls` shows for one Stack.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StackView {
+    pub name: String,
+    #[serde(default)]
+    pub services: Vec<String>,
+    #[serde(default)]
+    pub volumes: Vec<String>,
+}
+
+/// The result of applying a Stack: the resulting Stack and what changed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StackApplyResult {
+    #[serde(flatten)]
+    pub stack: StackView,
+    #[serde(flatten)]
+    pub diff: StackDiff,
+}
+
+/// A Service as written by the desired-state export: its declaration plus its
+/// Stack membership, if any.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExportedService {
+    #[serde(flatten)]
+    pub spec: ServiceSpec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stack: Option<String>,
+}
+
+/// A Volume as written by the desired-state export, including its Stack.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExportedVolume {
+    pub name: String,
+    pub machine: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stack: Option<String>,
+}
+
+/// The whole Desired state, or one Stack's slice of it, safe to commit:
+/// Secret values are omitted and only their names are listed (ADR 0010).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DesiredStateExport {
+    #[serde(default)]
+    pub services: BTreeMap<String, ExportedService>,
+    #[serde(default)]
+    pub volumes: BTreeMap<String, ExportedVolume>,
+    #[serde(default)]
+    pub secrets: Vec<String>,
+    #[serde(default)]
+    pub stacks: BTreeMap<String, StackView>,
+}
+
 // ---- Views and requests ----------------------------------------------------
 
 /// What `service ls` shows for one Service.
@@ -245,6 +519,9 @@ pub struct ServiceView {
     pub files: Vec<DeclaredFile>,
     /// The Machine this Service is assigned to.
     pub machine: Option<String>,
+    /// The Stack this Service belongs to, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stack: Option<String>,
     pub state: ServiceStateView,
     /// Restarts performed by the Keeper for the current Instance.
     pub restarts: u32,
@@ -268,6 +545,9 @@ pub struct VolumeView {
     pub machine: String,
     /// Names of the Services that mount it.
     pub users: Vec<String>,
+    /// The Stack this Volume belongs to, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stack: Option<String>,
 }
 
 /// A command to run once inside a running Service's Instance.
@@ -307,7 +587,7 @@ pub enum ExecStreamMessage {
 }
 
 /// A Volume to declare: its name and the Machine it lives on.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VolumeRequest {
     pub name: String,
     pub machine: String,
@@ -746,6 +1026,48 @@ impl Client {
         self.send(Method::DELETE, &format!("/api/v1/secrets/{name}"))
             .await?;
         Ok(())
+    }
+
+    // ---- Stacks and Desired state ----
+
+    pub async fn stack_list(&self) -> Result<Vec<StackView>, Error> {
+        self.get_json("/api/v1/stacks").await
+    }
+
+    pub async fn stack_get(&self, name: &str) -> Result<StackView, Error> {
+        self.get_json(&format!("/api/v1/stacks/{name}")).await
+    }
+
+    pub async fn stack_apply(
+        &self,
+        name: &str,
+        spec: &StackSpec,
+    ) -> Result<StackApplyResult, Error> {
+        self.send_json(Method::POST, &format!("/api/v1/stacks/{name}"), spec)
+            .await
+    }
+
+    pub async fn stack_preview(&self, name: &str, spec: &StackSpec) -> Result<StackDiff, Error> {
+        self.send_json(
+            Method::POST,
+            &format!("/api/v1/stacks/{name}?dry_run=true"),
+            spec,
+        )
+        .await
+    }
+
+    pub async fn stack_delete(&self, name: &str) -> Result<(), Error> {
+        self.send(Method::DELETE, &format!("/api/v1/stacks/{name}"))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn desired_state(&self, stack: Option<&str>) -> Result<DesiredStateExport, Error> {
+        let path = match stack {
+            Some(name) => format!("/api/v1/desired-state?stack={name}"),
+            None => "/api/v1/desired-state".to_string(),
+        };
+        self.get_json(&path).await
     }
 
     // ---- Access keys ----

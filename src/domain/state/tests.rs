@@ -49,6 +49,7 @@ fn sample_state() -> DesiredState {
         volumes: BTreeMap::new(),
         secrets: BTreeMap::new(),
         access_keys: BTreeMap::new(),
+        stacks: BTreeMap::new(),
     }
 }
 
@@ -135,6 +136,7 @@ fn state_with_machines(names: &[&str]) -> DesiredState {
         volumes: BTreeMap::new(),
         secrets: BTreeMap::new(),
         access_keys: BTreeMap::new(),
+        stacks: BTreeMap::new(),
         machines: names
             .iter()
             .map(|n| ((*n).to_string(), machine(n, &[])))
@@ -166,6 +168,7 @@ fn least_loaded_qualifying_machine_wins() {
         volumes: BTreeMap::new(),
         secrets: BTreeMap::new(),
         access_keys: BTreeMap::new(),
+        stacks: BTreeMap::new(),
         machines: [
             ("m1".to_string(), machine("m1", &[("gpu", "false")])),
             ("m2".to_string(), machine("m2", &[("gpu", "true")])),
@@ -1286,4 +1289,84 @@ fn secrets_have_unique_usable_names_and_round_trip_persistence() {
     assert!(state.update_secret("key", "v2".into()));
     assert!(!state.update_secret("nope", "v".into()));
     assert_eq!(state.secrets["key"].value, "v2");
+}
+
+#[test]
+fn stack_submit_replaces_only_its_members_and_preview_matches() {
+    let mut state = state_with_machines(&["m1"]);
+    state.create_service(spec("outside")).unwrap();
+    let volumes = vec![roddare_sdk::VolumeRequest {
+        name: "data".into(),
+        machine: "m1".into(),
+    }];
+    let mut web = spec("web");
+    web.mounts = vec![crate::domain::Mount {
+        volume: "data".into(),
+        path: "/data".into(),
+    }];
+    let diff = state
+        .apply_stack("app", vec![web.clone()], volumes.clone())
+        .unwrap();
+    assert_eq!(diff.add, vec!["data", "web"]);
+    assert!(state.services.contains_key("outside"));
+    assert_eq!(state.stack_of_service("web"), Some("app"));
+    assert_eq!(state.stack_of_volume("data"), Some("app"));
+    assert_eq!(state.services["web"].machine.as_deref(), Some("m1"));
+
+    // A preview of a changed Stack sees the change and removal, without applying.
+    let mut api = spec("api");
+    api.on = Some("m1".into());
+    let mut preview_state = state.clone();
+    let preview = preview_state
+        .apply_stack("app", vec![api.clone()], volumes)
+        .unwrap();
+    assert_eq!(preview.add, vec!["api"]);
+    assert_eq!(preview.change, Vec::<String>::new());
+    assert_eq!(preview.remove, vec!["web"]);
+    assert!(state.services.contains_key("web"));
+    assert!(!state.services.contains_key("api"));
+
+    state.apply_stack("app", vec![api], Vec::new()).unwrap();
+    assert!(!state.services.contains_key("web"));
+    assert!(state.services.contains_key("api"));
+    // The Volume that left the Stack is removed; the outside Service stays.
+    assert!(!state.volumes.contains_key("data"));
+    assert!(state.services.contains_key("outside"));
+}
+
+#[test]
+fn deleting_a_stack_removes_its_members_and_export_omits_secret_values() {
+    let mut state = state_with_machines(&["m1"]);
+    state
+        .create_secret("password".into(), "hunter2".into())
+        .unwrap();
+    let mut web = spec("web");
+    web.env.insert(
+        "PW".into(),
+        crate::domain::EnvValue::Secret(crate::domain::SecretRef {
+            secret: "password".into(),
+        }),
+    );
+    state
+        .apply_stack(
+            "app",
+            vec![web],
+            vec![roddare_sdk::VolumeRequest {
+                name: "data".into(),
+                machine: "m1".into(),
+            }],
+        )
+        .unwrap();
+    let export = state.export_desired_state(Some("app")).unwrap();
+    assert!(export.services.contains_key("web"));
+    assert_eq!(export.secrets, vec!["password"]);
+    let json = serde_json::to_string(&export).unwrap();
+    assert!(!json.contains("hunter2"));
+    assert!(json.contains("\"secret\":\"password\""));
+
+    state.delete_stack("app").unwrap();
+    assert!(state.services.is_empty());
+    assert!(state.volumes.is_empty());
+    assert!(state.stacks.is_empty());
+    assert!(state.secrets.contains_key("password"));
 }

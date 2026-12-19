@@ -28,7 +28,7 @@ pub mod state;
 pub use model::{
     AccessKeyRecord, DeclaredFile, DnsEntry, EnvValue, InstancePhase, InstanceReport,
     LabelConstraint, MachinePort, MachineRecord, Mount, PortBind, PortProtocol, RoutingPeer,
-    Secret, SecretRef, Service, ServiceSpec, Volume,
+    Secret, SecretRef, Service, ServiceSpec, Stack, Volume,
 };
 
 pub use state::{

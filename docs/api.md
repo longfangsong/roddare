@@ -249,6 +249,94 @@ Keeper 打开的长连接双向流：请求体和响应体都是按行分隔的 
 
 Secret 的值由 Coordinator 保存在 Desired state 文件中，以便下发给 Keeper；**导出 Desired state 时不带值**（只保留 Secret 名称/引用，重建集群时由 operator 重新提交值）。
 
+### Stacks
+
+**Stack** 是一组一起提交、一起删除的 **Service** 和 **Volume**，对应一个 Stack 文件。Stack 文件可以是 YAML 或 JSON：
+
+```yaml
+name: app
+services:
+  - name: web
+    image: nginx:alpine
+    ports:
+      - port: 8080
+  - name: api
+    image: example/api:latest
+    env:
+      DB_PASSWORD: { secret: db-password }
+volumes:
+  - name: data
+    machine: m1
+```
+
+`services` 也可以写成按名称索引的对象（键即 `name`），`volumes` 也可以写成 `{ "data": "m1" }` 或 `{ "data": { "machine": "m1" } }`。
+
+#### `GET /api/v1/stacks`
+
+返回 `StackView[]`：
+
+```json
+[ { "name": "app", "services": ["web", "api"], "volumes": ["data"] } ]
+```
+
+#### `GET /api/v1/stacks/{name}`
+
+返回一个 `StackView`；不存在返回 `404`。
+
+#### `POST /api/v1/stacks/{name}`
+
+请求体为 Stack 文件（JSON 或 YAML，`name` 必须与路径一致或省略）。提交会创建新的成员、更新变化的成员、删除文件里已不存在的成员；不属于该 Stack 的 Service 和 Volume 不受影响。Service/Volume 名称与 Stack 外的已有对象重名返回 `409`。
+
+成功返回 `200`：
+
+```json
+{
+  "name": "app",
+  "services": ["web", "api"],
+  "volumes": ["data"],
+  "add": ["web", "api", "data"],
+  "change": [],
+  "remove": []
+}
+```
+
+带 `?dry_run=true` 时只预览、不改变 Desired state，返回：
+
+```json
+{ "add": ["web"], "change": ["api"], "remove": ["old"] }
+```
+
+#### `DELETE /api/v1/stacks/{name}`
+
+删除整个 Stack 及其声明的 Service 和 Volume；成功返回 `204`。Stack 不存在返回 `404`；它的 Volume 仍被 Stack 外的 Service 使用时返回 `409`。
+
+### Desired state export
+
+#### `GET /api/v1/desired-state`
+
+返回当前 Desired state 的可提交副本（JSON），包含 Services（含 Declared Files、env 引用、mounts、ports 及所属 Stack）、Volumes、Secret 名称（不含值，见 ADR 0010）和 Stacks：
+
+```json
+{
+  "services": {
+    "web": {
+      "name": "web",
+      "image": "nginx:alpine",
+      "stack": "app"
+    }
+  },
+  "volumes": {
+    "data": { "name": "data", "machine": "m1", "stack": "app" }
+  },
+  "secrets": ["db-password"],
+  "stacks": {
+    "app": { "name": "app", "services": ["web"], "volumes": ["data"] }
+  }
+}
+```
+
+带 `?stack={name}` 时只导出该 Stack 的 Services、Volumes、它引用的 Secret 名称以及该 Stack 本身；Stack 不存在返回 `404`。
+
 ### Access keys
 
 #### `GET /api/v1/keys`

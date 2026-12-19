@@ -15,7 +15,7 @@ use domain::{
     DeclaredFile, EnvValue, LabelConstraint, MachinePort, Mount, PortBind, PortProtocol, SecretRef,
     ServiceSpec,
 };
-use roddare_sdk::{COORDINATOR_PORT, Client as ApiClient};
+use roddare_sdk::{COORDINATOR_PORT, Client as ApiClient, StackSpec};
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -84,6 +84,21 @@ enum Cmd {
         /// Custom label for this Machine (k=v), repeatable.
         #[arg(long = "label", short = 'l')]
         labels: Vec<String>,
+    },
+    /// Declare, inspect, export and remove Stacks: groups of Services and
+    /// Volumes submitted together.
+    Stack {
+        #[command(subcommand)]
+        cmd: StackCmd,
+    },
+    /// Export the Desired state (or one Stack) as a file safe to commit.
+    Export {
+        /// Export only this Stack and what it declares.
+        #[arg(long)]
+        stack: Option<String>,
+        /// Write to this file instead of standard output.
+        #[arg(short = 'o', long = "output", value_name = "FILE")]
+        output: Option<PathBuf>,
     },
     /// Declare and inspect Services.
     Service {
@@ -274,6 +289,54 @@ enum ServiceCmd {
 }
 
 #[derive(Subcommand)]
+enum StackCmd {
+    /// Submit a Stack file (YAML or JSON): create what is new, update what
+    /// changed and remove what is no longer in the file.
+    Apply {
+        /// Stack file to submit.
+        #[arg(
+            short = 'f',
+            long = "file",
+            value_name = "FILE",
+            conflicts_with = "path"
+        )]
+        file: Option<PathBuf>,
+        /// Stack file to submit (positional form of --file).
+        #[arg(value_name = "FILE")]
+        path: Option<PathBuf>,
+        /// Preview add/change/remove without applying the Stack.
+        #[arg(long, visible_alias = "preview")]
+        dry_run: bool,
+        /// Print the raw API response as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List Stacks and their members.
+    Ls {
+        /// Print the raw API response as JSON instead of a table.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Export one Stack (or the whole Desired state) as JSON.
+    Export {
+        /// Stack to export.
+        #[arg(value_name = "NAME", conflicts_with = "stack")]
+        name: Option<String>,
+        /// Stack to export, as an option.
+        #[arg(long = "stack", value_name = "NAME")]
+        stack: Option<String>,
+        /// Write to this file instead of standard output.
+        #[arg(short = 'o', long = "output", value_name = "FILE")]
+        output: Option<PathBuf>,
+    },
+    /// Remove a whole Stack and everything it declared.
+    Rm {
+        /// Unique Stack name.
+        name: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum MachineCmd {
     /// List Machines.
     Ls {
@@ -421,6 +484,31 @@ async fn main() -> Result<()> {
                 res = keeper => res,
                 _ = shutdown_signal() => Ok(()),
             }
+        }
+        Cmd::Stack { cmd } => match cmd {
+            StackCmd::Apply {
+                file,
+                path,
+                dry_run,
+                json,
+            } => {
+                let path = file.or(path).context("stack apply needs a Stack file")?;
+                let spec = read_stack_file(&path)?;
+                client::apply_stack(&api, spec, dry_run, json).await
+            }
+            StackCmd::Ls { json } => client::list_stacks(&api, json).await,
+            StackCmd::Export {
+                name,
+                stack,
+                output,
+            } => {
+                let stack = name.or(stack);
+                client::export_desired_state(&api, stack.as_deref(), output.as_deref()).await
+            }
+            StackCmd::Rm { name } => client::remove_stack(&api, &name).await,
+        },
+        Cmd::Export { stack, output } => {
+            client::export_desired_state(&api, stack.as_deref(), output.as_deref()).await
         }
         Cmd::Service { cmd } => match cmd {
             ServiceCmd::Run {
@@ -833,6 +921,33 @@ fn normalize_url(addr: &str) -> String {
     } else {
         format!("http://{addr}")
     }
+}
+
+/// Read and parse a Stack file (YAML or JSON). A file without a `name` takes
+/// its file stem, so a Stack can be named by its filename alone.
+fn read_stack_file(path: &Path) -> Result<StackSpec> {
+    let text = if path == Path::new("-") {
+        use std::io::Read;
+        let mut text = String::new();
+        std::io::stdin()
+            .read_to_string(&mut text)
+            .context("reading Stack file from stdin")?;
+        text
+    } else {
+        std::fs::read_to_string(path)
+            .with_context(|| format!("reading Stack file {}", path.display()))?
+    };
+    let mut spec: StackSpec = serde_yaml::from_str(&text)
+        .with_context(|| format!("parsing Stack file {}", path.display()))?;
+    if spec.name.trim().is_empty()
+        && let Some(stem) = path.file_stem().and_then(|name| name.to_str())
+    {
+        spec.name = stem.to_string();
+    }
+    if spec.name.trim().is_empty() {
+        bail!("Stack file must declare a name");
+    }
+    Ok(spec)
 }
 
 /// Parse `--env` items: `K=V` is a literal value, `K=secret:NAME` references a

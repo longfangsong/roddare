@@ -1,13 +1,14 @@
 //! The command line's side of the HTTP/JSON API: thin presentation over the
 //! public `roddare-sdk` client.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use roddare_sdk::{
-    AccessKeyView, Client, Error, ExecStreamKind, MachineView, SecretView, ServiceSpec,
-    ServiceStateView, ServiceView, VolumeView,
+    AccessKeyView, Client, DesiredStateExport, Error, ExecStreamKind, MachineView, SecretView,
+    ServiceSpec, ServiceStateView, ServiceView, StackDiff, StackSpec, StackView, VolumeView,
 };
 use std::collections::BTreeMap;
 use std::io::Write;
+use std::path::Path;
 
 /// `service run` on an existing name updates that Service. The create endpoint
 /// rejects duplicates (story 19), so the client checks first.
@@ -430,6 +431,103 @@ pub async fn list_keys(client: &Client, json: bool) -> Result<()> {
 pub async fn revoke_key(client: &Client, name: &str) -> Result<()> {
     client.key_revoke(name).await?;
     println!("Access key '{name}' revoked");
+    Ok(())
+}
+
+pub async fn apply_stack(
+    client: &Client,
+    spec: StackSpec,
+    dry_run: bool,
+    json: bool,
+) -> Result<()> {
+    let name = spec.name.clone();
+    if dry_run {
+        let diff = client.stack_preview(&name, &spec).await?;
+        if json {
+            println!("{}", serde_json::to_string_pretty(&diff)?);
+        } else {
+            println!("stack '{name}' dry run");
+            print_stack_diff(&diff);
+        }
+    } else {
+        let result = client.stack_apply(&name, &spec).await?;
+        if json {
+            println!("{}", serde_json::to_string_pretty(&result)?);
+        } else {
+            println!("stack '{}' applied", result.stack.name);
+            print_stack_diff(&result.diff);
+        }
+    }
+    Ok(())
+}
+
+fn print_stack_diff(diff: &StackDiff) {
+    let mut printed = false;
+    for (label, names) in [
+        ("add", &diff.add),
+        ("change", &diff.change),
+        ("remove", &diff.remove),
+    ] {
+        if !names.is_empty() {
+            println!("  {label}: {}", names.join(", "));
+            printed = true;
+        }
+    }
+    if !printed {
+        println!("  no changes");
+    }
+}
+
+pub async fn list_stacks(client: &Client, json: bool) -> Result<()> {
+    let views: Vec<StackView> = client.stack_list().await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&views)?);
+        return Ok(());
+    }
+    let header = ["NAME", "SERVICES", "VOLUMES"];
+    let rows: Vec<Vec<String>> = views
+        .iter()
+        .map(|v| {
+            vec![
+                v.name.clone(),
+                if v.services.is_empty() {
+                    "-".into()
+                } else {
+                    v.services.join(",")
+                },
+                if v.volumes.is_empty() {
+                    "-".into()
+                } else {
+                    v.volumes.join(",")
+                },
+            ]
+        })
+        .collect();
+    print_table(&header, &rows);
+    Ok(())
+}
+
+pub async fn remove_stack(client: &Client, name: &str) -> Result<()> {
+    client.stack_delete(name).await?;
+    println!("stack '{name}' removed");
+    Ok(())
+}
+
+pub async fn export_desired_state(
+    client: &Client,
+    stack: Option<&str>,
+    output: Option<&Path>,
+) -> Result<()> {
+    let export: DesiredStateExport = client.desired_state(stack).await?;
+    let json = serde_json::to_string_pretty(&export)?;
+    match output {
+        Some(path) => {
+            std::fs::write(path, format!("{json}\n"))
+                .with_context(|| format!("writing {}", path.display()))?;
+            println!("exported to {}", path.display());
+        }
+        None => println!("{json}"),
+    }
     Ok(())
 }
 

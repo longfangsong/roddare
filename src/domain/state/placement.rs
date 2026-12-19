@@ -19,6 +19,17 @@ fn valid_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
+/// Reject a Stack name the cluster cannot use: it appears in URL paths and
+/// exported files.
+pub fn validate_stack_name(name: &str) -> Result<(), String> {
+    if valid_name(name) {
+        return Ok(());
+    }
+    Err(format!(
+        "invalid stack name {name:?}: must match [a-zA-Z0-9][a-zA-Z0-9_-]*"
+    ))
+}
+
 /// Reject a Volume name the cluster cannot use: it is a directory name under
 /// the Machine's volume store.
 pub fn validate_volume_name(name: &str) -> Result<(), String> {

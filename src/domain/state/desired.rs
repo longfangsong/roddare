@@ -5,12 +5,15 @@
 
 use super::placement::{
     machine_satisfies, missing_secret, pinned_machine, port_conflict_on, validate_secret_name,
-    validate_spec, validate_volume_name,
+    validate_spec, validate_stack_name, validate_volume_name,
 };
 use crate::domain::{
-    AccessKeyRecord, EnvValue, MachineRecord, Secret, Service, ServiceSpec, Volume,
+    AccessKeyRecord, EnvValue, MachineRecord, Secret, Service, ServiceSpec, Stack, Volume,
 };
 use anyhow::{Context, Result};
+use roddare_sdk::{
+    DesiredStateExport, ExportedService, ExportedVolume, StackDiff, StackView, VolumeRequest,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -60,6 +63,9 @@ pub struct DesiredState {
     /// Access keys: name and the SHA-256 hash of the secret (PRD 0003).
     #[serde(default)]
     pub access_keys: BTreeMap<String, AccessKeyRecord>,
+    /// Stacks: named groups of Services and Volumes submitted together.
+    #[serde(default)]
+    pub stacks: BTreeMap<String, Stack>,
 }
 
 impl DesiredState {
@@ -210,7 +216,13 @@ impl DesiredState {
     /// by its Keeper at the next heartbeat, when it stops being assigned. Its
     /// Volumes are untouched (story 40).
     pub fn delete_service(&mut self, name: &str) -> bool {
-        self.services.remove(name).is_some()
+        let existed = self.services.remove(name).is_some();
+        if existed {
+            for stack in self.stacks.values_mut() {
+                stack.services.retain(|service| service != name);
+            }
+        }
+        existed
     }
 
     /// Declare a Volume on a Machine (story 38). The Machine need not have
@@ -240,6 +252,9 @@ impl DesiredState {
             ));
         }
         self.volumes.remove(name);
+        for stack in self.stacks.values_mut() {
+            stack.volumes.retain(|volume| volume != name);
+        }
         Ok(())
     }
 
@@ -384,6 +399,271 @@ impl DesiredState {
         self.services
             .values()
             .filter(move |s| s.machine.as_deref() == Some(machine))
+    }
+
+    /// The Stack a Service belongs to, if any.
+    pub fn stack_of_service(&self, service: &str) -> Option<&str> {
+        self.stacks
+            .values()
+            .find(|stack| stack.services.iter().any(|name| name == service))
+            .map(|stack| stack.name.as_str())
+    }
+
+    /// The Stack a Volume belongs to, if any.
+    pub fn stack_of_volume(&self, volume: &str) -> Option<&str> {
+        self.stacks
+            .values()
+            .find(|stack| stack.volumes.iter().any(|name| name == volume))
+            .map(|stack| stack.name.as_str())
+    }
+
+    /// One Stack as the API shows it.
+    pub fn stack_view(&self, name: &str) -> Option<StackView> {
+        let stack = self.stacks.get(name)?;
+        Some(StackView {
+            name: stack.name.clone(),
+            services: stack.services.clone(),
+            volumes: stack.volumes.clone(),
+        })
+    }
+
+    /// Replace one Stack's members: create what is new, update what changed and
+    /// remove what is no longer in the file. Everything outside the Stack is
+    /// untouched. The whole change is applied atomically.
+    pub fn apply_stack(
+        &mut self,
+        name: &str,
+        services: Vec<ServiceSpec>,
+        volumes: Vec<VolumeRequest>,
+    ) -> Result<StackDiff, String> {
+        validate_stack_name(name)?;
+
+        let mut service_map: BTreeMap<String, ServiceSpec> = BTreeMap::new();
+        for spec in services {
+            let service_name = spec.name.clone();
+            if service_map.insert(service_name.clone(), spec).is_some() {
+                return Err(format!(
+                    "service '{service_name}' is declared twice in stack '{name}'"
+                ));
+            }
+        }
+        let mut volume_map: BTreeMap<String, VolumeRequest> = BTreeMap::new();
+        for volume in volumes {
+            validate_volume_name(&volume.name)?;
+            if volume.machine.trim().is_empty() {
+                return Err(format!("Volume '{}' needs a Machine", volume.name));
+            }
+            let volume_name = volume.name.clone();
+            if volume_map.insert(volume_name.clone(), volume).is_some() {
+                return Err(format!(
+                    "volume '{volume_name}' is declared twice in stack '{name}'"
+                ));
+            }
+        }
+
+        let existing = self.stacks.get(name).cloned().unwrap_or_else(|| Stack {
+            name: name.to_string(),
+            services: Vec::new(),
+            volumes: Vec::new(),
+        });
+
+        let mut add = BTreeSet::new();
+        let mut change = BTreeSet::new();
+        let mut remove = BTreeSet::new();
+
+        for (service_name, spec) in &service_map {
+            if let Some(current) = self.services.get(service_name) {
+                if !existing.services.iter().any(|n| n == service_name) {
+                    return Err(format!(
+                        "service '{service_name}' already exists outside stack '{name}'"
+                    ));
+                }
+                if current.spec != *spec {
+                    change.insert(service_name.clone());
+                }
+            } else {
+                add.insert(service_name.clone());
+            }
+        }
+        for old in &existing.services {
+            if !service_map.contains_key(old) && self.services.contains_key(old) {
+                remove.insert(old.clone());
+            }
+        }
+
+        for (volume_name, volume) in &volume_map {
+            if let Some(current) = self.volumes.get(volume_name) {
+                if !existing.volumes.iter().any(|n| n == volume_name) {
+                    return Err(format!(
+                        "volume '{volume_name}' already exists outside stack '{name}'"
+                    ));
+                }
+                if current.machine != volume.machine {
+                    change.insert(volume_name.clone());
+                }
+            } else {
+                add.insert(volume_name.clone());
+            }
+        }
+        for old in &existing.volumes {
+            if !volume_map.contains_key(old) && self.volumes.contains_key(old) {
+                remove.insert(old.clone());
+            }
+        }
+
+        let mut working = self.clone();
+        // Remove Services that left the file first, so their ports and Volume
+        // references are free before new declarations are applied.
+        for old in &existing.services {
+            if !service_map.contains_key(old) {
+                working.delete_service(old);
+            }
+        }
+        // Volumes exist before the Services that mount them.
+        for (volume_name, volume) in &volume_map {
+            if let Some(current) = working.volumes.get_mut(volume_name) {
+                current.machine = volume.machine.clone();
+            } else {
+                working.create_volume(volume_name.clone(), volume.machine.clone())?;
+            }
+        }
+        for (service_name, spec) in &service_map {
+            if working.services.contains_key(service_name) {
+                working.update_service(service_name, spec.clone())?;
+            } else {
+                working.create_service(spec.clone())?;
+            }
+        }
+        // Volumes are removed after the Services that mounted them.
+        for old in &existing.volumes {
+            if !volume_map.contains_key(old) {
+                working.delete_volume(old)?;
+            }
+        }
+        working.stacks.insert(
+            name.to_string(),
+            Stack {
+                name: name.to_string(),
+                services: service_map.keys().cloned().collect(),
+                volumes: volume_map.keys().cloned().collect(),
+            },
+        );
+        super::place_unassigned_services(&mut working);
+        *self = working;
+        Ok(StackDiff {
+            add: add.into_iter().collect(),
+            change: change.into_iter().collect(),
+            remove: remove.into_iter().collect(),
+        })
+    }
+
+    /// Remove a whole Stack: its Services first, then its Volumes.
+    pub fn delete_stack(&mut self, name: &str) -> Result<(), String> {
+        let Some(stack) = self.stacks.get(name).cloned() else {
+            return Err(format!("stack '{name}' does not exist"));
+        };
+        let mut working = self.clone();
+        for service in &stack.services {
+            working.delete_service(service);
+        }
+        for volume in &stack.volumes {
+            if working.volumes.contains_key(volume) {
+                working.delete_volume(volume)?;
+            }
+        }
+        working.stacks.remove(name);
+        *self = working;
+        Ok(())
+    }
+
+    /// The whole Desired state, or one Stack's slice of it, ready to export:
+    /// Secret values are omitted and only their names are listed (ADR 0010).
+    pub fn export_desired_state(&self, stack: Option<&str>) -> Result<DesiredStateExport, String> {
+        if let Some(name) = stack
+            && !self.stacks.contains_key(name)
+        {
+            return Err(format!("stack '{name}' does not exist"));
+        }
+
+        let included_stacks: Vec<&Stack> = match stack {
+            Some(name) => vec![&self.stacks[name]],
+            None => self.stacks.values().collect(),
+        };
+        let member_services: BTreeSet<&str> = if stack.is_some() {
+            included_stacks
+                .iter()
+                .flat_map(|s| s.services.iter().map(String::as_str))
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+        let member_volumes: BTreeSet<&str> = if stack.is_some() {
+            included_stacks
+                .iter()
+                .flat_map(|s| s.volumes.iter().map(String::as_str))
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+
+        let mut services = BTreeMap::new();
+        let mut referenced_secrets = BTreeSet::new();
+        for (name, service) in &self.services {
+            if stack.is_some() && !member_services.contains(name.as_str()) {
+                continue;
+            }
+            for value in service.spec.env.values() {
+                if let EnvValue::Secret(reference) = value {
+                    referenced_secrets.insert(reference.secret.clone());
+                }
+            }
+            services.insert(
+                name.clone(),
+                ExportedService {
+                    spec: service.spec.clone(),
+                    stack: self.stack_of_service(name).map(str::to_string),
+                },
+            );
+        }
+
+        let mut volumes = BTreeMap::new();
+        for (name, volume) in &self.volumes {
+            if stack.is_some() && !member_volumes.contains(name.as_str()) {
+                continue;
+            }
+            volumes.insert(
+                name.clone(),
+                ExportedVolume {
+                    name: volume.name.clone(),
+                    machine: volume.machine.clone(),
+                    stack: self.stack_of_volume(name).map(str::to_string),
+                },
+            );
+        }
+
+        let secrets = match stack {
+            Some(_) => referenced_secrets
+                .into_iter()
+                .filter(|name| self.secrets.contains_key(name))
+                .collect(),
+            None => self.secrets.keys().cloned().collect(),
+        };
+        let stacks = included_stacks
+            .iter()
+            .map(|stack| {
+                (
+                    stack.name.clone(),
+                    self.stack_view(&stack.name).expect("stack exists"),
+                )
+            })
+            .collect();
+
+        Ok(DesiredStateExport {
+            services,
+            volumes,
+            secrets,
+            stacks,
+        })
     }
 }
 
