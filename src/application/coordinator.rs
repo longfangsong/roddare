@@ -36,8 +36,8 @@ use bytes::Bytes;
 use futures_util::StreamExt;
 use roddare_sdk::{
     AccessKeyCreated, AccessKeyRequest, AccessKeyView, COORDINATOR_NAME, ErrorResponse,
-    ExecRequest, ExecResult, ExecStreamMessage, LabelsRequest, MachineView, ServiceStateView,
-    ServiceView, VolumeRequest, VolumeView,
+    ExecRequest, ExecResult, ExecStreamMessage, LabelsRequest, MachineView, SecretRequest,
+    SecretView, ServiceStateView, ServiceView, VolumeRequest, VolumeView,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
@@ -589,6 +589,59 @@ impl CoordinatorAppService {
             .collect()
     }
 
+    /// Every Secret by name, never its value.
+    pub async fn list_secrets(&self) -> Vec<SecretView> {
+        let desired = self.desired.lock().await;
+        desired
+            .secrets
+            .keys()
+            .map(|name| self.secret_view(name, &desired))
+            .collect()
+    }
+
+    /// One Secret's metadata, never its value.
+    pub async fn get_secret(&self, name: String) -> Result<SecretView> {
+        let desired = self.desired.lock().await;
+        if !desired.secrets.contains_key(&name) {
+            return Err(anyhow::anyhow!("secret '{name}' does not exist"));
+        }
+        Ok(self.secret_view(&name, &desired))
+    }
+
+    /// Create a Secret. A duplicate name is rejected; creating a missing Secret
+    /// may make waiting Services placeable.
+    pub async fn create_secret(&self, name: String, value: String) -> Result<SecretView> {
+        let mut desired = self.desired.lock().await;
+        desired
+            .create_secret(name.clone(), value)
+            .map_err(anyhow::Error::msg)?;
+        domain::place_unassigned_services(&mut desired);
+        self.save(&desired).await?;
+        Ok(self.secret_view(&name, &desired))
+    }
+
+    /// Replace a Secret's value. Referencing Services are restarted by their
+    /// Keepers because their resolved spec changes on the next heartbeat.
+    pub async fn update_secret(&self, name: String, value: String) -> Result<SecretView> {
+        let mut desired = self.desired.lock().await;
+        if !desired.update_secret(&name, value) {
+            return Err(anyhow::anyhow!("secret '{name}' does not exist"));
+        }
+        self.save(&desired).await?;
+        Ok(self.secret_view(&name, &desired))
+    }
+
+    /// Remove a Secret. Services that referenced it wait until it is created
+    /// again.
+    pub async fn delete_secret(&self, name: String) -> Result<()> {
+        let mut desired = self.desired.lock().await;
+        if !desired.delete_secret(&name) {
+            return Err(anyhow::anyhow!("secret '{name}' does not exist"));
+        }
+        domain::place_unassigned_services(&mut desired);
+        self.save(&desired).await
+    }
+
     /// Everything `service ls` shows.
     pub async fn list_services(&self) -> Vec<ServiceView> {
         let desired = self.desired.lock().await;
@@ -683,6 +736,15 @@ impl CoordinatorAppService {
             users: desired.volume_users(name),
         }
     }
+
+    /// Project one Secret into what `secret ls` shows: its name and users, never
+    /// its value.
+    fn secret_view(&self, name: &str, desired: &DesiredState) -> SecretView {
+        SecretView {
+            name: name.to_string(),
+            users: desired.secret_users(name),
+        }
+    }
 }
 
 // ---- Coordinator wire shapes ------------------------------------------------
@@ -723,6 +785,11 @@ pub fn router(coord: CoordinatorAppServiceRef) -> Router {
         )
         .route("/api/v1/volumes", get(list_volumes).post(create_volume))
         .route("/api/v1/volumes/{name}", delete(delete_volume))
+        .route("/api/v1/secrets", get(list_secrets).post(create_secret))
+        .route(
+            "/api/v1/secrets/{name}",
+            get(get_secret).put(update_secret).delete(delete_secret),
+        )
         .route("/api/v1/keys", get(list_keys).post(create_key))
         .route("/api/v1/keys/{name}", delete(revoke_key))
         .layer(middleware::from_fn_with_state(coord.clone(), require_auth))
@@ -1161,6 +1228,74 @@ async fn delete_volume(
         Err(e) if e.to_string().contains("is used by") => {
             Err(ApiError::new(StatusCode::CONFLICT, format!("{e:#}")))
         }
+        Err(e) => Err(e.into()),
+    }
+}
+
+async fn list_secrets(State(c): State<CoordinatorAppServiceRef>) -> Json<Vec<SecretView>> {
+    Json(c.list_secrets().await)
+}
+
+async fn get_secret(
+    State(c): State<CoordinatorAppServiceRef>,
+    Path(name): Path<String>,
+) -> Result<Json<SecretView>, ApiError> {
+    match c.get_secret(name.clone()).await {
+        Ok(view) => Ok(Json(view)),
+        Err(e) if e.to_string().contains("does not exist") => Err(ApiError::not_found(format!(
+            "Secret '{name}' does not exist"
+        ))),
+        Err(e) => Err(e.into()),
+    }
+}
+
+async fn create_secret(
+    State(c): State<CoordinatorAppServiceRef>,
+    Json(req): Json<SecretRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    if req.name.trim().is_empty() {
+        return Err(ApiError::bad_request("secret name must not be empty"));
+    }
+    match c.create_secret(req.name, req.value).await {
+        Ok(view) => Ok((StatusCode::CREATED, Json(view))),
+        Err(e) if e.to_string().contains("already exists") => {
+            Err(ApiError::new(StatusCode::CONFLICT, format!("{e:#}")))
+        }
+        Err(e) if e.to_string().contains("invalid secret name") => {
+            Err(ApiError::bad_request(format!("{e:#}")))
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+async fn update_secret(
+    State(c): State<CoordinatorAppServiceRef>,
+    Path(name): Path<String>,
+    Json(req): Json<SecretRequest>,
+) -> Result<Json<SecretView>, ApiError> {
+    if !req.name.is_empty() && req.name != name {
+        return Err(ApiError::bad_request(
+            "name in the body does not match the path",
+        ));
+    }
+    match c.update_secret(name.clone(), req.value).await {
+        Ok(view) => Ok(Json(view)),
+        Err(e) if e.to_string().contains("does not exist") => Err(ApiError::not_found(format!(
+            "Secret '{name}' does not exist"
+        ))),
+        Err(e) => Err(e.into()),
+    }
+}
+
+async fn delete_secret(
+    State(c): State<CoordinatorAppServiceRef>,
+    Path(name): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    match c.delete_secret(name.clone()).await {
+        Ok(()) => Ok(StatusCode::NO_CONTENT),
+        Err(e) if e.to_string().contains("does not exist") => Err(ApiError::not_found(format!(
+            "Secret '{name}' does not exist"
+        ))),
         Err(e) => Err(e.into()),
     }
 }

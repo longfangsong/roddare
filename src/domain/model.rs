@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub use roddare_sdk::{
-    DeclaredFile, LabelConstraint, MachinePort, Mount, PortBind, PortProtocol, ServiceSpec,
+    DeclaredFile, EnvValue, LabelConstraint, MachinePort, Mount, PortBind, PortProtocol, SecretRef,
+    ServiceSpec,
 };
 
 /// An Access key as stored in the Desired state: its name and the SHA-256 hash
@@ -28,6 +29,15 @@ pub struct Volume {
     pub name: String,
     /// The Machine whose disk holds the data.
     pub machine: String,
+}
+
+/// A sensitive value managed apart from Service declarations and referenced by
+/// name. The value is stored by the Coordinator so it can reach Keepers, but is
+/// never returned by an API endpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Secret {
+    pub name: String,
+    pub value: String,
 }
 
 /// A Service in the Desired state: its declaration plus where it is assigned.

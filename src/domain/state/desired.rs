@@ -4,9 +4,12 @@
 //! state too live in [`super`].
 
 use super::placement::{
-    machine_satisfies, pinned_machine, port_conflict_on, validate_spec, validate_volume_name,
+    machine_satisfies, missing_secret, pinned_machine, port_conflict_on, validate_secret_name,
+    validate_spec, validate_volume_name,
 };
-use crate::domain::{AccessKeyRecord, MachineRecord, Service, ServiceSpec, Volume};
+use crate::domain::{
+    AccessKeyRecord, EnvValue, MachineRecord, Secret, Service, ServiceSpec, Volume,
+};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -49,6 +52,11 @@ pub struct DesiredState {
     /// Service mounting one is what makes it a Pinned Service.
     #[serde(default)]
     pub volumes: BTreeMap<String, Volume>,
+    /// Secrets: named values referenced from Service declarations. The value is
+    /// kept by the Coordinator so Keepers can receive it, but is never returned
+    /// by the API.
+    #[serde(default)]
+    pub secrets: BTreeMap<String, Secret>,
     /// Access keys: name and the SHA-256 hash of the secret (PRD 0003).
     #[serde(default)]
     pub access_keys: BTreeMap<String, AccessKeyRecord>,
@@ -180,11 +188,14 @@ impl DesiredState {
         }
         // The current assignment survives only if the Machine still fits the
         // new declaration — including its Machine ports, which another Service
-        // there may already claim.
+        // there may already claim — and every Secret it references exists.
+        let secrets_ok = missing_secret(&spec, &self.secrets).is_none();
         let still_fits = machine.as_ref().is_none_or(|m| {
-            self.machines
-                .get(m)
-                .is_some_and(|machine| machine_satisfies(machine, &spec, &self.volumes))
+            secrets_ok
+                && self
+                    .machines
+                    .get(m)
+                    .is_some_and(|machine| machine_satisfies(machine, &spec, &self.volumes))
                 && port_conflict_on(&self.services, m, &spec, name).is_none()
         });
         let svc = self.services.get_mut(name).expect("looked up just above");
@@ -251,6 +262,49 @@ impl DesiredState {
             .collect()
     }
 
+    /// Create a Secret. Duplicate names are rejected. The value is kept here
+    /// but never returned by an API view.
+    pub fn create_secret(&mut self, name: String, value: String) -> Result<(), String> {
+        validate_secret_name(&name)?;
+        if self.secrets.contains_key(&name) {
+            return Err(format!("secret '{name}' already exists"));
+        }
+        self.secrets.insert(name.clone(), Secret { name, value });
+        Ok(())
+    }
+
+    /// Replace a Secret's value. Returns whether the Secret existed.
+    pub fn update_secret(&mut self, name: &str, value: String) -> bool {
+        let Some(secret) = self.secrets.get_mut(name) else {
+            return false;
+        };
+        secret.value = value;
+        true
+    }
+
+    /// Remove a Secret. Services that referenced it wait until it exists again,
+    /// so their assignment is cleared. Returns whether the Secret existed.
+    pub fn delete_secret(&mut self, name: &str) -> bool {
+        if self.secrets.remove(name).is_none() {
+            return false;
+        }
+        for svc in self.services.values_mut() {
+            if spec_references_secret(&svc.spec, name) {
+                svc.machine = None;
+            }
+        }
+        true
+    }
+
+    /// The Services that reference one Secret, in name order.
+    pub fn secret_users(&self, name: &str) -> Vec<String> {
+        self.services
+            .values()
+            .filter(|s| spec_references_secret(&s.spec, name))
+            .map(|s| s.spec.name.clone())
+            .collect()
+    }
+
     /// Add or remove operator-set labels on a Machine. `os` and `arch` are
     /// detected from the Docker daemon and cannot be set by hand. Returns
     /// whether the Machine exists.
@@ -294,9 +348,26 @@ impl DesiredState {
         true
     }
 
-    /// The full assignment for one Machine: every Service assigned to it.
+    /// The full assignment for one Machine: every Service assigned to it, with
+    /// Secret references resolved to their current values for the Keeper. The
+    /// Desired state itself keeps the reference, never the value in views.
     pub fn services_assigned_to(&self, machine: &str) -> Vec<ServiceSpec> {
-        self.assigned_to(machine).map(|s| s.spec.clone()).collect()
+        self.assigned_to(machine)
+            .filter_map(|s| self.resolve_spec(&s.spec))
+            .collect()
+    }
+
+    /// A copy of `spec` with every Secret reference replaced by its value. A
+    /// missing Secret means the Service cannot run yet, so `None` omits it from
+    /// the heartbeat.
+    fn resolve_spec(&self, spec: &ServiceSpec) -> Option<ServiceSpec> {
+        let mut resolved = spec.clone();
+        for value in resolved.env.values_mut() {
+            if let EnvValue::Secret(reference) = value {
+                *value = EnvValue::Literal(self.secrets.get(&reference.secret)?.value.clone());
+            }
+        }
+        Some(resolved)
     }
 
     /// The names of the Services assigned to one Machine.
@@ -314,6 +385,13 @@ impl DesiredState {
             .values()
             .filter(move |s| s.machine.as_deref() == Some(machine))
     }
+}
+
+/// Whether a Service declaration references a Secret by name.
+fn spec_references_secret(spec: &ServiceSpec, name: &str) -> bool {
+    spec.env
+        .values()
+        .any(|value| matches!(value, EnvValue::Secret(reference) if reference.secret == name))
 }
 
 /// The lowest subnet index (1–254) no Machine holds yet, or `None` when the

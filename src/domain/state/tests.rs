@@ -24,7 +24,7 @@ fn sample_state() -> DesiredState {
                 image: "nginx:alpine".into(),
                 user: None,
                 command: Some(vec!["nginx".into(), "-g".into(), "daemon off;".into()]),
-                env: [("PORT".to_string(), "80".to_string())].into(),
+                env: [("PORT".to_string(), "80".into())].into(),
                 on: None,
                 constraints: vec![LabelConstraint {
                     key: "gpu".into(),
@@ -47,6 +47,7 @@ fn sample_state() -> DesiredState {
         services,
         machines,
         volumes: BTreeMap::new(),
+        secrets: BTreeMap::new(),
         access_keys: BTreeMap::new(),
     }
 }
@@ -132,6 +133,7 @@ fn state_with_machines(names: &[&str]) -> DesiredState {
     DesiredState {
         services: BTreeMap::new(),
         volumes: BTreeMap::new(),
+        secrets: BTreeMap::new(),
         access_keys: BTreeMap::new(),
         machines: names
             .iter()
@@ -162,6 +164,7 @@ fn least_loaded_qualifying_machine_wins() {
     let mut state = DesiredState {
         services: BTreeMap::new(),
         volumes: BTreeMap::new(),
+        secrets: BTreeMap::new(),
         access_keys: BTreeMap::new(),
         machines: [
             ("m1".to_string(), machine("m1", &[("gpu", "false")])),
@@ -1164,4 +1167,123 @@ fn changing_a_declared_file_replaces_the_instance() {
     let changed = with_file(spec("web"), "/etc/app/config.yaml", "a: 2\n");
     assert!(state.update_service("web", changed).unwrap());
     assert_ne!(state.services["web"].spec.spec_json(), before);
+}
+
+// ---- Secrets (issue #41) ----------------------------------------------------
+
+#[test]
+fn secrets_are_referenced_by_name_and_resolved_only_for_keepers() {
+    use crate::domain::{EnvValue, SecretRef};
+
+    let mut state = state_with_machines(&["m1"]);
+    state
+        .create_secret("dynu-api-key".into(), "old-key".into())
+        .unwrap();
+    let referenced = ServiceSpec {
+        env: [(
+            "DYNU_API_KEY".to_string(),
+            EnvValue::Secret(SecretRef {
+                secret: "dynu-api-key".into(),
+            }),
+        )]
+        .into(),
+        ..spec("gateway")
+    };
+    state.create_service(referenced.clone()).unwrap();
+    place_unassigned_services(&mut state);
+    assert_eq!(state.services["gateway"].machine.as_deref(), Some("m1"));
+    assert_eq!(state.secret_users("dynu-api-key"), vec!["gateway"]);
+    // The Desired state keeps the reference, never the resolved value.
+    assert_eq!(
+        state.services["gateway"].spec.env["DYNU_API_KEY"],
+        EnvValue::Secret(SecretRef {
+            secret: "dynu-api-key".into(),
+        })
+    );
+
+    let before = state.services_assigned_to("m1")[0].spec_json();
+    let assigned = &state.services_assigned_to("m1")[0];
+    assert_eq!(
+        assigned.env["DYNU_API_KEY"],
+        EnvValue::Literal("old-key".into())
+    );
+
+    // Replacing the Secret changes the resolved spec the Keeper receives, so
+    // reconcile replaces the Instance and only the referencing Service.
+    assert!(state.update_secret("dynu-api-key", "new-key".into()));
+    let after = state.services_assigned_to("m1")[0].spec_json();
+    assert_ne!(after, before);
+    assert_eq!(
+        state.services_assigned_to("m1")[0].env["DYNU_API_KEY"],
+        EnvValue::Literal("new-key".into())
+    );
+
+    // The API shape of a reference and of a literal both round-trip.
+    let json = serde_json::to_string(&referenced).unwrap();
+    assert!(json.contains("\"DYNU_API_KEY\":{\"secret\":\"dynu-api-key\"}"));
+    let back: ServiceSpec = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, referenced);
+    let literal: ServiceSpec =
+        serde_json::from_str(r#"{"name":"web","image":"alpine","env":{"A":"1"}}"#).unwrap();
+    assert_eq!(literal.env["A"], EnvValue::Literal("1".into()));
+}
+
+#[test]
+fn a_service_referencing_a_missing_secret_waits_until_it_exists() {
+    use crate::domain::{EnvValue, SecretRef};
+
+    let mut state = state_with_machines(&["m1"]);
+    let spec = ServiceSpec {
+        env: [(
+            "KEY".to_string(),
+            EnvValue::Secret(SecretRef {
+                secret: "missing".into(),
+            }),
+        )]
+        .into(),
+        ..spec("web")
+    };
+    state.create_service(spec).unwrap();
+    place_unassigned_services(&mut state);
+    assert_eq!(state.services["web"].machine, None);
+    assert_eq!(
+        waiting_reason(&state.services["web"].spec, &state),
+        "no Secret named 'missing'"
+    );
+
+    // Creating the Secret lets the waiting Service be placed.
+    state
+        .create_secret("missing".into(), "value".into())
+        .unwrap();
+    place_unassigned_services(&mut state);
+    assert_eq!(state.services["web"].machine.as_deref(), Some("m1"));
+
+    // Removing it sends the Service back to waiting with the same reason.
+    assert!(state.delete_secret("missing"));
+    assert_eq!(state.services["web"].machine, None);
+    assert_eq!(
+        waiting_reason(&state.services["web"].spec, &state),
+        "no Secret named 'missing'"
+    );
+}
+
+#[test]
+fn secrets_have_unique_usable_names_and_round_trip_persistence() {
+    let mut state = DesiredState::default();
+    assert!(state.create_secret("key".into(), "v".into()).is_ok());
+    assert!(
+        state
+            .create_secret("key".into(), "other".into())
+            .unwrap_err()
+            .contains("already exists")
+    );
+    for bad in ["", "-key", "a b", "../escape"] {
+        assert!(
+            state.create_secret(bad.into(), "v".into()).is_err(),
+            "secret name {bad:?} should be rejected"
+        );
+    }
+    assert!(state.update_secret("key", "v2".into()));
+    assert!(!state.update_secret("nope", "v".into()));
+    assert_eq!(state.secrets["key"].value, "v2");
 }

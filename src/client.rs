@@ -3,8 +3,8 @@
 
 use anyhow::Result;
 use roddare_sdk::{
-    AccessKeyView, Client, Error, ExecStreamKind, MachineView, ServiceSpec, ServiceStateView,
-    ServiceView, VolumeView,
+    AccessKeyView, Client, Error, ExecStreamKind, MachineView, SecretView, ServiceSpec,
+    ServiceStateView, ServiceView, VolumeView,
 };
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -175,7 +175,12 @@ pub async fn show_service(client: &Client, name: &str, json: bool) -> Result<()>
         ),
         (
             "ENV",
-            joined(view.env.iter().map(|(k, v)| format!("{k}={v}")).collect()),
+            joined(
+                view.env
+                    .iter()
+                    .map(|(k, v)| format!("{k}={}", v.label()))
+                    .collect(),
+            ),
         ),
         ("USER", view.user.clone().unwrap_or_else(|| "-".into())),
         ("ON", view.on.clone().unwrap_or_else(|| "-".into())),
@@ -331,6 +336,82 @@ pub async fn label_machine(
 pub async fn create_key(client: &Client, name: &str) -> Result<()> {
     let created = client.key_create(name).await?;
     println!("Access key '{}': {}", created.name, created.key);
+    Ok(())
+}
+
+pub async fn set_secret(client: &Client, name: &str, value: &str) -> Result<()> {
+    match client.secret_get(name).await {
+        Ok(_) => {
+            client.secret_update(name, value).await?;
+            println!("secret '{name}' updated");
+        }
+        Err(Error::Api { status: 404, .. }) => {
+            client.secret_create(name, value).await?;
+            println!("secret '{name}' created");
+        }
+        Err(e) => return Err(e.into()),
+    }
+    Ok(())
+}
+
+pub async fn create_secret(client: &Client, name: &str, value: &str) -> Result<()> {
+    client.secret_create(name, value).await?;
+    println!("secret '{name}' created");
+    Ok(())
+}
+
+pub async fn update_secret(client: &Client, name: &str, value: &str) -> Result<()> {
+    client.secret_update(name, value).await?;
+    println!("secret '{name}' updated");
+    Ok(())
+}
+
+pub async fn remove_secret(client: &Client, name: &str) -> Result<()> {
+    client.secret_delete(name).await?;
+    println!("secret '{name}' removed");
+    Ok(())
+}
+
+pub async fn list_secrets(client: &Client, json: bool) -> Result<()> {
+    let views: Vec<SecretView> = client.secret_list().await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&views)?);
+        return Ok(());
+    }
+    let header = ["NAME", "USERS"];
+    let rows: Vec<Vec<String>> = views
+        .iter()
+        .map(|v| {
+            vec![
+                v.name.clone(),
+                if v.users.is_empty() {
+                    "-".into()
+                } else {
+                    v.users.join(",")
+                },
+            ]
+        })
+        .collect();
+    print_table(&header, &rows);
+    Ok(())
+}
+
+pub async fn show_secret(client: &Client, name: &str, json: bool) -> Result<()> {
+    let view: SecretView = client.secret_get(name).await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&view)?);
+        return Ok(());
+    }
+    let users = if view.users.is_empty() {
+        "-".to_string()
+    } else {
+        view.users.join(",")
+    };
+    let rows = [("NAME", view.name), ("USERS", users)];
+    let width = rows.iter().map(|(key, _)| key.len()).max().unwrap_or(0);
+    for (key, value) in &rows {
+        println!("{key:<width$}  {value}", width = width);
+    }
     Ok(())
 }
 

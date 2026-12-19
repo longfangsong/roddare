@@ -12,6 +12,23 @@ cargo build --release
 
 The result is a single binary, `target/release/roddare`. Container Services run through [runc](https://github.com/opencontainers/runc), so Linux Machines need it installed and the Keeper needs root (it creates network namespaces, bridges and routes). macOS Machines run Native Services only.
 
+## Installing a Machine
+
+On Linux, the install script downloads and verifies the matching release,
+installs the runtime dependencies (`runc`, `iptables`, `iproute2`), installs
+`/usr/local/bin/roddare`, creates `/var/lib/roddare`, and enables
+`roddare.service` under systemd:
+
+```sh
+curl -fsSL https://github.com/longfangsong/roddare/raw/main/scripts/install.sh | sudo sh -s -- init --name m1
+curl -fsSL https://github.com/longfangsong/roddare/raw/main/scripts/install.sh | sudo sh -s -- join 192.168.0.100:7777 --name m2
+```
+
+On first `init` the script prints the Access key and saves it to
+`/etc/roddare/access-key`. Pass the key when joining with
+`RODDARE_ACCESS_KEY=...` or `--access-key ...`. Pin a release with
+`RODDARE_VERSION=v0.0.1`; otherwise the latest release is installed.
+
 ## Trying it out
 
 On the first Machine:

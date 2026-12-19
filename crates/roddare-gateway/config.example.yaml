@@ -1,5 +1,9 @@
 # Example roddare-gateway configuration.
-# Mount the gateway's Volume at /etc/roddare-gateway and put this file there as
+# Deliver this file as a Declared File, e.g.
+#   roddare service run gateway ... \
+#     --volume gateway-certs:/etc/roddare-gateway/certs \
+#     --file /etc/roddare-gateway/config.yaml=./gateway.config.yaml
+# Or mount a Volume at /etc/roddare-gateway and put this file there as
 # config.yaml. Paths below are relative to this file's directory when not
 # absolute.
 

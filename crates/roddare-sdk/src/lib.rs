@@ -126,6 +126,55 @@ impl DeclaredFile {
     }
 }
 
+/// A reference to a **Secret** by name. Used in a Service declaration where a
+/// value would otherwise be written inline, e.g. `env: { KEY: { secret: "key" } }`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretRef {
+    pub secret: String,
+}
+
+/// An environment value in a Service declaration: either a literal value or a
+/// reference to a **Secret** resolved by the Coordinator at heartbeat time.
+/// Serialises as a plain string for a literal and as `{ "secret": "name" }`
+/// for a reference, so existing declarations stay unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum EnvValue {
+    Literal(String),
+    Secret(SecretRef),
+}
+
+impl EnvValue {
+    /// How the operator writes it in a readable listing. A Secret is shown by
+    /// name, never by value.
+    pub fn label(&self) -> String {
+        match self {
+            EnvValue::Literal(value) => value.clone(),
+            EnvValue::Secret(reference) => format!("secret:{}", reference.secret),
+        }
+    }
+
+    /// The literal value, if this is not a Secret reference.
+    pub fn as_literal(&self) -> Option<&str> {
+        match self {
+            EnvValue::Literal(value) => Some(value),
+            EnvValue::Secret(_) => None,
+        }
+    }
+}
+
+impl From<String> for EnvValue {
+    fn from(value: String) -> Self {
+        EnvValue::Literal(value)
+    }
+}
+
+impl From<&str> for EnvValue {
+    fn from(value: &str) -> Self {
+        EnvValue::Literal(value.to_string())
+    }
+}
+
 /// A Container Service as declared by the operator.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ServiceSpec {
@@ -137,7 +186,7 @@ pub struct ServiceSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub env: BTreeMap<String, String>,
+    pub env: BTreeMap<String, EnvValue>,
     /// Overrides the image's `User`: `uid`, `name`, `uid:gid` or `name:group`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
@@ -177,7 +226,7 @@ pub struct ServiceView {
     pub name: String,
     pub image: String,
     pub command: Option<Vec<String>>,
-    pub env: BTreeMap<String, String>,
+    pub env: BTreeMap<String, EnvValue>,
     /// Overrides the image's `User`: `uid`, `name`, `uid:gid` or `name:group`.
     #[serde(default)]
     pub user: Option<String>,
@@ -262,6 +311,24 @@ pub enum ExecStreamMessage {
 pub struct VolumeRequest {
     pub name: String,
     pub machine: String,
+}
+
+/// A Secret as listed by the API: its name and the Services that reference it.
+/// Its value is never returned.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SecretView {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub users: Vec<String>,
+}
+
+/// A Secret to create or replace. `name` is required on create and may be
+/// omitted on replace when it is already in the path.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SecretRequest {
+    #[serde(default)]
+    pub name: String,
+    pub value: String,
 }
 
 /// What `machine ls` shows for one Machine.
@@ -637,6 +704,46 @@ impl Client {
 
     pub async fn volume_delete(&self, name: &str) -> Result<(), Error> {
         self.send(Method::DELETE, &format!("/api/v1/volumes/{name}"))
+            .await?;
+        Ok(())
+    }
+
+    // ---- Secrets ----
+
+    pub async fn secret_list(&self) -> Result<Vec<SecretView>, Error> {
+        self.get_json("/api/v1/secrets").await
+    }
+
+    pub async fn secret_get(&self, name: &str) -> Result<SecretView, Error> {
+        self.get_json(&format!("/api/v1/secrets/{name}")).await
+    }
+
+    pub async fn secret_create(&self, name: &str, value: &str) -> Result<SecretView, Error> {
+        self.send_json(
+            Method::POST,
+            "/api/v1/secrets",
+            &SecretRequest {
+                name: name.to_string(),
+                value: value.to_string(),
+            },
+        )
+        .await
+    }
+
+    pub async fn secret_update(&self, name: &str, value: &str) -> Result<SecretView, Error> {
+        self.send_json(
+            Method::PUT,
+            &format!("/api/v1/secrets/{name}"),
+            &SecretRequest {
+                name: name.to_string(),
+                value: value.to_string(),
+            },
+        )
+        .await
+    }
+
+    pub async fn secret_delete(&self, name: &str) -> Result<(), Error> {
+        self.send(Method::DELETE, &format!("/api/v1/secrets/{name}"))
             .await?;
         Ok(())
     }

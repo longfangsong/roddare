@@ -2,7 +2,7 @@
 //! Machine can take is waiting.
 
 use super::desired::DesiredState;
-use crate::domain::{MachinePort, MachineRecord, Service, ServiceSpec, Volume};
+use crate::domain::{EnvValue, MachinePort, MachineRecord, Secret, Service, ServiceSpec, Volume};
 use std::collections::BTreeMap;
 
 /// The shape a name takes when it is also a container id, a directory name or
@@ -28,6 +28,30 @@ pub fn validate_volume_name(name: &str) -> Result<(), String> {
     Err(format!(
         "invalid volume name {name:?}: must match [a-zA-Z0-9][a-zA-Z0-9_-]*"
     ))
+}
+
+/// Reject a Secret name the cluster cannot use: it appears in Service
+/// declarations and URL paths.
+pub fn validate_secret_name(name: &str) -> Result<(), String> {
+    if valid_name(name) {
+        return Ok(());
+    }
+    Err(format!(
+        "invalid secret name {name:?}: must match [a-zA-Z0-9][a-zA-Z0-9_-]*"
+    ))
+}
+
+/// The first Secret a Service references that does not exist yet, if any.
+pub fn missing_secret<'a>(
+    spec: &'a ServiceSpec,
+    secrets: &BTreeMap<String, Secret>,
+) -> Option<&'a str> {
+    spec.env.values().find_map(|value| match value {
+        EnvValue::Secret(reference) if !secrets.contains_key(&reference.secret) => {
+            Some(reference.secret.as_str())
+        }
+        _ => None,
+    })
 }
 
 /// The paths roddare mounts itself, so a Volume or a Declared File must not be
@@ -72,6 +96,12 @@ pub fn validate_spec(spec: &ServiceSpec, volumes: &BTreeMap<String, Volume>) -> 
     }
     if spec.image.trim().is_empty() {
         return Err("image must not be empty".to_string());
+    }
+    for (key, value) in &spec.env {
+        if let EnvValue::Secret(reference) = value {
+            validate_secret_name(&reference.secret)
+                .map_err(|e| format!("environment variable {key:?} references a {e}"))?;
+        }
     }
     for (i, port) in spec.ports.iter().enumerate() {
         if port.port == 0 {
@@ -248,6 +278,9 @@ pub fn machine_satisfies(
 /// Service that is waiting, so every candidate that survives the constraints is
 /// blocked by a Machine port.
 pub fn waiting_reason(spec: &ServiceSpec, desired: &DesiredState) -> String {
+    if let Some(secret) = missing_secret(spec, &desired.secrets) {
+        return format!("no Secret named '{secret}'");
+    }
     let mut candidates: Vec<&MachineRecord> = desired.machines.values().collect();
     if let Some(pinned) = pinned_machine(spec, &desired.volumes) {
         candidates.retain(|m| m.name == pinned);
@@ -316,6 +349,11 @@ pub fn place_unassigned_services(state: &mut DesiredState) {
         let Some(spec) = state.services.get(&name).map(|s| s.spec.clone()) else {
             continue;
         };
+        // A Service whose Secret has not been created waits with a reason,
+        // rather than being placed without the value it needs (story 61).
+        if missing_secret(&spec, &state.secrets).is_some() {
+            continue;
+        }
         let mut best: Option<(String, usize)> = None;
         for (machine_name, load) in &loads {
             if !machine_satisfies(&state.machines[machine_name], &spec, &state.volumes) {
