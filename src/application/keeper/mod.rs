@@ -131,6 +131,7 @@ pub async fn run(cfg: Config) -> Result<()> {
         format_labels(&detected),
         lan_ip
     );
+    crate::notify_ready();
 
     let shared: SharedKeeperState = Arc::new(tokio::sync::Mutex::new(KeeperState::default()));
     // The cluster DNS mapping, written by the heartbeat task and read by the DNS

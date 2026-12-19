@@ -23,6 +23,26 @@ use std::time::Duration;
 
 const DEFAULT_COORDINATOR: &str = "http://127.0.0.1:7777";
 
+#[cfg(unix)]
+static READY_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+/// Tell the waiting parent that the daemon has finished starting (Coordinator
+/// listeners bound and Keeper joined). A no-op in the foreground.
+#[cfg(unix)]
+pub(crate) fn notify_ready() {
+    let fd = READY_FD.swap(-1, std::sync::atomic::Ordering::SeqCst);
+    if fd >= 0 {
+        unsafe {
+            let byte = [1u8];
+            let _ = libc::write(fd, byte.as_ptr().cast(), 1);
+            libc::close(fd);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn notify_ready() {}
+
 #[derive(Parser)]
 #[command(
     name = "roddare",
@@ -847,9 +867,10 @@ enum Daemonize {
     Child,
 }
 
-/// Detach `init`/`join` into the background. The parent returns immediately;
-/// the child starts a new session and sends its output to
-/// `<state-dir>/roddare.log` so it keeps running after the terminal closes.
+/// Detach `init`/`join` into the background. The parent waits until the child
+/// reports that it is ready (or exits with an error), then returns; the child
+/// starts a new session and sends its output to `<state-dir>/roddare.log` so
+/// it keeps running after the terminal closes.
 #[cfg(unix)]
 fn daemonize() -> Result<Daemonize> {
     use std::os::unix::io::AsRawFd;
@@ -860,14 +881,39 @@ fn daemonize() -> Result<Daemonize> {
             .with_context(|| format!("creating log directory {}", parent.display()))?;
     }
 
+    let mut ready_pipe = [0i32; 2];
+    if unsafe { libc::pipe(ready_pipe.as_mut_ptr()) } < 0 {
+        return Err(std::io::Error::last_os_error()).context("creating daemon readiness pipe");
+    }
     let pid = unsafe { libc::fork() };
     if pid < 0 {
+        unsafe {
+            libc::close(ready_pipe[0]);
+            libc::close(ready_pipe[1]);
+        }
         return Err(std::io::Error::last_os_error()).context("forking roddare daemon");
     }
     if pid > 0 {
-        return Ok(Daemonize::Parent);
+        unsafe { libc::close(ready_pipe[1]) };
+        let mut byte = 0u8;
+        let n = loop {
+            let n = unsafe { libc::read(ready_pipe[0], (&mut byte as *mut u8).cast(), 1) };
+            if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            break n;
+        };
+        unsafe { libc::close(ready_pipe[0]) };
+        if n > 0 {
+            return Ok(Daemonize::Parent);
+        }
+        let mut status = 0i32;
+        unsafe { libc::waitpid(pid, &mut status, 0) };
+        bail!("roddare daemon failed to start; see {}", log_path.display());
     }
 
+    unsafe { libc::close(ready_pipe[0]) };
+    READY_FD.store(ready_pipe[1], std::sync::atomic::Ordering::SeqCst);
     if unsafe { libc::setsid() } < 0 {
         return Err(std::io::Error::last_os_error()).context("detaching roddare daemon");
     }
