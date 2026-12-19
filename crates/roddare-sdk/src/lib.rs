@@ -5,6 +5,8 @@
 //! [`Client::in_cluster`] and needs no **Access key**; a caller outside the
 //! cluster uses [`Client::at`] with an **Access key**.
 
+use base64::Engine as _;
+use futures_util::StreamExt as _;
 use reqwest::Method;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -268,6 +270,42 @@ pub struct VolumeView {
     pub users: Vec<String>,
 }
 
+/// A command to run once inside a running Service's Instance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecRequest {
+    /// The command and its arguments; the first entry is the program inside
+    /// the Instance. Exec is non-interactive: stdin is not forwarded.
+    #[serde(alias = "cmd")]
+    pub command: Vec<String>,
+}
+
+/// The outcome of one exec run: the command's exit status and captured output.
+/// A non-zero `exit_code` is still a successful API call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecResult {
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// Which output stream a chunk of a streaming exec came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecStreamKind {
+    Stdout,
+    Stderr,
+}
+
+/// One newline-delimited JSON frame of the streaming exec response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum ExecStreamMessage {
+    Started,
+    Stdout { data: String },
+    Stderr { data: String },
+    Finished { exit_code: i32 },
+    Error { message: String },
+}
+
 /// A Volume to declare: its name and the Machine it lives on.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VolumeRequest {
@@ -522,6 +560,108 @@ impl Client {
         self.send(Method::DELETE, &format!("/api/v1/services/{name}"))
             .await?;
         Ok(())
+    }
+
+    pub async fn service_exec(&self, name: &str, command: &[String]) -> Result<ExecResult, Error> {
+        self.send_json(
+            Method::POST,
+            &format!("/api/v1/services/{name}/exec"),
+            &ExecRequest {
+                command: command.to_vec(),
+            },
+        )
+        .await
+    }
+
+    /// Run a command in an Instance with a bidirectional stream: stdin chunks
+    /// arrive on `stdin`, output chunks are passed to `on_output`, and the
+    /// command's exit code is returned when it finishes.
+    pub async fn service_exec_stream(
+        &self,
+        name: &str,
+        command: &[String],
+        tty: bool,
+        mut stdin: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+        mut on_output: impl FnMut(ExecStreamKind, Vec<u8>),
+    ) -> Result<i32, Error> {
+        let (body_tx, body_rx) = tokio::sync::mpsc::unbounded_channel::<bytes::Bytes>();
+        let mut start = serde_json::to_vec(&ExecRequest {
+            command: command.to_vec(),
+        })
+        .map_err(|e| Error::Decode(e.to_string()))?;
+        start.push(b'\n');
+        let _ = body_tx.send(bytes::Bytes::from(start));
+        tokio::spawn(async move {
+            while let Some(chunk) = stdin.recv().await {
+                if chunk.is_empty() {
+                    continue;
+                }
+                if body_tx.send(bytes::Bytes::from(chunk)).is_err() {
+                    break;
+                }
+            }
+        });
+        let body_stream = futures_util::stream::unfold(body_rx, |mut rx| async move {
+            rx.recv()
+                .await
+                .map(|chunk| (Ok::<_, std::io::Error>(chunk), rx))
+        });
+        let path = format!(
+            "/api/v1/services/{name}/exec/stream?tty={}",
+            if tty { "true" } else { "false" }
+        );
+        let resp = self
+            .request(Method::POST, &path)
+            .body(reqwest::Body::wrap_stream(body_stream))
+            .send()
+            .await
+            .map_err(|e| Error::Unreachable {
+                url: self.base.clone(),
+                message: e.to_string(),
+            })?;
+        if !resp.status().is_success() {
+            return Err(Self::api_error(resp).await);
+        }
+        let mut stream = resp.bytes_stream();
+        let mut buffer = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|e| Error::Decode(e.to_string()))?;
+            buffer.extend_from_slice(&chunk);
+            while let Some(pos) = buffer.iter().position(|b| *b == b'\n') {
+                let line: Vec<u8> = buffer.drain(..=pos).collect();
+                let line = &line[..line.len() - 1];
+                if line.is_empty() {
+                    continue;
+                }
+                let message: ExecStreamMessage =
+                    serde_json::from_slice(line).map_err(|e| Error::Decode(e.to_string()))?;
+                match message {
+                    ExecStreamMessage::Started => {}
+                    ExecStreamMessage::Stdout { data } => {
+                        let data = base64::engine::general_purpose::STANDARD
+                            .decode(data.as_bytes())
+                            .map_err(|e| Error::Decode(e.to_string()))?;
+                        on_output(ExecStreamKind::Stdout, data);
+                    }
+                    ExecStreamMessage::Stderr { data } => {
+                        let data = base64::engine::general_purpose::STANDARD
+                            .decode(data.as_bytes())
+                            .map_err(|e| Error::Decode(e.to_string()))?;
+                        on_output(ExecStreamKind::Stderr, data);
+                    }
+                    ExecStreamMessage::Finished { exit_code } => return Ok(exit_code),
+                    ExecStreamMessage::Error { message } => {
+                        return Err(Error::Api {
+                            status: 500,
+                            message,
+                        });
+                    }
+                }
+            }
+        }
+        Err(Error::Decode(
+            "exec stream ended before the command finished".to_string(),
+        ))
     }
 
     // ---- Machines ----

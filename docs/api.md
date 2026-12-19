@@ -78,6 +78,10 @@ Authorization: Bearer <access-key>
 
 `dns_entries` 每次全量下发；`coordinator` 条目指向 Coordinator 所在 Machine 的 bridge gateway。
 
+#### `POST /api/v1/machines/{name}/stream`
+
+Keeper 打开的长连接双向流：请求体和响应体都是按行分隔的 JSON（NDJSON），请求体向上传 Keeper 消息（如 `exec` 输出、退出码），响应体向下传 Coordinator 命令（如 `exec` 启动、stdin、取消）。流断开后 Keeper 自动重连。
+
 ### Machines
 
 #### `GET /api/v1/machines`
@@ -127,6 +131,26 @@ Authorization: Bearer <access-key>
 #### `DELETE /api/v1/services/{name}`
 
 成功返回 `204`，无响应体。
+
+#### `POST /api/v1/services/{name}/exec`
+
+在 Service 的 Instance 中一次性运行一条非交互式命令（不转发 stdin），等待命令结束并返回退出码与捕获的输出：
+
+```json
+{ "command": ["magpie", "gateway-key", "add", "Laptop"] }
+```
+
+成功返回 `200`：
+
+```json
+{ "exit_code": 0, "stdout": "...", "stderr": "..." }
+```
+
+命令本身返回非零退出码仍然是 `200`；Service 不存在返回 `404`，尚未分配到 Machine 返回 `409`。
+
+#### `POST /api/v1/services/{name}/exec/stream?tty=true|false`
+
+交互式 / 流式 `exec`：请求体第一行是 JSON `{ "command": [...] }`，之后的所有字节是命令的 stdin；响应体是 NDJSON，每条消息为 `{ "type": "started" }`、`{ "type": "stdout", "data": "<base64>" }`、`{ "type": "stderr", "data": "<base64>" }`、`{ "type": "finished", "exit_code": 0 }` 或 `{ "type": "error", "message": "..." }`。CLI 用 `-i` / `-t`（可组合为 `-it`）使用此路径。
 
 `ServiceSpec`：
 

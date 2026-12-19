@@ -16,6 +16,8 @@
 //!
 //! - [`heartbeat`]: how the Keeper talks to the Coordinator — the wire shapes
 //!   of the heartbeat and the join, and the loop that sends them;
+//! - [`stream`]: the long-lived bidirectional stream for on-demand operations
+//!   such as `exec`;
 //! - [`reconcile`]: one reconciliation pass — the domain's decisions, and the
 //!   restart policy for an Instance that exits;
 //! - [`instance`]: one Instance on this Machine — create, remove, and the spec
@@ -27,8 +29,10 @@ mod heartbeat;
 mod host_network;
 mod instance;
 mod reconcile;
+mod stream;
 
 pub use heartbeat::{HeartbeatRequest, HeartbeatResponse, JoinRequest};
+pub use stream::{CoordinatorMessage, ExecOutputStream, KeeperMessage};
 
 use crate::domain::restart::RestartTracker;
 use crate::domain::{InstanceReport, MachinePort, RoutingPeer, ServiceSpec};
@@ -158,6 +162,32 @@ pub async fn run(cfg: Config) -> Result<()> {
             loop {
                 heartbeat_once(&http, &cfg, &detected, &shared, &lan_ip, &dns_entries).await;
                 tokio::time::sleep(HEARTBEAT_INTERVAL).await;
+            }
+        });
+    }
+
+    // Long-lived bidirectional stream for commands the Coordinator sends on
+    // demand (exec). Reconnect forever if it drops; heartbeats keep the
+    // Machine's assignment and observed state flowing independently.
+    {
+        let http = http.clone();
+        let cfg = Config {
+            machine: cfg.machine.clone(),
+            coordinator: cfg.coordinator.clone(),
+            labels: BTreeMap::new(),
+            state_dir: cfg.state_dir.clone(),
+            access_key: cfg.access_key.clone(),
+            coordinator_cert: cfg.coordinator_cert.clone(),
+        };
+        tokio::spawn(async move {
+            loop {
+                if let Err(e) = stream::run_stream(&http, &cfg).await {
+                    eprintln!(
+                        "roddare: stream to Coordinator for Machine '{}' closed: {e:#}",
+                        cfg.machine
+                    );
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
             }
         });
     }

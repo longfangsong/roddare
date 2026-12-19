@@ -257,6 +257,20 @@ enum ServiceCmd {
     },
     /// Remove a Service.
     Rm { name: String },
+    /// Run a command inside a Service's Instance.
+    Exec {
+        /// Unique Service name.
+        name: String,
+        /// Keep stdin open and forward it to the command.
+        #[arg(short = 'i', long = "interactive")]
+        interactive: bool,
+        /// Allocate a pseudo-TTY for the command.
+        #[arg(short = 't', long = "tty")]
+        tty: bool,
+        /// Command to run, after `--`.
+        #[arg(last = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -447,6 +461,21 @@ async fn main() -> Result<()> {
             ServiceCmd::Ls { json } => client::list_services(&api, json).await,
             ServiceCmd::Show { name, json } => client::show_service(&api, &name, json).await,
             ServiceCmd::Rm { name } => client::remove_service(&api, &name).await,
+            ServiceCmd::Exec {
+                name,
+                interactive,
+                tty,
+                command,
+            } => {
+                if command.is_empty() {
+                    bail!("service exec needs a command after `--`");
+                }
+                if interactive || tty {
+                    client::exec_service_stream(&api, &name, &command, interactive, tty).await
+                } else {
+                    client::exec_service(&api, &name, &command).await
+                }
+            }
         },
         Cmd::Machine { cmd } => match cmd {
             MachineCmd::Ls { json } => client::list_machines(&api, json).await,
@@ -1098,6 +1127,29 @@ mod tests {
         }
         // A missing local file is an error, not an empty Declared File.
         assert!(parse_declared_files(&["/etc/x=/no/such/file".to_string()]).is_err());
+    }
+
+    #[test]
+    fn exec_parses_combined_interactive_and_tty_flags() {
+        let cli =
+            Cli::try_parse_from(["roddare", "service", "exec", "-it", "web", "--", "sh"]).unwrap();
+        match cli.cmd {
+            Cmd::Service {
+                cmd:
+                    ServiceCmd::Exec {
+                        name,
+                        interactive,
+                        tty,
+                        command,
+                    },
+            } => {
+                assert_eq!(name, "web");
+                assert!(interactive);
+                assert!(tty);
+                assert_eq!(command, vec!["sh"]);
+            }
+            _ => panic!("expected service exec"),
+        }
     }
 
     #[test]

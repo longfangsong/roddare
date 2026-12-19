@@ -49,6 +49,8 @@ Then declare Services from anywhere that can reach the Coordinator:
 roddare service run web --image nginx:alpine --port 8080
 roddare service ls
 roddare machine ls
+roddare service exec web -- magpie gateway-key add Laptop
+roddare service exec -it web -- sh
 roddare service rm web
 ```
 
