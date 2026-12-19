@@ -2,29 +2,53 @@
 
 官方入口网关是一个普通的 **Container Service**：通过 **Machine ports** 暴露到集群外，按域名/端口把流量转发到 `<service>.roddare:<port>`，并负责 TLS 终止与 ACME 证书。数据面只依赖集群 DNS，不调用 Coordinator API，因此 Coordinator 宕机时仍可继续转发。
 
-实现遵循 PRD 0004 与 ADR 0009。它是 **Pinned Service**：配置和证书放在一个 **Volume** 里，因此固定在 Volume 所在的 **Machine**。
+实现遵循 PRD 0004 与 ADR 0009。`config.yaml` 可以作为 **Declared File** 随 **Desired state** 一起保存和导出；只有 ACME 账户与证书需要一个 **Volume**，因此只有挂载该 Volume 的网关才是 **Pinned Service**。
 
 ## 安装
 
-1. 在要运行网关的 Machine 上创建 Volume，并放入 `config.yaml`（示例见 `crates/roddare-gateway/config.example.yaml`）：
+推荐把 `config.yaml` 作为 **Declared File** 交给网关，只把 ACME 账户和证书放进 Volume：
+
+1. 在要运行网关的 Machine 上创建证书 Volume：
 
    ```sh
-   roddare volume create gateway --on m1
-   # 在 m1 上编辑 /var/lib/roddare/volumes/gateway/config.yaml
+   roddare volume create gateway-certs --on m1
    ```
 
-2. 把网关声明为普通 Service；`--port` 必须和配置里的监听端口一致：
+2. 在本地准备配置（示例见 `crates/roddare-gateway/config.example.yaml`），其中 `acme.storage_dir` 指向 Volume 的挂载路径：
+
+   ```yaml
+   acme:
+     storage_dir: /etc/roddare-gateway/certs
+   ```
+
+3. 把网关声明为普通 Service；`--port` 必须和配置里的监听端口一致：
 
    ```sh
    roddare service run gateway \
-     --image ghcr.io/longfangsong/roddare-gateway:latest \
-     --port 80 --port 443 --port 5432 --port 8443 --port 5353/udp \
-     --volume gateway:/etc/roddare-gateway
+     --image ghcr.io/longfangsong/roddare-gateway:v0.0.1 \
+     --port 80 --port 443 \
+     --volume gateway-certs:/etc/roddare-gateway/certs \
+     --file /etc/roddare-gateway/config.yaml=./gateway.config.yaml
    ```
+
+   **Declared File** 不能与 Volume 的挂载路径重合或互为父子，所以 Volume 挂在 `/etc/roddare-gateway/certs`，配置文件在 `/etc/roddare-gateway/config.yaml`，`storage_dir` 也显式设为 `/etc/roddare-gateway/certs`（它恰好也是默认值）。改 Volume 挂载路径时记得同步修改 `storage_dir`。
 
    HTTP 默认监听 80、HTTPS 默认监听 443（可用 `--http-port` / `--https-port` 覆盖，主要用于测试或非 root 运行）；raw TCP/UDP 路由各自在配置里写 `listen` 端口。需要额外端口时在 Service 上补对应的 `--port`。
 
-3. 外部 DNS 指向网关所在 Machine 的地址（Dynu DDNS 等由 operator 负责），并让 80/443 从公网可达。需要稳定地址时用 `--on m1` 或 Placement constraint 把 Service 固定到该 Machine。
+4. 外部 DNS 指向网关所在 Machine 的地址（Dynu DDNS 等由 operator 负责），并让 80/443 从公网可达。需要稳定地址时用 `--on m1` 或 Placement constraint 把 Service 固定到该 Machine。
+
+如果更愿意在 Machine 上手动编辑配置，也可以只用一个 Volume 同时放配置和证书：
+
+```sh
+roddare volume create gateway --on m1
+# 在 m1 上编辑 /var/lib/roddare/volumes/gateway/config.yaml
+roddare service run gateway \
+  --image ghcr.io/longfangsong/roddare-gateway:latest \
+  --port 80 --port 443 --port 5432 --port 8443 --port 5353/udp \
+  --volume gateway:/etc/roddare-gateway
+```
+
+这种方式下 `config.yaml` 不在 **Desired state** 里，网关也固定在 Volume 所在的 Machine。
 
 ## 配置
 
@@ -71,7 +95,7 @@ acme:
 
 ## 热加载与错误处理
 
-- 修改 `config.yaml` 后约 1 秒内生效，不需要重启；路由变化不中断现有连接。
+- 修改 `config.yaml` 后约 1 秒内生效，不需要重启；路由变化不中断现有连接。作为 **Declared File** 时，修改内容会随 **Desired state** 更新并重启 Instance。
 - 新配置解析/校验失败（包括手动证书读取失败）时保留旧路由，并在日志里打印原因。
 - 未知域名返回 404；目标 Service 未运行时 HTTP 返回 502，TCP/UDP 连接失败。
 - 日志输出到容器的 stderr，包含启动/重载的路由列表与每个自动证书的状态（已存储的到期时间、是否该续期或尚未签发）以及证书申请结果。
@@ -80,7 +104,7 @@ acme:
 
 - TLS passthrough 不在本版本范围；HostSNI 路由都在网关终止 TLS。
 - 没有高可用/多副本；网关是单 **Instance**。
-- 网关是 **Pinned Service**；换 Machine 需要在新 Machine 上创建 Volume 与 Service。
+- 网关只有挂载 Volume 时才是 **Pinned Service**（ACME 账户与证书需要 `gateway-certs` Volume；不用 ACME、手动证书也放在 Volume 里时同样会固定）；换 Machine 需要在新 Machine 上创建 Volume 与 Service。只用 **Declared File** 且不挂 Volume 的网关不受此限制。
 - 配置里的 `dns_provider` 凭据暂用环境变量或 Volume 文件（Secret 尚未实现）。
 - 路由 Web UI 以后再做。
 - 网关监听器默认双栈（IPv6 不可用时回退为仅 IPv4），UDP 上游按目标地址族选择 socket；集群内部 Instance 网络与 `<service>.roddare` 的 A 记录仍为 IPv4。
