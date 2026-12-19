@@ -980,6 +980,29 @@ mod tests {
     }
 
     #[test]
+    fn exec_parses_combined_interactive_and_tty_flags() {
+        let cli =
+            Cli::try_parse_from(["roddare", "service", "exec", "-it", "web", "--", "sh"]).unwrap();
+        match cli.cmd {
+            Cmd::Service {
+                cmd:
+                    ServiceCmd::Exec {
+                        name,
+                        interactive,
+                        tty,
+                        command,
+                    },
+            } => {
+                assert_eq!(name, "web");
+                assert!(interactive);
+                assert!(tty);
+                assert_eq!(command, vec!["sh"]);
+            }
+            _ => panic!("expected service exec"),
+        }
+    }
+
+    #[test]
     fn urls_are_normalized() {
         assert_eq!(normalize_url("10.0.0.1:7777"), "http://10.0.0.1:7777");
         assert_eq!(normalize_url("http://host:1"), "http://host:1");
