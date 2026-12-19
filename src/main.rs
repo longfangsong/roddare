@@ -1419,4 +1419,29 @@ mod tests {
             Cli::try_parse_from(["roddare", "--foreground", "join", "--name", "m2"]).unwrap();
         assert!(join_fg.foreground);
     }
+
+    #[test]
+    fn service_units_supervise_foreground_processes() {
+        let labels = BTreeMap::from([("gpu".to_string(), "true".to_string())]);
+        let keeper = build_keeper_unit("http://10.0.0.1:7777", "m2", &labels, None, None).unwrap();
+        assert!(keeper.args.contains(&"--foreground".to_string()));
+        assert!(keeper.args.contains(&"--coordinator".to_string()));
+        assert!(keeper.args.contains(&"--name".to_string()));
+        assert!(keeper.args.contains(&"--label".to_string()));
+
+        let init = build_init_unit(
+            "m1",
+            "127.0.0.1:7777",
+            Path::new("/tmp/desired-state.json"),
+            &labels,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(init.args.contains(&"--foreground".to_string()));
+        assert!(init.args.contains(&"--listen".to_string()));
+        assert!(init.args.contains(&"--state".to_string()));
+    }
 }
