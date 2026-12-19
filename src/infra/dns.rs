@@ -11,9 +11,10 @@
 //!
 //! Hand-rolled rather than pulling in a DNS library: the subset is small (A
 //! answers for one suffix, everything else relayed byte-for-byte), and a reply
-//! is a fixed 12-byte header + the question + at most one A record. Known gap:
-//! UDP only — a truncated upstream reply is relayed as-is and the client's TCP
-//! retry has nowhere to go; A lookups for the cluster never truncate.
+//! is a fixed 12-byte header + the question + at most one A record. Both UDP
+//! and TCP are served on port 53: a truncated upstream UDP reply is relayed
+//! with TC set, and the client's TCP retry is answered from the upstream over
+//! TCP (A lookups for the cluster never truncate).
 
 use anyhow::{Context, Result};
 use roddare_wire::dns::{self, CLASS_IN, TYPE_A, TYPE_ANY};
@@ -21,6 +22,8 @@ use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
 /// The suffix every Service name resolves under. Instances get
 /// `search roddare` in their resolv.conf, so a bare Service name works too.
@@ -39,18 +42,31 @@ const RCODE_REFUSED: u8 = 5;
 /// because the reader must answer synchronously inside a packet handler.
 pub type Entries = Arc<RwLock<BTreeMap<String, String>>>;
 
-/// Serve DNS on `bind:53` until the task is cancelled.
+/// Serve DNS on `bind:53` over UDP and TCP until the task is cancelled.
 ///
-/// The upstream for non-cluster names is read from this Machine's
-/// `/etc/resolv.conf` once, at start: roddare never touches that file (the
-/// container's resolv.conf is a bind mount from the bundle), so it is stable.
+/// The upstream for non-cluster names is re-read from this Machine's
+/// `/etc/resolv.conf` as queries arrive, so a resolver change is picked up
+/// without restarting the Keeper. If the file is temporarily unreadable, the
+/// last good upstream (the one read at start) is used.
 pub async fn serve(bind: IpAddr, entries: Entries) -> Result<()> {
     let upstream = read_upstream()?;
-    let socket = tokio::net::UdpSocket::bind(SocketAddr::new(bind, 53))
+    let addr = SocketAddr::new(bind, 53);
+    let udp = UdpSocket::bind(addr)
         .await
-        .with_context(|| format!("binding DNS on {bind}:53 (does this process run as root?)"))?;
-    eprintln!("roddare: DNS responder on {bind}:53 (upstream {upstream})");
+        .with_context(|| format!("binding DNS UDP on {addr} (does this process run as root?)"))?;
+    let tcp = TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("binding DNS TCP on {addr} (does this process run as root?)"))?;
+    eprintln!("roddare: DNS responder on {addr} (UDP and TCP, upstream {upstream})");
 
+    tokio::try_join!(
+        serve_udp(udp, entries.clone(), upstream),
+        serve_tcp(tcp, entries, upstream)
+    )?;
+    Ok(())
+}
+
+async fn serve_udp(socket: UdpSocket, entries: Entries, fallback_upstream: IpAddr) -> Result<()> {
     let socket = Arc::new(socket);
     let mut buf = vec![0u8; 4096];
     loop {
@@ -60,10 +76,52 @@ pub async fn serve(bind: IpAddr, entries: Entries) -> Result<()> {
         let entries = entries.clone();
         // One task per query: a slow upstream must not stall cluster lookups.
         tokio::spawn(async move {
+            let upstream = read_upstream().unwrap_or(fallback_upstream);
             if let Some(reply) = answer(&query, &entries, upstream).await {
                 let _ = socket.send_to(&reply, from).await;
             }
         });
+    }
+}
+
+async fn serve_tcp(
+    listener: TcpListener,
+    entries: Entries,
+    fallback_upstream: IpAddr,
+) -> Result<()> {
+    loop {
+        let (stream, _) = listener.accept().await?;
+        let entries = entries.clone();
+        tokio::spawn(async move {
+            let upstream = read_upstream().unwrap_or(fallback_upstream);
+            let _ = handle_tcp(stream, &entries, upstream).await;
+        });
+    }
+}
+
+async fn handle_tcp(mut stream: TcpStream, entries: &Entries, upstream: IpAddr) -> Option<()> {
+    loop {
+        let mut len_buf = [0u8; 2];
+        tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut len_buf))
+            .await
+            .ok()?
+            .ok()?;
+        let len = u16::from_be_bytes(len_buf) as usize;
+        let mut query = vec![0u8; len];
+        tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut query))
+            .await
+            .ok()?
+            .ok()?;
+        let reply = answer_tcp(&query, entries, upstream).await?;
+        let reply_len = u16::try_from(reply.len()).ok()?;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            stream.write_all(&reply_len.to_be_bytes()).await?;
+            stream.write_all(&reply).await?;
+            stream.flush().await
+        })
+        .await
+        .ok()?
+        .ok()?;
     }
 }
 
@@ -78,14 +136,46 @@ fn read_upstream() -> Result<IpAddr> {
         .context("no nameserver line in /etc/resolv.conf")
 }
 
-/// Answer one query: cluster names from the mapping, anything else forwarded.
+#[derive(Clone, Copy)]
+enum Transport {
+    Udp,
+    Tcp,
+}
+
+/// Answer one UDP query: cluster names from the mapping, anything else
+/// forwarded over UDP.
 async fn answer(query: &[u8], entries: &Entries, upstream: IpAddr) -> Option<Vec<u8>> {
+    answer_with(query, entries, upstream, Transport::Udp).await
+}
+
+/// Answer one TCP query: cluster names from the mapping, anything else
+/// forwarded to the upstream over TCP (falling back to UDP if TCP is
+/// unreachable).
+async fn answer_tcp(query: &[u8], entries: &Entries, upstream: IpAddr) -> Option<Vec<u8>> {
+    answer_with(query, entries, upstream, Transport::Tcp).await
+}
+
+async fn answer_with(
+    query: &[u8],
+    entries: &Entries,
+    upstream: IpAddr,
+    transport: Transport,
+) -> Option<Vec<u8>> {
     let (name, qtype, qclass, question_end) = dns::parse_question(query)?;
     if qclass != CLASS_IN {
         return Some(build_reply(query, question_end, RCODE_REFUSED, None));
     }
     let Some(service) = cluster_name(&name) else {
-        return forward(query, upstream).await;
+        return match transport {
+            Transport::Udp => forward(query, upstream).await,
+            Transport::Tcp => {
+                let upstream = SocketAddr::new(upstream, 53);
+                match forward_tcp(query, upstream).await {
+                    Some(reply) => Some(reply),
+                    None => forward_udp(query, upstream).await,
+                }
+            }
+        };
     };
     if qtype != TYPE_A && qtype != TYPE_ANY {
         // AAAA and the rest: a Service has only an A record. NOERROR with no
@@ -143,24 +233,46 @@ fn build_reply(query: &[u8], question_end: usize, rcode: u8, answer: Option<Ipv4
     out
 }
 
-/// Relay a query to the Machine's resolver and return its reply unchanged.
+/// Relay a query to the Machine's resolver over UDP and return its reply
+/// unchanged (including a truncated reply, so the client retries over TCP).
 async fn forward(query: &[u8], upstream: IpAddr) -> Option<Vec<u8>> {
+    forward_udp(query, SocketAddr::new(upstream, 53)).await
+}
+
+async fn forward_udp(query: &[u8], upstream: SocketAddr) -> Option<Vec<u8>> {
     let local: SocketAddr = if upstream.is_ipv4() {
         "0.0.0.0:0".parse().unwrap()
     } else {
         "[::]:0".parse().unwrap()
     };
-    let socket = tokio::net::UdpSocket::bind(local).await.ok()?;
-    socket
-        .send_to(query, SocketAddr::new(upstream, 53))
-        .await
-        .ok()?;
+    let socket = UdpSocket::bind(local).await.ok()?;
+    socket.send_to(query, upstream).await.ok()?;
     let mut buf = vec![0u8; 4096];
     let len = tokio::time::timeout(Duration::from_secs(5), socket.recv(&mut buf))
         .await
         .ok()?
         .ok()?;
     Some(buf[..len].to_vec())
+}
+
+/// Relay a query to the Machine's resolver over TCP (length-prefixed, as DNS
+/// over TCP requires) and return its reply unchanged.
+async fn forward_tcp(query: &[u8], upstream: SocketAddr) -> Option<Vec<u8>> {
+    let query_len = u16::try_from(query.len()).ok()?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut stream = TcpStream::connect(upstream).await.ok()?;
+        stream.write_all(&query_len.to_be_bytes()).await.ok()?;
+        stream.write_all(query).await.ok()?;
+        stream.flush().await.ok()?;
+        let mut len_buf = [0u8; 2];
+        stream.read_exact(&mut len_buf).await.ok()?;
+        let len = u16::from_be_bytes(len_buf) as usize;
+        let mut buf = vec![0u8; len];
+        stream.read_exact(&mut buf).await.ok()?;
+        Some(buf)
+    })
+    .await
+    .ok()?
 }
 
 #[cfg(test)]
@@ -250,5 +362,85 @@ mod tests {
         let mut pkt = query("web.roddare", TYPE_A);
         pkt.truncate(15);
         assert!(dns::parse_question(&pkt).is_none());
+    }
+
+    #[test]
+    fn tcp_answers_cluster_queries_with_the_same_reply() {
+        let entries = entries(&[("web", "10.1.0.2")]);
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                handle_tcp(stream, &entries, "127.0.0.1".parse().unwrap()).await
+            });
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            let q = query("web.roddare", TYPE_A);
+            stream
+                .write_all(&(q.len() as u16).to_be_bytes())
+                .await
+                .unwrap();
+            stream.write_all(&q).await.unwrap();
+            let mut len_buf = [0u8; 2];
+            stream.read_exact(&mut len_buf).await.unwrap();
+            let mut reply = vec![0u8; u16::from_be_bytes(len_buf) as usize];
+            stream.read_exact(&mut reply).await.unwrap();
+            assert_eq!(reply[3] & 0x0f, RCODE_NOERROR);
+            assert_eq!(&reply[reply.len() - 4..], &[10, 1, 0, 2]);
+            drop(stream);
+            assert!(server.await.unwrap().is_none());
+        });
+    }
+
+    #[test]
+    fn tcp_forwards_to_the_upstream_with_length_prefixes() {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let upstream = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut len_buf = [0u8; 2];
+                stream.read_exact(&mut len_buf).await.unwrap();
+                let mut q = vec![0u8; u16::from_be_bytes(len_buf) as usize];
+                stream.read_exact(&mut q).await.unwrap();
+                let reply = build_reply(
+                    &q,
+                    q.len(),
+                    RCODE_NOERROR,
+                    Some(Ipv4Addr::new(203, 0, 113, 7)),
+                );
+                stream
+                    .write_all(&(reply.len() as u16).to_be_bytes())
+                    .await
+                    .unwrap();
+                stream.write_all(&reply).await.unwrap();
+                q
+            });
+            let q = query("example.com", TYPE_A);
+            let reply = forward_tcp(&q, addr).await.unwrap();
+            assert_eq!(upstream.await.unwrap(), q);
+            assert_eq!(&reply[reply.len() - 4..], &[203, 0, 113, 7]);
+        });
+    }
+
+    #[test]
+    fn udp_forwards_a_truncated_reply_unchanged() {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let addr = server.local_addr().unwrap();
+            let q = query("large.example.com", TYPE_A);
+            let q_copy = q.clone();
+            let responder = tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let (len, from) = server.recv_from(&mut buf).await.unwrap();
+                assert_eq!(&buf[..len], &q_copy);
+                let mut reply = buf[..len].to_vec();
+                reply[2] |= 0x02; // TC
+                server.send_to(&reply, from).await.unwrap();
+            });
+            let reply = forward_udp(&q, addr).await.unwrap();
+            responder.await.unwrap();
+            assert!(dns::is_truncated(&reply));
+        });
     }
 }
