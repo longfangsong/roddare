@@ -875,11 +875,7 @@ enum Daemonize {
 fn daemonize() -> Result<Daemonize> {
     use std::os::unix::io::AsRawFd;
 
-    let log_path = default_state_dir().join("roddare.log");
-    if let Some(parent) = log_path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating log directory {}", parent.display()))?;
-    }
+    let log_path = daemon_log_path()?;
 
     let mut ready_pipe = [0i32; 2];
     if unsafe { libc::pipe(ready_pipe.as_mut_ptr()) } < 0 {
@@ -933,6 +929,32 @@ fn daemonize() -> Result<Daemonize> {
         libc::dup2(log.as_raw_fd(), libc::STDERR_FILENO);
     }
     Ok(Daemonize::Child)
+}
+
+#[cfg(unix)]
+fn daemon_log_path() -> Result<PathBuf> {
+    let mut last_error = None;
+    for dir in [default_state_dir(), std::env::temp_dir()] {
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            last_error = Some(anyhow::anyhow!(
+                "creating log directory {}: {e}",
+                dir.display()
+            ));
+            continue;
+        }
+        let path = dir.join("roddare.log");
+        match std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            Ok(_) => return Ok(path),
+            Err(e) => {
+                last_error = Some(anyhow::anyhow!("opening log file {}: {e}", path.display()));
+            }
+        }
+    }
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no writable log directory")))
 }
 
 #[cfg(not(unix))]
