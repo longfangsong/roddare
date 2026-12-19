@@ -190,15 +190,24 @@ pub fn exec_spec(service: &str) -> Result<ExecSpec> {
     })
 }
 
+/// One spawned `runc exec` process and, for a TTY run, the PTY master its
+/// merged output must be read from.
+pub struct SpawnedExec {
+    pub child: tokio::process::Child,
+    pub tty_master: Option<std::fs::File>,
+}
+
 /// Spawn `runc exec` with piped stdio so its output can be streamed while it
 /// runs and its stdin fed incrementally. `interactive` keeps stdin open for the
 /// caller; otherwise the command sees an empty stdin and cannot block on it.
+/// For a TTY run, runc's output side is attached to a PTY slave so `runc exec
+/// --tty` finds a console even when the Keeper itself has no terminal.
 pub fn spawn_exec(
     service: &str,
     command: &[String],
     tty: bool,
     interactive: bool,
-) -> Result<tokio::process::Child> {
+) -> Result<SpawnedExec> {
     let spec = exec_spec(service)?;
     let mut cmd = tokio::process::Command::new("runc");
     cmd.args(["--root", RUNC_ROOT, "exec"]);
@@ -217,10 +226,62 @@ pub fn spawn_exec(
     } else {
         std::process::Stdio::null()
     });
-    cmd.stdout(std::process::Stdio::piped());
-    cmd.stderr(std::process::Stdio::piped());
-    cmd.spawn()
-        .context("spawning runc exec (is runc installed?)")
+    let tty_master = if tty {
+        let (master, slave) = open_pty()?;
+        let slave_err = slave.try_clone().context("cloning PTY slave for stderr")?;
+        cmd.stdout(std::process::Stdio::from(slave));
+        cmd.stderr(std::process::Stdio::from(slave_err));
+        Some(master)
+    } else {
+        cmd.stdout(std::process::Stdio::piped());
+        cmd.stderr(std::process::Stdio::piped());
+        None
+    };
+    let child = cmd
+        .spawn()
+        .context("spawning runc exec (is it installed?)")?;
+    Ok(SpawnedExec { child, tty_master })
+}
+
+#[cfg(unix)]
+fn open_pty() -> Result<(std::fs::File, std::fs::File)> {
+    use std::os::fd::FromRawFd;
+    let mut master = -1;
+    let mut slave = -1;
+    let status = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null(),
+        )
+    };
+    if status != 0 {
+        bail!(
+            "allocating a PTY failed: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+    let winsize = libc::winsize {
+        ws_row: 24,
+        ws_col: 80,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    unsafe {
+        let _ = libc::ioctl(master, libc::TIOCSWINSZ, &winsize);
+        let _ = libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC);
+        let _ = libc::fcntl(slave, libc::F_SETFD, libc::FD_CLOEXEC);
+    }
+    let master = unsafe { std::fs::File::from_raw_fd(master) };
+    let slave = unsafe { std::fs::File::from_raw_fd(slave) };
+    Ok((master, slave))
+}
+
+#[cfg(not(unix))]
+fn open_pty() -> Result<(std::fs::File, std::fs::File)> {
+    bail!("tty exec is only supported on Unix")
 }
 
 /// Stop and delete one container, then remove its bundle. Best-effort on stop

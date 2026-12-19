@@ -219,8 +219,11 @@ async fn run_exec(
     mut stdin_rx: mpsc::UnboundedReceiver<StdinCommand>,
     out_tx: mpsc::UnboundedSender<Bytes>,
 ) {
-    let mut child = match container::spawn_exec(&service, &command, tty, interactive) {
-        Ok(child) => child,
+    let container::SpawnedExec {
+        mut child,
+        tty_master,
+    } = match container::spawn_exec(&service, &command, tty, interactive) {
+        Ok(spawned) => spawned,
         Err(e) => {
             let _ = send_message(
                 &out_tx,
@@ -232,14 +235,31 @@ async fn run_exec(
             return;
         }
     };
-    let stdout_handle = child.stdout.take().map(|stdout| {
-        let out_tx = out_tx.clone();
-        tokio::spawn(read_output(id, ExecOutputStream::Stdout, stdout, out_tx))
-    });
-    let stderr_handle = child.stderr.take().map(|stderr| {
-        let out_tx = out_tx.clone();
-        tokio::spawn(read_output(id, ExecOutputStream::Stderr, stderr, out_tx))
-    });
+    let is_tty = tty_master.is_some();
+    let stdout_handle = match tty_master {
+        Some(master) => {
+            let reader = tokio::fs::File::from_std(master);
+            let out_tx = out_tx.clone();
+            Some(tokio::spawn(read_output(
+                id,
+                ExecOutputStream::Stdout,
+                reader,
+                out_tx,
+            )))
+        }
+        None => child.stdout.take().map(|stdout| {
+            let out_tx = out_tx.clone();
+            tokio::spawn(read_output(id, ExecOutputStream::Stdout, stdout, out_tx))
+        }),
+    };
+    let stderr_handle = if is_tty {
+        None
+    } else {
+        child.stderr.take().map(|stderr| {
+            let out_tx = out_tx.clone();
+            tokio::spawn(read_output(id, ExecOutputStream::Stderr, stderr, out_tx))
+        })
+    };
     let mut stdin = child.stdin.take();
     let mut stdin_open = stdin.is_some();
     let mut status = None;
@@ -311,7 +331,7 @@ async fn run_exec(
     }
 }
 
-async fn read_output<R: AsyncReadExt + Unpin>(
+async fn read_output<R: AsyncReadExt + Unpin + Send + 'static>(
     id: u64,
     stream: ExecOutputStream,
     mut reader: R,
