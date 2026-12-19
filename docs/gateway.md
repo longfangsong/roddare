@@ -35,7 +35,7 @@
 
    **Declared File** 不能与 Volume 的挂载路径重合或互为父子，所以 Volume 挂在 `/etc/roddare-gateway/certs`，配置文件在 `/etc/roddare-gateway/config.yaml`，`storage_dir` 也显式设为 `/etc/roddare-gateway/certs`（它恰好也是默认值）。改 Volume 挂载路径时记得同步修改 `storage_dir`。
 
-   HTTP 默认监听 80、HTTPS 默认监听 443（可用 `--http-port` / `--https-port` 覆盖，主要用于测试或非 root 运行）；raw TCP/UDP 路由各自在配置里写 `listen` 端口。需要额外端口时在 Service 上补对应的 `--port`。
+   HTTP 默认监听 80、HTTPS 默认监听 443（可用 `--http-port` / `--https-port` 覆盖，主要用于测试或非 root 运行）；raw TCP/UDP 路由各自在配置里写 `listen` 端口。需要额外端口时在 Service 上补对应的 `--port`。`--https-port` 不是 443 时，HTTP 到 HTTPS 的 301 重定向会在 `Location` 里带上该端口。ACME HTTP-01 验证固定由 ACME 服务器访问域名的 80 端口，因此 `--http-port` 不是 80 时，需要另有转发把 80 端口转到该端口。
 
 4. 外部 DNS 指向网关所在 Machine 的地址（Dynu DDNS 等由 operator 负责），并让 80/443 从公网可达。需要稳定地址时用 `--on m1` 或 Placement constraint 把 Service 固定到该 Machine。
 
@@ -63,7 +63,7 @@ roddare service run gateway \
 - `tcp.routes`: 没有 `sni` 是裸 TCP（按 `listen` 端口转发）；有 `sni`（或 `subdomain: true`）是 HostSNI 路由，TLS 在网关终止后把明文 TCP 转发给后端。
 - `udp.routes`: 按 `listen` 端口转发 UDP。
 - `acme`:
-  - `challenge: auto`：配置了 DNS provider 时用 DNS-01（支持通配符），否则用 HTTP-01（要求 80 可达）。
+  - `challenge: auto`：配置了 DNS provider 时用 DNS-01（支持通配符），否则用 HTTP-01（要求 80 可达；`--http-port` 不是 80 时需把 80 转发到该端口）。
   - `storage_dir` 默认 `/etc/roddare-gateway/certs`；ACME 账户和证书都存这里。
   - 证书在剩余有效期不足 1/3 时自动续期（90 天证书约 60 天后）。
 
