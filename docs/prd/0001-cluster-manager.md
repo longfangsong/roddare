@@ -25,7 +25,7 @@ roddare is a cluster manager with a deliberately small vocabulary. The operator 
 - The cluster picks the **Machine**, guided by **Labels**, **Placement constraints** and optional resource declarations, and moves non-pinned **Services** off a failed **Machine** on a best-effort basis.
 - Data is a named **Volume** on one **Machine**. Whatever uses it is bound to that **Machine**; data never moves.
 - **Services** reach each other by name across **Machines**.
-- The **Desired state** lives in the cluster and can be changed through four equally capable entry points: **Stack** files, one-line commands, a web interface, and a programmatic interface. It can be exported as a file at any time.
+- The **Desired state** lives in the cluster and can be changed through four equally capable entry points: declaration files, one-line commands, a web interface, and a programmatic interface. It can be exported as a file at any time (PRD 0007).
 - Setting up is one command for the first **Machine** and one command for each additional **Machine**.
 
 ## User Stories
@@ -58,16 +58,8 @@ roddare is a cluster manager with a deliberately small vocabulary. The operator 
 21. As an operator, I want to remove a **Service**, so that it stops running and leaves the **Desired state**.
 22. As an operator, I want to pull images from registries, including private ones that need credentials, so that I can run my own software.
 
-### Stacks and the Desired state
+### The Desired state
 
-23. As an operator, I want to declare a group of **Services** and **Tasks** in one file as a **Stack**, so that related things are submitted together and can live in version control.
-24. As an operator, I want submitting a **Stack** to create what is new, update what changed and remove what is no longer in the file, so that the file and the cluster do not drift apart.
-25. As an operator, I want submitting a **Stack** to leave everything outside that **Stack** untouched, so that one file cannot damage unrelated **Services**.
-26. As an operator, I want to preview what a submission would add, change and remove without applying it, so that I catch accidental deletions before they happen.
-27. As an operator, I want the preview to show differences caused by changes made outside the file, so that I notice when the web interface or a command diverged from version control.
-28. As an operator, I want the most recent submission to win regardless of entry point, so that there is a single rule for conflicts.
-29. As an operator, I want to export the current **Desired state**, in whole or per **Stack**, as a file, so that I can bring my files up to date or rebuild the cluster.
-30. As an operator, I want to remove a whole **Stack**, so that everything it declared is taken down together.
 31. As an operator, I want the cluster to keep correcting reality towards the **Desired state** without my involvement, so that a crashed **Instance** comes back by itself.
 
 ### Placement and resources
@@ -109,7 +101,7 @@ roddare is a cluster manager with a deliberately small vocabulary. The operator 
 
 ### Secrets
 
-57. As an operator, I want to store a **Secret** separately from **Service** declarations and reference it by name, so that my **Stack** files are safe to commit.
+57. As an operator, I want to store a **Secret** separately from **Service** declarations and reference it by name, so that my declaration files are safe to commit.
 58. As an operator, I want a **Secret**'s value to be impossible to read back through any entry point, so that an unlocked browser or leaked **Access key** does not expose passwords directly.
 59. As an operator, I want to replace a **Secret**'s value and have the **Services** that reference it restarted automatically, so that rotation takes one step.
 60. As an operator, I want to list **Secrets** by name with the **Services** and **Tasks** that reference them, so that I know what a rotation affects.
@@ -118,7 +110,7 @@ roddare is a cluster manager with a deliberately small vocabulary. The operator 
 ### Tasks
 
 62. As an operator, I want to declare a **Task** that runs to completion and is not restarted on success, so that jobs are not treated as crashed services.
-63. As an operator, I want a **Task** to be container-based or native, with the same **Placement constraints**, **Secrets**, **Volumes** and **Stack** membership as a **Service**, so that there is nothing new to learn.
+63. As an operator, I want a **Task** to be container-based or native, with the same **Placement constraints**, **Secrets** and **Volumes** as a **Service**, so that there is nothing new to learn.
 64. As an operator, I want to start a **Task** by hand, so that I can run a job on demand.
 65. As an operator, I want to give a **Task** a schedule, so that it runs periodically without me.
 66. As an operator, I want a scheduled start skipped while the previous **Run** is still going, so that **Runs** never overlap.
@@ -154,9 +146,7 @@ roddare is a cluster manager with a deliberately small vocabulary. The operator 
 No testing approach has been decided yet. The behaviours below are the ones the requirements depend on and that must be covered.
 
 - **Convergence**: after any submission, the cluster reaches the **Desired state**; an **Instance** that exits or fails its health check is restarted.
-- **Stack submission**: additions, updates and removals are scoped to the submitted **Stack**; nothing outside it changes; the preview matches what a real submission then does, including differences introduced outside the file.
 - **Entry-point parity**: each operation is available through the command line, the web interface and the programmatic interface, and gives the same result.
-- **Export round trip**: exporting the **Desired state** and resubmitting it to an empty cluster reproduces the same **Services**, **Tasks** and **Stacks**.
 - **Placement**: **Labels**, **Placement constraints**, architecture, operating system and declared resources are all respected; unplaceable **Services** wait with a reason and start when a **Machine** fits.
 - **Machine failure**: non-pinned **Services** are restarted elsewhere; **Pinned Services** wait; a returning **Machine**'s leftovers are cleaned up and nothing moves back.
 - **Lost contact**: **Instances** on an isolated **Machine** keep running; duplicates are resolved after contact is restored.
@@ -178,7 +168,7 @@ No testing approach has been decided yet. The behaviours below are the ones the 
 - Updates without interruption.
 - Moving **Volume** data between **Machines**, replicated or shared storage.
 - Permission levels, roles, quotas and multi-tenancy.
-- Network isolation between **Services** or **Stacks**.
+- Network isolation between **Services**.
 - Declared start order or dependencies between **Services**.
 - Building images from source.
 - Built-in resource metrics, alerting and pushed notifications.
@@ -199,3 +189,4 @@ No testing approach has been decided yet. The behaviours below are the ones the 
 - Metrics, long-term log storage and notifications are expected to be covered by software the operator deploys as ordinary **Services**, using the programmatic interface where needed.
 - Routing by domain name and certificate management has moved to PRD 0004 (the official gateway).
 - Stories 82 and 84 have moved to PRD 0003 (in-cluster access to the cluster API, and an SDK); story numbers here are kept so existing references stay valid.
+- Stories 23–30 have moved to PRD 0007 (declaration files); story numbers here are kept so existing references stay valid.

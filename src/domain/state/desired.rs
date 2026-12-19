@@ -11,6 +11,7 @@ use crate::domain::{
     AccessKeyRecord, EnvValue, MachineRecord, Secret, Service, ServiceSpec, Volume,
 };
 use anyhow::{Context, Result};
+use roddare_sdk::{Declaration, DeclarationDiff, VolumeRequest};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -385,6 +386,130 @@ impl DesiredState {
             .values()
             .filter(move |s| s.machine.as_deref() == Some(machine))
     }
+
+    /// Submit a declaration file (PRD 0007, ADR 0011): create what is new and
+    /// replace what the file declares, as a whole. Nothing the file does not
+    /// name is touched and nothing is removed. Returns what was added and
+    /// changed, by kind and name.
+    pub fn apply_declarations(
+        &mut self,
+        declarations: Vec<Declaration>,
+    ) -> Result<DeclarationDiff, String> {
+        let (volumes, services) = split_declarations(declarations)?;
+        let mut working = self.clone();
+        let mut add = BTreeSet::new();
+        let mut change = BTreeSet::new();
+
+        // Volumes before Services, so a Service may mount one the file declares.
+        for volume in &volumes {
+            if volume.machine.trim().is_empty() {
+                return Err(format!("volume '{}' needs a Machine", volume.name));
+            }
+            match working.volumes.get(&volume.name) {
+                Some(current) if current.machine == volume.machine => {}
+                Some(_) => {
+                    working
+                        .volumes
+                        .get_mut(&volume.name)
+                        .expect("looked up just above")
+                        .machine = volume.machine.clone();
+                    change.insert(Declaration::Volume(volume.clone()).label());
+                }
+                None => {
+                    working.create_volume(volume.name.clone(), volume.machine.clone())?;
+                    add.insert(Declaration::Volume(volume.clone()).label());
+                }
+            }
+        }
+        for service in &services {
+            match working.services.get(&service.name) {
+                Some(current) if current.spec == *service => {}
+                Some(_) => {
+                    working.update_service(&service.name, service.clone())?;
+                    change.insert(Declaration::Service(service.clone()).label());
+                }
+                None => {
+                    working.create_service(service.clone())?;
+                    add.insert(Declaration::Service(service.clone()).label());
+                }
+            }
+        }
+        super::place_unassigned_services(&mut working);
+        *self = working;
+        Ok(DeclarationDiff {
+            add: add.into_iter().collect(),
+            change: change.into_iter().collect(),
+        })
+    }
+
+    /// Remove what a declaration file names (PRD 0007, ADR 0011), as a whole:
+    /// Services first, then Volumes. A name the cluster no longer has is
+    /// ignored; a Volume something outside the file still mounts is refused.
+    pub fn delete_declarations(&mut self, declarations: Vec<Declaration>) -> Result<(), String> {
+        let (volumes, services) = split_declarations(declarations)?;
+        let mut working = self.clone();
+        for service in &services {
+            working.delete_service(&service.name);
+        }
+        for volume in &volumes {
+            if working.volumes.contains_key(&volume.name) {
+                working.delete_volume(&volume.name)?;
+            }
+        }
+        *self = working;
+        Ok(())
+    }
+
+    /// The whole Desired state as declaration-file objects: every Service and
+    /// every Volume, in name order. A Secret appears only as the references
+    /// inside Services, never as a declaration (ADR 0010).
+    pub fn export_declarations(&self) -> Vec<Declaration> {
+        let mut declarations: Vec<Declaration> = self
+            .services
+            .values()
+            .map(|service| Declaration::Service(service.spec.clone()))
+            .collect();
+        declarations.extend(self.volumes.values().map(|volume| {
+            Declaration::Volume(VolumeRequest {
+                name: volume.name.clone(),
+                machine: volume.machine.clone(),
+            })
+        }));
+        declarations
+    }
+}
+
+/// Split a declaration file into its Volumes and its Services, rejecting a
+/// name declared twice for the same kind. Kinds are separate namespaces, so a
+/// Volume and a Service may share a name.
+fn split_declarations(
+    declarations: Vec<Declaration>,
+) -> Result<(Vec<VolumeRequest>, Vec<ServiceSpec>), String> {
+    let mut volumes: Vec<VolumeRequest> = Vec::new();
+    let mut services: Vec<ServiceSpec> = Vec::new();
+    for declaration in declarations {
+        match declaration {
+            Declaration::Volume(volume) => {
+                if volumes.iter().any(|v| v.name == volume.name) {
+                    return Err(format!(
+                        "volume '{}' is declared twice in the file",
+                        volume.name
+                    ));
+                }
+                volumes.push(volume);
+            }
+            Declaration::Service(service) => {
+                if services.iter().any(|s| s.name == service.name) {
+                    return Err(format!(
+                        "service '{}' is declared twice in the file",
+                        service.name
+                    ));
+                }
+                services.push(service);
+            }
+        }
+    }
+    Ok((volumes, services))
 }
 
 /// Whether a Service declaration references a Secret by name.

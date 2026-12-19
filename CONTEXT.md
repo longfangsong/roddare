@@ -36,6 +36,10 @@ _Avoid_: Process service, bare-metal service
 The **Services**, **Tasks** and **Secrets** the cluster is asked to maintain, held by the cluster itself and exportable as a file at any time.
 _Avoid_: Spec, manifest, config
 
+**Declaration file**:
+A file declaring one or more **Services**, **Tasks** and **Volumes**, submitted as a whole and taking effect as a whole.
+_Avoid_: Stack, manifest, compose file, template
+
 **Observed state**:
 What the **Keepers** report about the cluster's **Machines** and **Instances**: each **Machine**'s last heartbeat and its **Instances**' current phases. The cluster keeps reality matching the **Desired state** by closing the gap from the **Observed state** to it.
 _Avoid_: Actual state, current state, reality
@@ -67,10 +71,6 @@ _Avoid_: Execution, job instance
 **Event**:
 A record of something the cluster did or observed about a **Machine**, **Service** or **Task**, and when.
 _Avoid_: Log entry, notification, alert
-
-**Stack**:
-A named group of **Services** and **Tasks** declared together in one file and submitted as a whole.
-_Avoid_: Project, namespace, group
 
 **Secret**:
 A sensitive value managed apart from **Service** declarations and referenced from them by name.
@@ -108,20 +108,23 @@ _Avoid_: Token, account, user, role
 - Which **Machines** have the software a **Native Service** needs is expressed with **Labels**
 - The cluster chooses the **Machine** for a **Service** unless a **Placement constraint** narrows the choice
 - A **Pinned Service** is bound to exactly one **Machine** and stops while that **Machine** is down
-- A **Service** belongs to at most one **Stack**; one started by a one-line command belongs to none
-- Submitting a **Stack** removes the **Services** that are no longer in its file and touches nothing outside that **Stack**
+- Submitting a declaration file creates what is new and replaces what it declares, and touches nothing else
+- A declaration in a file is complete: a field the file leaves out is dropped from the **Desired state**, while an object the file leaves out is untouched
+- Removing a declaration from a file does not remove it from the cluster; removing a **Service**, **Task** or **Volume** is an explicit act
+- A declaration file takes effect as a whole: if one of its objects is rejected, nothing changes
+- The order of objects in a declaration file does not matter; a **Volume** it declares exists before the **Services** and **Tasks** that mount it
 - When a **Machine** fails, its non-pinned **Services** are started on other **Machines**, with no promised recovery time
-- A **Service** name is unique across the whole cluster and is the name other **Services** reach it by
-- Any **Service** can reach any other **Service**; **Stacks** do not isolate
+- A **Service** name is unique across the whole cluster and is the name other **Services** reach it by; a **Volume**, **Task** or **Secret** may carry the same name as a **Service**
+- Any **Service** can reach any other **Service**; a declaration file does not isolate
 - A **Native Service** does not resolve other **Services** by name in the first implementation
 - A **Service** that no **Machine** can take stays declared and waits, showing why, until one can
 - A **Service** moved off a failed **Machine** stays where it landed when that **Machine** returns
-- A **Volume** outlives the **Services** and **Tasks** that use it; removing it is a separate, explicit act
+- A **Volume** outlives the **Services** and **Tasks** that use it; removing it is a separate, explicit act, which takes its data with it and is refused while something outside the file still mounts it
 - Several **Services** and **Tasks** may use the same **Volume**; each is thereby bound to its **Machine**
-- A **Declared File** is exported inline in the **Stack** file it was declared in, and changing it restarts the **Instance** that mounts it
+- A **Declared File** is exported inline with the **Service** that declares it, and changing it restarts the **Instance** that mounts it
 - A **Declared File** and a **Volume** never share a path inside an **Instance**
 - A **Machine** that still holds **Volumes** is not removed from the cluster unless the operator forces it
-- A **Task** follows the same rules as a **Service** (container or native, **Placement constraints**, **Secrets**, **Stack** membership) except that it is not kept alive
+- A **Task** follows the same rules as a **Service** (container or native, **Placement constraints**, **Secrets**) except that it is not kept alive
 - A **Task** produces one **Run** per start; a scheduled start is skipped while the previous **Run** is still going or the cluster cannot start it, and is never made up later
 - A failed **Run** is not retried unless the **Task** declares a retry count
 - Changing a **Secret** restarts the **Services** that reference it
@@ -129,8 +132,9 @@ _Avoid_: Token, account, user, role
 - Every **Access key** grants the same full power; an **Event** caused by an operator names the **Access key** used
 - A **Service** inside the cluster reaches the **Coordinator** by a reserved cluster-internal name, wherever the **Coordinator** runs, without an **Access key** and without a **Machine port**; an **Access key** is for operating the cluster from outside
 - A **Secret**'s value can be set and replaced but never read back
+- Exporting the **Desired state** yields one declaration file; a **Secret** appears in it only as a reference, never as a declaration, so a rebuilt cluster needs its **Secrets** set again
 - The command line, the web interface and the programmatic interface can each do everything the others can
-- Whatever was submitted last wins, whichever way it came in; a **Stack** file overrides changes made to its **Services** elsewhere
+- Whatever was submitted last wins, whichever way it came in; a declaration file overrides changes made to its **Services** elsewhere
 - A declaration file and a one-line command are two ways of changing the same **Desired state**
 
 ## Example dialogue

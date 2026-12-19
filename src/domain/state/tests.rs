@@ -1287,3 +1287,188 @@ fn secrets_have_unique_usable_names_and_round_trip_persistence() {
     assert!(!state.update_secret("nope", "v".into()));
     assert_eq!(state.secrets["key"].value, "v2");
 }
+
+// ---- Declaration files (PRD 0007, ADR 0011) ----
+
+use crate::domain::{EnvValue, SecretRef};
+use roddare_sdk::{Declaration, VolumeRequest};
+
+fn service_declaration(name: &str) -> Declaration {
+    Declaration::Service(spec(name))
+}
+
+fn volume_declaration(name: &str, machine: &str) -> Declaration {
+    Declaration::Volume(VolumeRequest {
+        name: name.into(),
+        machine: machine.into(),
+    })
+}
+
+fn mounted(name: &str, volume: &str) -> ServiceSpec {
+    let mut spec = spec(name);
+    spec.mounts.push(crate::domain::Mount {
+        volume: volume.into(),
+        path: "/data".into(),
+    });
+    spec
+}
+
+#[test]
+fn apply_creates_and_replaces_and_never_removes() {
+    let mut state = state_with_machines(&["m1"]);
+    state.create_service(spec("outside")).unwrap();
+
+    let diff = state
+        .apply_declarations(vec![
+            volume_declaration("data", "m1"),
+            service_declaration("web"),
+        ])
+        .unwrap();
+    assert_eq!(diff.add, vec!["service/web", "volume/data"]);
+    assert!(diff.change.is_empty());
+    assert_eq!(state.services["web"].machine.as_deref(), Some("m1"));
+
+    // A declaration is complete: a field the file leaves out is dropped.
+    let mut web = spec("web");
+    web.ports = vec![MachinePort {
+        port: 8080,
+        protocol: PortProtocol::Tcp,
+        bind: PortBind::Any,
+    }];
+    let diff = state
+        .apply_declarations(vec![Declaration::Service(web)])
+        .unwrap();
+    assert_eq!(diff.change, vec!["service/web"]);
+    assert_eq!(state.services["web"].spec.ports.len(), 1);
+    let diff = state
+        .apply_declarations(vec![service_declaration("web")])
+        .unwrap();
+    assert_eq!(diff.change, vec!["service/web"]);
+    assert!(state.services["web"].spec.ports.is_empty());
+
+    // What the file does not name is untouched, and nothing is removed.
+    assert!(state.services.contains_key("outside"));
+    assert!(state.volumes.contains_key("data"));
+    assert_eq!(state.services["web"].machine.as_deref(), Some("m1"));
+}
+
+#[test]
+fn a_rejected_object_leaves_the_state_as_it_was() {
+    let mut state = state_with_machines(&["m1"]);
+    state.create_service(spec("outside")).unwrap();
+    let before = state.clone();
+
+    // 'web' mounts a Volume neither the file nor the cluster declares.
+    let err = state
+        .apply_declarations(vec![
+            service_declaration("api"),
+            Declaration::Service(mounted("web", "missing")),
+        ])
+        .unwrap_err();
+    assert!(err.contains("missing"), "{err}");
+    assert_eq!(state, before);
+
+    // A name declared twice for one kind is rejected; kinds are separate
+    // namespaces, so a Volume and a Service may share a name.
+    let err = state
+        .apply_declarations(vec![service_declaration("api"), service_declaration("api")])
+        .unwrap_err();
+    assert!(err.contains("twice"), "{err}");
+    state
+        .apply_declarations(vec![
+            volume_declaration("api", "m1"),
+            service_declaration("api"),
+        ])
+        .unwrap();
+    assert!(state.services.contains_key("api"));
+    assert!(state.volumes.contains_key("api"));
+}
+
+#[test]
+fn order_in_the_file_does_not_matter() {
+    let mut state = state_with_machines(&["m1"]);
+    // The Service comes before the Volume it mounts.
+    state
+        .apply_declarations(vec![
+            Declaration::Service(mounted("web", "data")),
+            volume_declaration("data", "m1"),
+        ])
+        .unwrap();
+    assert_eq!(state.services["web"].machine.as_deref(), Some("m1"));
+}
+
+#[test]
+fn delete_removes_what_the_file_names_and_refuses_a_volume_still_in_use() {
+    let mut state = state_with_machines(&["m1"]);
+    state
+        .apply_declarations(vec![
+            Declaration::Service(mounted("web", "data")),
+            volume_declaration("data", "m1"),
+        ])
+        .unwrap();
+
+    // A name the cluster no longer has is ignored.
+    state
+        .delete_declarations(vec![service_declaration("gone")])
+        .unwrap();
+
+    // A Service outside the file mounts the Volume: refused, nothing removed.
+    state.create_service(mounted("other", "data")).unwrap();
+    let before = state.clone();
+    let err = state
+        .delete_declarations(vec![
+            service_declaration("web"),
+            volume_declaration("data", "m1"),
+        ])
+        .unwrap_err();
+    assert!(err.contains("other"), "{err}");
+    assert_eq!(state, before);
+
+    // The file's own Services and the Volume they mount go together.
+    state
+        .delete_declarations(vec![service_declaration("other")])
+        .unwrap();
+    state
+        .delete_declarations(vec![
+            service_declaration("web"),
+            volume_declaration("data", "m1"),
+        ])
+        .unwrap();
+    assert!(state.services.is_empty());
+    assert!(state.volumes.is_empty());
+}
+
+#[test]
+fn export_round_trips_into_an_empty_cluster_and_carries_no_secret_value() {
+    let mut state = state_with_machines(&["m1"]);
+    state
+        .create_secret("password".into(), "hunter2".into())
+        .unwrap();
+    let mut web = spec("web");
+    web.env.insert(
+        "PW".into(),
+        EnvValue::Secret(SecretRef {
+            secret: "password".into(),
+        }),
+    );
+    state
+        .apply_declarations(vec![
+            Declaration::Service(web),
+            volume_declaration("data", "m1"),
+        ])
+        .unwrap();
+
+    let file = roddare_sdk::render_declarations(&state.export_declarations()).unwrap();
+    assert!(!file.contains("hunter2"), "{file}");
+    assert!(file.contains("secret: password"), "{file}");
+
+    let mut rebuilt = state_with_machines(&["m1"]);
+    rebuilt
+        .create_secret("password".into(), "hunter2".into())
+        .unwrap();
+    rebuilt
+        .apply_declarations(roddare_sdk::parse_declarations(file.as_bytes()).unwrap())
+        .unwrap();
+    assert_eq!(rebuilt.services, state.services);
+    assert_eq!(rebuilt.volumes, state.volumes);
+}

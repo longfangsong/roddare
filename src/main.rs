@@ -85,6 +85,30 @@ enum Cmd {
         #[arg(long = "label", short = 'l')]
         labels: Vec<String>,
     },
+    /// Submit a declaration file: create what is new, replace what it declares.
+    Apply {
+        /// The declaration file to submit (YAML or JSON).
+        #[arg(short = 'f', long = "file")]
+        file: PathBuf,
+        /// Report what would be added and changed without applying it.
+        #[arg(long)]
+        dry_run: bool,
+        /// Print the result as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove everything a declaration file names.
+    Delete {
+        /// The declaration file naming what to remove.
+        #[arg(short = 'f', long = "file")]
+        file: PathBuf,
+    },
+    /// Export the whole Desired state as a declaration file.
+    Export {
+        /// Write to this file instead of standard output.
+        #[arg(short = 'o', long = "output")]
+        output: Option<PathBuf>,
+    },
     /// Declare and inspect Services.
     Service {
         #[command(subcommand)]
@@ -422,6 +446,13 @@ async fn main() -> Result<()> {
                 _ = shutdown_signal() => Ok(()),
             }
         }
+        Cmd::Apply {
+            file,
+            dry_run,
+            json,
+        } => client::apply_declarations(&api, &file, dry_run, json).await,
+        Cmd::Delete { file } => client::delete_declarations(&api, &file).await,
+        Cmd::Export { output } => client::export_desired_state(&api, output.as_deref()).await,
         Cmd::Service { cmd } => match cmd {
             ServiceCmd::Run {
                 name,

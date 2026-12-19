@@ -307,7 +307,7 @@ pub enum ExecStreamMessage {
 }
 
 /// A Volume to declare: its name and the Machine it lives on.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VolumeRequest {
     pub name: String,
     pub machine: String,
@@ -378,6 +378,106 @@ pub struct AccessKeyRequest {
 pub struct AccessKeyCreated {
     pub name: String,
     pub key: String,
+}
+
+// ---- Declaration files -----------------------------------------------------
+
+/// One object in a **Declaration file** (PRD 0007): its `kind` says what it is,
+/// and the object names itself. Order inside a file is irrelevant.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum Declaration {
+    Service(ServiceSpec),
+    Volume(VolumeRequest),
+}
+
+impl Declaration {
+    /// How a diff names it: `service/web`, `volume/data`.
+    pub fn label(&self) -> String {
+        match self {
+            Declaration::Service(spec) => format!("service/{}", spec.name),
+            Declaration::Volume(volume) => format!("volume/{}", volume.name),
+        }
+    }
+}
+
+/// What submitting a declaration file would add and change, by kind and name.
+/// `apply` removes nothing, so there is no removal column.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeclarationDiff {
+    #[serde(default)]
+    pub add: Vec<String>,
+    #[serde(default)]
+    pub change: Vec<String>,
+}
+
+/// Read a declaration file: one YAML document per object. JSON is a subset of
+/// YAML, so the same reader takes both. Empty documents are skipped.
+pub fn parse_declarations(body: &[u8]) -> Result<Vec<Declaration>, String> {
+    let mut declarations = Vec::new();
+    for document in serde_yaml::Deserializer::from_slice(body) {
+        let value = serde_yaml::Value::deserialize(document)
+            .map_err(|e| format!("invalid declaration file: {e}"))?;
+        if value.is_null() {
+            continue;
+        }
+        declarations.push(
+            Declaration::deserialize(value).map_err(|e| format!("invalid declaration: {e}"))?,
+        );
+    }
+    Ok(declarations)
+}
+
+/// Write declarations as a declaration file: one YAML document per object.
+pub fn render_declarations(declarations: &[Declaration]) -> Result<String, String> {
+    let mut file = String::new();
+    for declaration in declarations {
+        if !file.is_empty() {
+            file.push_str("---\n");
+        }
+        file.push_str(
+            &serde_yaml::to_string(declaration)
+                .map_err(|e| format!("writing declarations: {e}"))?,
+        );
+    }
+    Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_declaration_file_round_trips_and_skips_empty_documents() {
+        let file = b"kind: volume\nname: data\nmachine: m1\n---\n\n---\nkind: service\nname: web\nimage: nginx:alpine\n";
+        let declarations = parse_declarations(file).unwrap();
+        assert_eq!(declarations.len(), 2);
+        assert_eq!(declarations[0].label(), "volume/data");
+        assert_eq!(declarations[1].label(), "service/web");
+
+        let rendered = render_declarations(&declarations).unwrap();
+        assert!(rendered.contains("kind: volume"), "{rendered}");
+        assert!(rendered.contains("---"), "{rendered}");
+        assert_eq!(
+            parse_declarations(rendered.as_bytes()).unwrap(),
+            declarations
+        );
+    }
+
+    #[test]
+    fn json_is_a_declaration_file_too() {
+        let file = br#"{"kind":"service","name":"web","image":"nginx:alpine"}"#;
+        let declarations = parse_declarations(file).unwrap();
+        assert_eq!(declarations.len(), 1);
+        assert_eq!(declarations[0].label(), "service/web");
+    }
+
+    #[test]
+    fn an_empty_file_declares_nothing_and_an_unknown_kind_is_refused() {
+        assert!(parse_declarations(b"").unwrap().is_empty());
+        let err = parse_declarations(b"kind: task\nname: backup\n").unwrap_err();
+        assert!(err.contains("task"), "{err}");
+    }
 }
 
 // ---- Client ----------------------------------------------------------------
@@ -510,6 +610,54 @@ impl Client {
             return Err(Self::api_error(resp).await);
         }
         resp.json().await.map_err(|e| Error::Decode(e.to_string()))
+    }
+
+    /// Post a declaration file (YAML or JSON) and return the response.
+    async fn send_declarations(&self, path: &str, file: &[u8]) -> Result<reqwest::Response, Error> {
+        let resp = self
+            .request(Method::POST, path)
+            .header("content-type", "application/yaml")
+            .body(file.to_vec())
+            .send()
+            .await
+            .map_err(|e| Error::Unreachable {
+                url: self.base.clone(),
+                message: e.to_string(),
+            })?;
+        if resp.status().is_success() {
+            return Ok(resp);
+        }
+        Err(Self::api_error(resp).await)
+    }
+
+    // ---- Declaration files ----
+
+    /// Submit a declaration file: create what is new, replace what it declares.
+    /// With `dry_run`, nothing changes and the answer says what would.
+    pub async fn apply_declarations(
+        &self,
+        file: &[u8],
+        dry_run: bool,
+    ) -> Result<DeclarationDiff, Error> {
+        let path = if dry_run {
+            "/api/v1/apply?dry_run=true"
+        } else {
+            "/api/v1/apply"
+        };
+        let resp = self.send_declarations(path, file).await?;
+        resp.json().await.map_err(|e| Error::Decode(e.to_string()))
+    }
+
+    /// Remove what a declaration file names.
+    pub async fn delete_declarations(&self, file: &[u8]) -> Result<(), Error> {
+        self.send_declarations("/api/v1/delete", file).await?;
+        Ok(())
+    }
+
+    /// The whole Desired state as a declaration file.
+    pub async fn desired_state(&self) -> Result<String, Error> {
+        let resp = self.send(Method::GET, "/api/v1/desired-state").await?;
+        resp.text().await.map_err(|e| Error::Decode(e.to_string()))
     }
 
     async fn send_empty(
