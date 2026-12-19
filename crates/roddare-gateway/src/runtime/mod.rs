@@ -12,20 +12,22 @@ use crate::certs::{CertMap, SniResolver};
 use crate::config::{self, Ports, ResolvedConfig};
 use anyhow::{Context, Result};
 use bytes::Bytes;
-use http_body_util::Full;
+use http_body_util::combinators::UnsyncBoxBody;
 use hyper_util::client::legacy::Client as HyperClient;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
 use rustls::server::ResolvesServerCert;
 use rustls::sign::CertifiedKey;
 use std::collections::HashMap;
+use std::error::Error;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::sync::Notify;
 use tokio_rustls::TlsAcceptor;
 
-pub(crate) type HttpClient = HyperClient<HttpConnector, Full<Bytes>>;
+pub(crate) type GatewayBody = UnsyncBoxBody<Bytes, Box<dyn Error + Send + Sync>>;
+pub(crate) type HttpClient = HyperClient<HttpConnector, GatewayBody>;
 
 pub struct GatewayState {
     config: RwLock<Arc<ResolvedConfig>>,

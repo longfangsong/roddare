@@ -65,6 +65,10 @@ roddare service run gateway \
   - `storage_dir` 默认 `/etc/roddare-gateway/certs`；ACME 账户和证书都存这里。
   - 证书在剩余有效期不足 1/3 时自动续期（90 天证书约 60 天后）。
 
+## HTTP 转发
+
+HTTP 路由流式转发请求和响应体（SSE 等不会被缓冲），并支持 WebSocket 等 `Connection: Upgrade` 协议升级；升级后的连接在客户端与后端之间双向透传。
+
 ## DNS provider
 
 ### Dynu（内置）

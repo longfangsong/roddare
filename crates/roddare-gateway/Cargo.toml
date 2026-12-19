@@ -8,6 +8,7 @@ anyhow = "1.0.105"
 bytes = "1"
 clap = { version = "4.6.10", features = ["derive", "env"] }
 http = "1"
+http-body = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server", "client"] }
 hyper-util = { version = "0.1", features = ["tokio", "client-legacy", "http1", "server"] }
