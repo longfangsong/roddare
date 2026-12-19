@@ -63,6 +63,11 @@ struct Cli {
     #[arg(long, global = true, env = "RODDARE_ACCESS_KEY")]
     access_key: Option<String>,
 
+    /// File holding `RODDARE_ACCESS_KEY`, read when `--access-key` is not
+    /// given and passed to the installed service.
+    #[arg(long, global = true, env = "RODDARE_ACCESS_KEY_FILE")]
+    access_key_file: Option<PathBuf>,
+
     /// PEM certificate to trust when the Coordinator's external listener uses
     /// TLS.
     #[arg(long, global = true, env = "RODDARE_COORDINATOR_CERT")]
@@ -98,7 +103,7 @@ enum Cmd {
         /// PEM private key for optional TLS on the external listener.
         #[arg(long)]
         tls_key: Option<PathBuf>,
-        /// Install and enable a systemd unit so the Coordinator and Keeper
+        /// Install and enable the boot service so the Coordinator and Keeper
         /// start at boot.
         #[arg(long)]
         install_service: bool,
@@ -114,7 +119,7 @@ enum Cmd {
         /// Custom label for this Machine (k=v), repeatable.
         #[arg(long = "label", short = 'l')]
         labels: Vec<String>,
-        /// Install and enable a systemd unit so the Keeper starts at boot.
+        /// Install and enable the boot service so the Keeper starts at boot.
         #[arg(long)]
         install_service: bool,
     },
@@ -280,7 +285,8 @@ enum ServiceCmd {
     },
     /// Remove a Service.
     Rm { name: String },
-    /// Install and enable a systemd unit so this Machine runs roddare at boot.
+    /// Install and enable the boot service (systemd or launchd) so this
+    /// Machine runs roddare at boot.
     Install {
         /// Coordinator address for a Keeper (same as `join`).
         coordinator_addr: Option<String>,
@@ -302,14 +308,11 @@ enum ServiceCmd {
         /// PEM private key for optional TLS on the external listener.
         #[arg(long)]
         tls_key: Option<PathBuf>,
-        /// File holding RODDARE_ACCESS_KEY for the unit.
-        #[arg(long)]
-        access_key_file: Option<PathBuf>,
         /// Role to install: coordinator or keeper (inferred when omitted).
         #[arg(long)]
         role: Option<String>,
     },
-    /// Remove the systemd unit installed for this Machine.
+    /// Remove the installed boot service for this Machine.
     Uninstall,
 }
 
@@ -396,9 +399,11 @@ fn main() -> Result<()> {
 }
 
 async fn async_main(cli: Cli, preset_init_key: Option<String>) -> Result<()> {
+    let access_key = effective_access_key(&cli);
+    let access_key_file = unit_access_key_file(&cli)?;
     let api = build_api_client(
         &cli.coordinator,
-        cli.access_key.as_deref(),
+        access_key.as_deref(),
         cli.coordinator_cert.as_deref(),
     )?;
     match cli.cmd {
@@ -416,12 +421,13 @@ async fn async_main(cli: Cli, preset_init_key: Option<String>) -> Result<()> {
                 listen,
                 state,
                 parse_key_values(&labels)?,
-                cli.access_key.clone(),
+                access_key.clone(),
                 cli.coordinator_cert.clone(),
                 tls_cert,
                 tls_key,
                 install_service,
                 preset_init_key,
+                access_key_file.clone(),
             )
             .await
         }
@@ -437,20 +443,16 @@ async fn async_main(cli: Cli, preset_init_key: Option<String>) -> Result<()> {
                     .unwrap_or(cli.coordinator.as_str()),
             );
             let labels = parse_key_values(&labels)?;
-            let access_key = if install_service {
-                let (key_file, key) = resolve_access_key(cli.access_key.clone(), None);
+            if install_service {
                 let unit = build_keeper_unit(
                     &coordinator,
                     &name,
                     &labels,
                     cli.coordinator_cert.as_deref(),
-                    key_file,
+                    &access_key_file,
                 )?;
-                install_unit(&unit, key.as_deref())?;
-                key.or_else(|| cli.access_key.clone())
-            } else {
-                cli.access_key.clone()
-            };
+                install_unit(&unit, &access_key_file, access_key.as_deref())?;
+            }
             let cfg = application::keeper::Config {
                 machine: name,
                 coordinator,
@@ -510,7 +512,6 @@ async fn async_main(cli: Cli, preset_init_key: Option<String>) -> Result<()> {
                 labels,
                 tls_cert,
                 tls_key,
-                access_key_file,
                 role,
             } => {
                 let labels = parse_key_values(&labels)?;
@@ -533,8 +534,6 @@ async fn async_main(cli: Cli, preset_init_key: Option<String>) -> Result<()> {
                     None if coordinator_given => "keeper",
                     None => "coordinator",
                 };
-                let (key_file, key) =
-                    resolve_access_key(cli.access_key.clone(), access_key_file.as_deref());
                 let unit = if role == "coordinator" {
                     build_init_unit(
                         &name,
@@ -546,7 +545,7 @@ async fn async_main(cli: Cli, preset_init_key: Option<String>) -> Result<()> {
                         cli.coordinator_cert.as_deref(),
                         tls_cert.as_deref(),
                         tls_key.as_deref(),
-                        key_file,
+                        &access_key_file,
                     )?
                 } else {
                     let coordinator = normalize_url(
@@ -559,13 +558,13 @@ async fn async_main(cli: Cli, preset_init_key: Option<String>) -> Result<()> {
                         &name,
                         &labels,
                         cli.coordinator_cert.as_deref(),
-                        key_file,
+                        &access_key_file,
                     )?
                 };
-                install_unit(&unit, key.as_deref())
+                install_unit(&unit, &access_key_file, access_key.as_deref())
             }
             ServiceCmd::Uninstall => {
-                infra::systemd::uninstall()?;
+                infra::service::uninstall()?;
                 println!("service unit removed");
                 Ok(())
             }
@@ -679,6 +678,7 @@ async fn cmd_init(
     tls_key: Option<PathBuf>,
     install_service: bool,
     preset_key: Option<String>,
+    access_key_file: PathBuf,
 ) -> Result<()> {
     let mut desired = domain::load(&state_path).await?;
     let initial_key = if desired.access_keys.is_empty() {
@@ -694,7 +694,7 @@ async fn cmd_init(
     let keeper_key = access_key.or(preset_key).or(initial_key);
 
     if install_service {
-        let (key_file, key) = resolve_access_key(keeper_key.clone(), None);
+        let key_file = access_key_file;
         let unit = build_init_unit(
             &name,
             &listen,
@@ -703,9 +703,9 @@ async fn cmd_init(
             coordinator_cert.as_deref(),
             tls_cert.as_deref(),
             tls_key.as_deref(),
-            key_file,
+            &key_file,
         )?;
-        install_unit(&unit, key.as_deref())?;
+        install_unit(&unit, &key_file, keeper_key.as_deref())?;
     }
 
     let coord = Arc::new(application::coordinator::CoordinatorAppService::new(
@@ -962,21 +962,26 @@ fn daemonize() -> Result<Daemonize> {
     Ok(Daemonize::Child)
 }
 
-fn resolve_access_key(
-    provided: Option<String>,
-    explicit_file: Option<&Path>,
-) -> (Option<PathBuf>, Option<String>) {
-    let path = explicit_file
-        .map(Path::to_path_buf)
-        .unwrap_or_else(infra::systemd::default_access_key_file);
-    let key = provided.or_else(|| infra::systemd::read_access_key_file(&path).ok());
-    let abs = absolute_path(&path).unwrap_or(path);
-    let file = if key.is_some() || abs.exists() {
-        Some(abs)
-    } else {
-        None
-    };
-    (file, key)
+/// The Access key this process runs with: `--access-key`, or the key file the
+/// installed service also reads.
+fn effective_access_key(cli: &Cli) -> Option<String> {
+    cli.access_key.clone().or_else(|| {
+        let path = cli
+            .access_key_file
+            .clone()
+            .unwrap_or_else(infra::service::default_access_key_file);
+        infra::service::read_access_key_file(&path).ok()
+    })
+}
+
+/// The Access key file the service will read, made absolute because a service
+/// does not start in the operator's working directory.
+fn unit_access_key_file(cli: &Cli) -> Result<PathBuf> {
+    let path = cli
+        .access_key_file
+        .clone()
+        .unwrap_or_else(infra::service::default_access_key_file);
+    absolute_path(&path)
 }
 
 fn absolute_path(path: &Path) -> Result<PathBuf> {
@@ -998,9 +1003,16 @@ fn unit_environment() -> BTreeMap<String, String> {
     env
 }
 
-fn push_global_unit_args(args: &mut Vec<String>, coordinator_cert: Option<&Path>) -> Result<()> {
-    // systemd supervises the foreground process, so it must not fork itself.
+fn push_global_unit_args(
+    args: &mut Vec<String>,
+    coordinator_cert: Option<&Path>,
+    access_key_file: &Path,
+) -> Result<()> {
+    // The service manager supervises the foreground process, so it must not
+    // fork itself.
     args.push("--foreground".to_string());
+    args.push("--access-key-file".to_string());
+    args.push(display_absolute(access_key_file)?);
     if let Some(cert) = coordinator_cert {
         args.push("--coordinator-cert".to_string());
         args.push(display_absolute(cert)?);
@@ -1017,10 +1029,10 @@ fn build_init_unit(
     coordinator_cert: Option<&Path>,
     tls_cert: Option<&Path>,
     tls_key: Option<&Path>,
-    access_key_file: Option<PathBuf>,
-) -> Result<infra::systemd::Unit> {
+    access_key_file: &Path,
+) -> Result<infra::service::Unit> {
     let mut args = Vec::new();
-    push_global_unit_args(&mut args, coordinator_cert)?;
+    push_global_unit_args(&mut args, coordinator_cert, access_key_file)?;
     args.push("init".to_string());
     args.push("--name".to_string());
     args.push(name.to_string());
@@ -1040,12 +1052,12 @@ fn build_init_unit(
         args.push("--tls-key".to_string());
         args.push(display_absolute(key)?);
     }
-    Ok(infra::systemd::Unit {
+    Ok(infra::service::Unit {
         description: format!("roddare Coordinator and Keeper for {name}"),
         executable: std::env::current_exe().context("locating the roddare executable")?,
         args,
         environment: unit_environment(),
-        access_key_file,
+        log_file: default_state_dir().join("roddare.log"),
     })
 }
 
@@ -1054,10 +1066,10 @@ fn build_keeper_unit(
     name: &str,
     labels: &BTreeMap<String, String>,
     coordinator_cert: Option<&Path>,
-    access_key_file: Option<PathBuf>,
-) -> Result<infra::systemd::Unit> {
+    access_key_file: &Path,
+) -> Result<infra::service::Unit> {
     let mut args = vec!["--coordinator".to_string(), coordinator.to_string()];
-    push_global_unit_args(&mut args, coordinator_cert)?;
+    push_global_unit_args(&mut args, coordinator_cert, access_key_file)?;
     args.push("join".to_string());
     args.push("--name".to_string());
     args.push(name.to_string());
@@ -1065,26 +1077,21 @@ fn build_keeper_unit(
         args.push("--label".to_string());
         args.push(format!("{key}={value}"));
     }
-    Ok(infra::systemd::Unit {
+    Ok(infra::service::Unit {
         description: format!("roddare Keeper for {name}"),
         executable: std::env::current_exe().context("locating the roddare executable")?,
         args,
         environment: unit_environment(),
-        access_key_file,
+        log_file: default_state_dir().join("roddare.log"),
     })
 }
 
-fn install_unit(unit: &infra::systemd::Unit, access_key: Option<&str>) -> Result<()> {
-    let path = infra::systemd::install(unit, access_key)?;
-    println!("installed service unit {}", path.display());
-    #[cfg(target_os = "macos")]
-    println!("start it with `sudo launchctl kickstart -k system/org.roddare`");
-    #[cfg(not(target_os = "macos"))]
-    println!(
-        "start it with `systemctl start {}`; follow logs with `journalctl -u {} -f`",
-        infra::systemd::UNIT_NAME,
-        infra::systemd::UNIT_NAME
-    );
+fn install_unit(
+    unit: &infra::service::Unit,
+    key_file: &Path,
+    access_key: Option<&str>,
+) -> Result<()> {
+    infra::service::install(unit, access_key.map(|key| (key_file, key)))?;
     Ok(())
 }
 
@@ -1423,7 +1430,9 @@ mod tests {
     #[test]
     fn service_units_supervise_foreground_processes() {
         let labels = BTreeMap::from([("gpu".to_string(), "true".to_string())]);
-        let keeper = build_keeper_unit("http://10.0.0.1:7777", "m2", &labels, None, None).unwrap();
+        let key_file = Path::new("/etc/roddare/access-key");
+        let keeper =
+            build_keeper_unit("http://10.0.0.1:7777", "m2", &labels, None, key_file).unwrap();
         assert!(keeper.args.contains(&"--foreground".to_string()));
         assert!(keeper.args.contains(&"--coordinator".to_string()));
         assert!(keeper.args.contains(&"--name".to_string()));
@@ -1437,10 +1446,11 @@ mod tests {
             None,
             None,
             None,
-            None,
+            key_file,
         )
         .unwrap();
         assert!(init.args.contains(&"--foreground".to_string()));
+        assert!(init.args.contains(&"--access-key-file".to_string()));
         assert!(init.args.contains(&"--listen".to_string()));
         assert!(init.args.contains(&"--state".to_string()));
     }

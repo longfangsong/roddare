@@ -33,22 +33,24 @@ in the foreground for debugging or to let another supervisor manage it.
 
 Add `--install-service` to `init` or `join` to also register the process for
 boot autostart with the platform service manager: systemd on Linux
-(`roddare.service`) or launchd on macOS (`org.roddare`). The service re-runs
-the same role with the flags used, writes the Access key to
-`/etc/roddare/access-key` (loaded from a file, not the command line), restarts
-on failure, and logs to the journal on Linux or `<state-dir>/roddare.log` on
-macOS. The service runs the process with `--foreground`:
+(`roddare.service`) or launchd on macOS (`org.roddare`). Both platforms behave
+the same way: the service re-runs the same role with the flags used, reads the
+Access key from `/etc/roddare/access-key` through `--access-key-file` (so the
+key is neither in the unit file nor on the command line), restarts on failure,
+and writes its output to `<state-dir>/roddare.log`. The unit is enabled for
+boot, not started — the process you just ran keeps serving:
 
 ```sh
 systemctl status roddare          # Linux
-journalctl -u roddare -f          # Linux
+systemctl start roddare           # Linux, once you stopped the manual run
 sudo launchctl print system/org.roddare  # macOS
+sudo launchctl bootstrap system /Library/LaunchDaemons/org.roddare.plist  # macOS
 ```
 
 To install the service without running the process in the background, use
 `roddare service install` with the same flags (`--name`, `--listen`, `--state`,
 `--label`, `--coordinator`). Remove it with `roddare service uninstall`, which
-disables the service and removes the service and Access key files.
+stops and disables the service and removes the service and Access key files.
 
 Then declare Services from anywhere that can reach the Coordinator:
 
