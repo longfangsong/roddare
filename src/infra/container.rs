@@ -253,8 +253,8 @@ fn open_pty() -> Result<(std::fs::File, std::fs::File)> {
             &mut master,
             &mut slave,
             std::ptr::null_mut(),
-            std::ptr::null(),
-            std::ptr::null(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
         )
     };
     if status != 0 {
