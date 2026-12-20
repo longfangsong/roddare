@@ -44,6 +44,13 @@ tail -f /var/lib/roddare/roddare.log      # macOS
 `sudo sh -s -- uninstall` stops and disables the service and removes the
 service file and the Access key file.
 
+To install only the `roddare` CLI into PATH, without installing runtime
+dependencies or setting up or starting a service, run:
+
+```sh
+curl -fsSL https://github.com/longfangsong/roddare/raw/main/scripts/install.sh | sh -s -- cli
+```
+
 ## Trying it out
 
 On the first Machine:
