@@ -247,7 +247,48 @@ Keeper 打开的长连接双向流：请求体和响应体都是按行分隔的 
 
 成功返回 `204`；引用它的 Service 保持声明并等待，直到同名 Secret 再次创建。
 
-Secret 的值由 Coordinator 保存在 Desired state 文件中，以便下发给 Keeper；**导出 Desired state 时不带值**（只保留 Secret 名称/引用，重建集群时由 operator 重新提交值）。
+Secret 的值由 Coordinator 保存在 Desired state 文件中，以便下发给 Keeper；**导出 Desired state 时不带值**（只保留 Service 里的引用，重建集群时由 operator 重新提交值）。
+
+### 声明文件（Declaration files）
+
+**Declaration file** 是一个 YAML 文件，可声明任意多个 **Service** 和 **Volume**：每份文档一个对象，自带 `kind`（`service` / `volume`）和 `name`。JSON 是合法的 YAML，所以同样接受。文档顺序无关，空文档被跳过。
+
+```yaml
+kind: volume
+name: data
+machine: m1
+---
+kind: service
+name: web
+image: nginx:alpine
+mounts:
+  - volume: data
+    path: /data
+ports:
+  - port: 8080
+```
+
+集群不保存“这份文件声明了什么”：没有分组对象、没有归属、没有 last-applied 记录（ADR 0011）。
+
+#### `POST /api/v1/apply`
+
+请求体是声明文件。创建新的对象、替换文件里声明的已有对象，**不删除任何东西**；文件里没有的对象不受影响；文件里某个对象没写的字段从 Desired state 中消失（声明是完整的）。Volume 先于 Service 生效，所以同一个文件里的 Service 可以挂载同文件声明的 Volume。整个文件要么全部生效，要么一样都不变；被拒绝时错误信息指出是哪个对象、为什么。
+
+成功返回 `200` 和 `DeclarationDiff`，按 `kind/name` 列出新增和变更：
+
+```json
+{ "add": ["service/web", "volume/data"], "change": [] }
+```
+
+带 `?dry_run=true` 时只预览、不改 Desired state，返回同样的结构。
+
+#### `POST /api/v1/delete`
+
+请求体是声明文件。删除文件里写着的对象，整体生效：先 **Service** 后 **Volume**。集群里已经没有的名字被忽略；**Volume** 仍被文件外的 **Service** 挂载时返回 `409` 并列出使用者，一个都不删。成功返回 `204`。
+
+#### `GET /api/v1/desired-state`
+
+返回整个 Desired state，格式就是声明文件本身（`Content-Type: application/yaml`），可直接 `apply` 到空集群重建。**Secret** 只以 **Service** 里的引用出现：没有 Secret 文档，也没有任何 Secret 值（ADR 0010）。
 
 ### Access keys
 
@@ -295,6 +336,12 @@ let client = Client::at("http://192.168.139.99:7777").access_key("…");
 
 let services = client.service_list().await?;
 let view = client.service_create(&spec).await?;
+
+// 声明文件：提交、预览、删除、导出
+let diff = client.apply_declarations(file_bytes, false).await?;
+let preview = client.apply_declarations(file_bytes, true).await?;
+client.delete_declarations(file_bytes).await?;
+let yaml = client.desired_state().await?;
 ```
 
 错误类型区分 `Error::Unreachable`（连不上 Coordinator）与 `Error::Api { status, message }`（API 拒绝）。

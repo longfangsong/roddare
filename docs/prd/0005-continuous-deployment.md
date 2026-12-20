@@ -20,7 +20,7 @@ It does not build images: it deploys images that are already in a registry. It d
 
 This version rests on three core capabilities, which are implemented first:
 
-- submitting a **Stack** — create what is new, update what changed and remove what is no longer in the file, scoped to that **Stack** (PRD 0001 stories 23–25);
+- submitting a declaration file — create what is new and replace what it declares (PRD 0007);
 - **Secrets** whose values reach a **Service** as environment variables, with replacing one restarting its referencing **Services** (PRD 0001 stories 57–61);
 - **Declared Files** — content declared inline in a **Service** and mounted read-only into its **Instance** (PRD 0006), which is how the continuous deployment **Service** carries its own `config.yaml`.
 
@@ -122,7 +122,7 @@ This version rests on three core capabilities, which are implemented first:
 ## Further Notes
 
 - The tool is an ordinary **Service**; `CONTEXT.md` gains no new concept for it.
-- It depends on PRD 0003 for reaching the cluster API and for the SDK, on PRD 0001 for **Stack** submission and **Secrets**, and on PRD 0006 for **Declared Files**.
+- It depends on PRD 0003 for reaching the cluster API and for the SDK, on PRD 0007 for declaration files, on PRD 0001 for **Secrets**, and on PRD 0006 for **Declared Files**.
 - **Stack** files must be a single file per **Stack** with the name inside the file; this constrains the core **Stack** work and is why it is written down here.
 - **Secrets** reach a **Service** as environment variables, so a rotated **Secret** reaches the tool through the restart it causes.
 - It does not build images because PRD 0001 put building images from source out of scope.

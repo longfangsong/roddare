@@ -35,9 +35,10 @@ use base64::Engine as _;
 use bytes::Bytes;
 use futures_util::StreamExt;
 use roddare_sdk::{
-    AccessKeyCreated, AccessKeyRequest, AccessKeyView, COORDINATOR_NAME, ErrorResponse,
-    ExecRequest, ExecResult, ExecStreamMessage, LabelsRequest, MachineView, SecretRequest,
-    SecretView, ServiceStateView, ServiceView, VolumeRequest, VolumeView,
+    AccessKeyCreated, AccessKeyRequest, AccessKeyView, COORDINATOR_NAME, Declaration,
+    DeclarationDiff, ErrorResponse, ExecRequest, ExecResult, ExecStreamMessage, LabelsRequest,
+    MachineView, SecretRequest, SecretView, ServiceStateView, ServiceView, VolumeRequest,
+    VolumeView, parse_declarations, render_declarations,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
@@ -578,6 +579,43 @@ impl CoordinatorAppService {
         self.save(&desired).await
     }
 
+    /// Submit a declaration file (PRD 0007). A dry run applies it to a copy and
+    /// returns what would be added and changed, persisting nothing.
+    pub async fn apply_declarations(
+        &self,
+        declarations: Vec<Declaration>,
+        dry_run: bool,
+    ) -> Result<DeclarationDiff> {
+        let mut desired = self.desired.lock().await;
+        if dry_run {
+            let mut preview = desired.clone();
+            return preview
+                .apply_declarations(declarations)
+                .map_err(anyhow::Error::msg);
+        }
+        let diff = desired
+            .apply_declarations(declarations)
+            .map_err(anyhow::Error::msg)?;
+        self.save(&desired).await?;
+        Ok(diff)
+    }
+
+    /// Remove what a declaration file names (PRD 0007).
+    pub async fn delete_declarations(&self, declarations: Vec<Declaration>) -> Result<()> {
+        let mut desired = self.desired.lock().await;
+        desired
+            .delete_declarations(declarations)
+            .map_err(anyhow::Error::msg)?;
+        self.save(&desired).await
+    }
+
+    /// The whole Desired state as a declaration file, safe to commit: Secret
+    /// values never leave the cluster (ADR 0010).
+    pub async fn export_desired_state(&self) -> Result<String> {
+        let desired = self.desired.lock().await;
+        render_declarations(&desired.export_declarations()).map_err(anyhow::Error::msg)
+    }
+
     /// Everything `volume ls` shows: each Volume with its Machine and its users
     /// (story 44).
     pub async fn list_volumes(&self) -> Vec<VolumeView> {
@@ -790,6 +828,9 @@ pub fn router(coord: CoordinatorAppServiceRef) -> Router {
             "/api/v1/secrets/{name}",
             get(get_secret).put(update_secret).delete(delete_secret),
         )
+        .route("/api/v1/apply", post(apply_declarations))
+        .route("/api/v1/delete", post(delete_declarations))
+        .route("/api/v1/desired-state", get(export_desired_state))
         .route("/api/v1/keys", get(list_keys).post(create_key))
         .route("/api/v1/keys/{name}", delete(revoke_key))
         .layer(middleware::from_fn_with_state(coord.clone(), require_auth))
@@ -1300,6 +1341,62 @@ async fn delete_secret(
     }
 }
 
+#[derive(Debug, serde::Deserialize)]
+struct DryRunQuery {
+    #[serde(default)]
+    dry_run: bool,
+}
+
+/// Submit a declaration file. `?dry_run=true` reports what would be added and
+/// changed without applying it.
+async fn apply_declarations(
+    State(c): State<CoordinatorAppServiceRef>,
+    Query(query): Query<DryRunQuery>,
+    body: Bytes,
+) -> Result<Json<DeclarationDiff>, ApiError> {
+    let declarations = parse_declarations(&body).map_err(ApiError::bad_request)?;
+    let diff = c
+        .apply_declarations(declarations, query.dry_run)
+        .await
+        .map_err(declaration_error)?;
+    Ok(Json(diff))
+}
+
+/// Remove what a declaration file names.
+async fn delete_declarations(
+    State(c): State<CoordinatorAppServiceRef>,
+    body: Bytes,
+) -> Result<StatusCode, ApiError> {
+    let declarations = parse_declarations(&body).map_err(ApiError::bad_request)?;
+    c.delete_declarations(declarations)
+        .await
+        .map_err(declaration_error)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// The whole Desired state as a declaration file.
+async fn export_desired_state(State(c): State<CoordinatorAppServiceRef>) -> Response {
+    match c.export_desired_state().await {
+        Ok(file) => (
+            [(axum::http::header::CONTENT_TYPE, "application/yaml")],
+            file,
+        )
+            .into_response(),
+        Err(e) => ApiError::from(e).into_response(),
+    }
+}
+
+/// A rejected declaration file is the operator's mistake (`400`), except for
+/// the conflicts the cluster already knows about (`409`).
+fn declaration_error(e: anyhow::Error) -> ApiError {
+    let message = format!("{e:#}");
+    if message.contains("is used by") || message.contains("already a Machine port") {
+        ApiError::new(StatusCode::CONFLICT, message)
+    } else {
+        ApiError::bad_request(message)
+    }
+}
+
 async fn list_keys(State(c): State<CoordinatorAppServiceRef>) -> Json<Vec<AccessKeyView>> {
     Json(c.list_access_keys().await)
 }
@@ -1588,5 +1685,48 @@ mod tests {
             .find(|e| e.name == COORDINATOR_NAME)
             .expect("coordinator entry");
         assert_eq!(entry.ip, "10.1.0.1");
+    }
+
+    #[tokio::test]
+    async fn a_declaration_file_previews_applies_exports_and_deletes() {
+        let path = std::env::temp_dir().join(format!(
+            "roddare-coord-declarations-test-{}.json",
+            std::process::id()
+        ));
+        let app = CoordinatorAppService::new(path, DesiredState::default(), "m1".to_string());
+        app.join("m1".to_string(), BTreeMap::new(), None)
+            .await
+            .unwrap();
+
+        let file = b"kind: volume\nname: data\nmachine: m1\n---\nkind: service\nname: web\nimage: nginx:alpine\n";
+        let declarations = parse_declarations(file).unwrap();
+
+        // A dry run says what would be added and changes nothing.
+        let preview = app
+            .apply_declarations(declarations.clone(), true)
+            .await
+            .unwrap();
+        assert_eq!(preview.add, vec!["service/web", "volume/data"]);
+        assert!(app.list_services().await.is_empty());
+
+        let applied = app
+            .apply_declarations(declarations.clone(), false)
+            .await
+            .unwrap();
+        assert_eq!(applied, preview);
+
+        // The export is the same kind of file and carries both objects.
+        let exported = app.export_desired_state().await.unwrap();
+        let mut labels: Vec<String> = parse_declarations(exported.as_bytes())
+            .unwrap()
+            .iter()
+            .map(|d| d.label())
+            .collect();
+        labels.sort();
+        assert_eq!(labels, vec!["service/web", "volume/data"], "{exported}");
+
+        app.delete_declarations(declarations).await.unwrap();
+        assert!(app.list_services().await.is_empty());
+        assert!(app.list_volumes().await.is_empty());
     }
 }

@@ -1,13 +1,14 @@
 //! The command line's side of the HTTP/JSON API: thin presentation over the
 //! public `roddare-sdk` client.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use roddare_sdk::{
-    AccessKeyView, Client, Error, ExecStreamKind, MachineView, SecretView, ServiceSpec,
-    ServiceStateView, ServiceView, VolumeView,
+    AccessKeyView, Client, DeclarationDiff, Error, ExecStreamKind, MachineView, SecretView,
+    ServiceSpec, ServiceStateView, ServiceView, VolumeView,
 };
 use std::collections::BTreeMap;
 use std::io::Write;
+use std::path::Path;
 
 /// `service run` on an existing name updates that Service. The create endpoint
 /// rejects duplicates (story 19), so the client checks first.
@@ -430,6 +431,61 @@ pub async fn list_keys(client: &Client, json: bool) -> Result<()> {
 pub async fn revoke_key(client: &Client, name: &str) -> Result<()> {
     client.key_revoke(name).await?;
     println!("Access key '{name}' revoked");
+    Ok(())
+}
+
+/// `apply -f`: submit a declaration file, or with `dry_run` say what would
+/// change.
+pub async fn apply_declarations(
+    client: &Client,
+    file: &Path,
+    dry_run: bool,
+    json: bool,
+) -> Result<()> {
+    let body = std::fs::read(file).with_context(|| format!("reading {}", file.display()))?;
+    let diff = client.apply_declarations(&body, dry_run).await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&diff)?);
+        return Ok(());
+    }
+    if dry_run {
+        println!("dry run of {}", file.display());
+    }
+    print_declaration_diff(&diff);
+    Ok(())
+}
+
+fn print_declaration_diff(diff: &DeclarationDiff) {
+    let mut printed = false;
+    for (label, names) in [("add", &diff.add), ("change", &diff.change)] {
+        if !names.is_empty() {
+            println!("  {label}: {}", names.join(", "));
+            printed = true;
+        }
+    }
+    if !printed {
+        println!("  no changes");
+    }
+}
+
+/// `delete -f`: remove everything a declaration file names.
+pub async fn delete_declarations(client: &Client, file: &Path) -> Result<()> {
+    let body = std::fs::read(file).with_context(|| format!("reading {}", file.display()))?;
+    client.delete_declarations(&body).await?;
+    println!("removed what {} names", file.display());
+    Ok(())
+}
+
+/// `export`: the whole Desired state as a declaration file.
+pub async fn export_desired_state(client: &Client, output: Option<&Path>) -> Result<()> {
+    let file = client.desired_state().await?;
+    match output {
+        Some(path) => {
+            std::fs::write(path, &file).with_context(|| format!("writing {}", path.display()))?;
+            println!("exported to {}", path.display());
+        }
+        None => print!("{file}"),
+    }
     Ok(())
 }
 

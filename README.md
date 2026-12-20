@@ -69,6 +69,19 @@ roddare service exec -it web -- sh
 roddare service rm web
 ```
 
+Or keep them in a declaration file, one YAML document per Service or Volume
+(`kind: service` / `kind: volume`), and submit it whole:
+
+```sh
+roddare apply -f app.yml --dry-run
+roddare apply -f app.yml
+roddare export -o app.yml
+roddare delete -f app.yml
+```
+
+A file is a batch, not a thing the cluster remembers: `apply` creates and
+replaces and removes nothing, `delete` is the explicit act (ADR 0011).
+
 `--port` opens a **Machine port** on the Machine running the Service: the port
 answers at the Machine's address and forwards to the Instance, so a client
 outside the cluster reaches it (`--port 127.0.0.1:3430` keeps it on the Machine
