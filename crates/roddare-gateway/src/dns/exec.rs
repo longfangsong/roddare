@@ -48,10 +48,6 @@ async fn run_txt_command(
 }
 
 impl DnsHooks for ExecHooks {
-    fn supports_cname(&self) -> bool {
-        self.ensure_cname.is_some()
-    }
-
     fn present_txt<'a>(
         &'a self,
         domain: &'a str,
@@ -71,23 +67,6 @@ impl DnsHooks for ExecHooks {
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             run_txt_command(&self.cleanup, domain, record_name, value, "cleanup").await
-        })
-    }
-
-    fn ensure_cname<'a>(&'a self, name: &'a str, target: &'a str) -> BoxFuture<'a, Result<()>> {
-        Box::pin(async move {
-            let Some(command) = &self.ensure_cname else {
-                return Ok(());
-            };
-            run_command(
-                command,
-                &[
-                    ("RODDARE_DNS_CNAME_NAME", name),
-                    ("RODDARE_DNS_CNAME_TARGET", target),
-                ],
-            )
-            .await
-            .context("exec DNS provider ensure_cname")
         })
     }
 }
@@ -110,7 +89,6 @@ mod tests {
         let hooks: Arc<dyn DnsHooks> = Arc::new(ExecHooks {
             present: vec!["/bin/sh".into(), "-c".into(), script],
             cleanup: vec!["/bin/true".into()],
-            ensure_cname: None,
         });
         hooks
             .present_txt(

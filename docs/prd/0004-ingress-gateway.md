@@ -27,7 +27,7 @@ The gateway takes outside traffic and routes it to **Services** by name:
 
 Certificates are issued and renewed automatically; the operator may also supply certificates by hand. The operator declares the routes in a YAML configuration file kept in a **Volume**, which the gateway watches and applies as it changes. Because a **Service** mounting a **Volume** is a **Pinned Service**, the gateway is pinned to that **Volume**'s **Machine**; the operator chooses the **Machine** by creating the **Volume** there. The operator points the domains at the gateway's address and makes ports 80 and 443 reachable from outside.
 
-The gateway also supports a pre-set n-level `base_domain`: a route with `subdomain: true` generates `<service>.<base_domain>` and, when a DNS provider is configured, ensures a CNAME to the base domain. Dynu is built in for DNS-01 and CNAME management, and a generic `exec` hook lets operators add any other DNS service without recompiling. Routes forward to Services through the cluster's own DNS names, so a target Service's move is followed automatically.
+The gateway also supports a pre-set n-level `base_domain`: a route with `subdomain: true` generates `<service>.<base_domain>`. The operator owns every DNS record, and the gateway only writes `_acme-challenge` TXT records for DNS-01. Dynu is built in for DNS-01, and a generic `exec` hook lets operators add any other DNS service without recompiling. Routes forward to Services through the cluster's own DNS names, so a target Service's move is followed automatically.
 
 ## User Stories
 
@@ -78,9 +78,9 @@ The gateway also supports a pre-set n-level `base_domain`: a route with `subdoma
 31. As an operator, I want an invalid configuration to be reported with a reason and the previous routes to keep serving, so that a typo does not take the gateway down.
 32. As an operator, I want a web interface for routes in the future, so that I can change them without editing a file.
 33. As an operator, I want to pre-set an n-level base domain and turn on `subdomain: true` on a route to generate `<service>.<base_domain>`, so that I do not type each hostname by hand.
-34. As an operator, I want the generated subdomain's CNAME ensured through the DNS provider, so that a generated route resolves without manual DNS work.
-35. As an operator, I want Dynu built in for DNS-01 and CNAME management, so that my Dynu DDNS domain works with Let's Encrypt out of the box.
-36. As an operator, I want a generic `exec` DNS provider hook (present/cleanup/optional ensure_cname commands), so that I can use any other DNS service without recompiling the gateway.
+34. As an operator, I want the generated subdomain's DNS records to remain mine, so that the gateway never edits my zone unasked.
+35. As an operator, I want Dynu built in for DNS-01, so that my Dynu DDNS domain works with Let's Encrypt out of the box.
+36. As an operator, I want a generic `exec` DNS provider hook (present/cleanup commands), so that I can use any other DNS service without recompiling the gateway.
 37. As an operator, I want a route's `tls` to default to automatic issuance, with `off` and manual certificate options, so that the common case needs no extra configuration.
 
 ### Operating
@@ -93,7 +93,7 @@ The gateway also supports a pre-set n-level `base_domain`: a route with `subdoma
 - **HTTP routing**: two domains on one gateway reach two **Services**; unknown domains are refused; a target that is not running returns an error.
 - **Moving target**: a route keeps working after its target **Service** moves to another **Machine**.
 - **TLS**: a certificate is obtained automatically for a domain, renewed before expiry, and HTTPS works; a manually supplied certificate also works; HTTP-01 and DNS-01 both work.
-- **Subdomain switch**: a route with `subdomain: true` generates `<service>.<base_domain>`; with a DNS provider configured the CNAME is ensured; without one the route and certificate still work.
+- **Subdomain switch**: a route with `subdomain: true` generates `<service>.<base_domain>`; the route and certificate work with operator-owned DNS records.
 - **Raw TCP and UDP**: TCP and UDP **Services** are reachable by the gateway's listening port.
 - **HostSNI**: two TLS TCP **Services** share one port and are routed by SNI, with TLS terminated at the gateway.
 - **Configuration**: editing the route file applies without restart; an invalid file keeps the previous routes serving and reports a reason.
@@ -107,7 +107,7 @@ The gateway also supports a pre-set n-level `base_domain`: a route with `subdoma
 - High availability, several gateways sharing traffic, or load spreading.
 - Route declarations in the core's **Desired state**; routes belong to the gateway's own configuration.
 - Building a web interface for routes in this version.
-- Automatic DNS management beyond the DNS provider's `_acme-challenge` TXT records and generated-subdomain CNAMEs; the operator points domains at the gateway's address.
+- Automatic DNS management beyond the DNS provider's `_acme-challenge` TXT records; the operator owns every other record and points domains at the gateway's address.
 - Certificates or routes for **Services** reached only inside the cluster.
 
 ## Further Notes
