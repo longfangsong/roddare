@@ -283,7 +283,7 @@ pub enum ServiceStateView {
     Starting,
     Pulling,
     Running,
-    Restarting { last_exit_code: Option<i64> },
+    Restarting { last_exit_reason: Option<String> },
 }
 
 /// What `volume ls` shows for one Volume.

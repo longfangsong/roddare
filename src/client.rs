@@ -539,8 +539,8 @@ fn state_text(s: &ServiceStateView) -> String {
         ServiceStateView::Starting => "starting".to_string(),
         ServiceStateView::Pulling => "pulling".to_string(),
         ServiceStateView::Running => "running".to_string(),
-        ServiceStateView::Restarting { last_exit_code } => match last_exit_code {
-            Some(code) => format!("restarting ({})", crate::domain::exit_reason(*code)),
+        ServiceStateView::Restarting { last_exit_reason } => match last_exit_reason {
+            Some(reason) => format!("restarting ({reason})"),
             None => "restarting".to_string(),
         },
     }

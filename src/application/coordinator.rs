@@ -847,9 +847,9 @@ impl CoordinatorAppService {
             Some(ServiceStatus::Starting) => ServiceStateView::Starting,
             Some(ServiceStatus::Pulling) => ServiceStateView::Pulling,
             Some(ServiceStatus::Running) => ServiceStateView::Running,
-            Some(ServiceStatus::Restarting { last_exit_code }) => {
-                ServiceStateView::Restarting { last_exit_code }
-            }
+            Some(ServiceStatus::Restarting { last_exit_code }) => ServiceStateView::Restarting {
+                last_exit_reason: last_exit_code.map(domain::exit_reason),
+            },
             None => ServiceStateView::Starting, // unreachable: name comes from the state
         };
         // The count outlives the exit: it stays visible while the Instance runs.
