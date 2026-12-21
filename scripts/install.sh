@@ -8,6 +8,11 @@
 #     | sudo sh -s -- join 192.168.0.100:7777 --name m2
 #   curl -fsSL https://github.com/longfangsong/roddare/raw/main/scripts/install.sh \
 #     | sudo sh -s -- uninstall
+#   curl -fsSL https://github.com/longfangsong/roddare/raw/main/scripts/install.sh \
+#     | sh -s -- cli
+#
+# `cli` only installs the roddare binary into PATH; it does not install
+# runtime dependencies or set up or start a service.
 #
 # Set RODDARE_VERSION=v0.0.1 to pin a release; the latest release is used
 # otherwise. Set RODDARE_ACCESS_KEY (or pass --access-key) when joining a
@@ -62,6 +67,7 @@ Usage:
   install.sh init --name MACHINE [roddare init options]
   install.sh join COORDINATOR --name MACHINE [roddare join options]
   install.sh uninstall
+  install.sh cli
 
 Environment:
   RODDARE_VERSION      release tag to install (default: latest)
@@ -86,16 +92,19 @@ case "$1" in
     usage
     exit 0
     ;;
-  init|join|uninstall)
+  init|join|uninstall|cli)
     ACTION="$1"
+    ;;
+  install-cli)
+    ACTION="cli"
     ;;
   *)
     usage >&2
-    die "expected init, join or uninstall, got '$1'"
+    die "expected init, join, uninstall or cli, got '$1'"
     ;;
 esac
 
-if [ "$(id -u)" -ne 0 ]; then
+if [ "$ACTION" != "cli" ] && [ "$(id -u)" -ne 0 ]; then
   die "must be run as root (try piping to sudo sh -s -- ...)"
 fi
 
@@ -346,7 +355,7 @@ install_dependencies() {
   warn "could not install runtime dependencies automatically; install them with your package manager:$packages"
 }
 
-if [ "$OS" = "Linux" ]; then
+if [ "$ACTION" != "cli" ] && [ "$OS" = "Linux" ]; then
   install_dependencies
 fi
 
@@ -355,12 +364,20 @@ tar -xzf "$TAR_FILE" -C "$TMP_DIR/extract"
 SRC_BIN="$TMP_DIR/extract/$ASSET/$BIN_NAME"
 [ -f "$SRC_BIN" ] || die "archive did not contain $ASSET/$BIN_NAME"
 
-mkdir -p "$BIN_DIR" "$STATE_DIR" "$(dirname "$ACCESS_KEY_FILE")"
+if [ "$ACTION" = "cli" ]; then
+  mkdir -p "$BIN_DIR"
+else
+  mkdir -p "$BIN_DIR" "$STATE_DIR" "$(dirname "$ACCESS_KEY_FILE")"
+fi
 NEW_BIN="$BIN_PATH.tmp.$$"
 cp "$SRC_BIN" "$NEW_BIN"
 chmod 0755 "$NEW_BIN"
 mv "$NEW_BIN" "$BIN_PATH"
 log "installed $BIN_PATH ($VERSION, $TARGET)"
+
+if [ "$ACTION" = "cli" ]; then
+  exit 0
+fi
 
 write_access_key() {
   key="$1"
