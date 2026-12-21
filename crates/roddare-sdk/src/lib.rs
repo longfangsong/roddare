@@ -505,6 +505,37 @@ mod tests {
         let err = parse_declarations(b"kind: task\nname: backup\n").unwrap_err();
         assert!(err.contains("task"), "{err}");
     }
+
+    #[test]
+    fn service_views_expose_a_readable_exit_reason_not_a_raw_code() {
+        let view = ServiceView {
+            name: "web".to_string(),
+            image: "nginx:alpine".to_string(),
+            command: None,
+            env: BTreeMap::new(),
+            user: None,
+            on: None,
+            constraints: Vec::new(),
+            ports: Vec::new(),
+            mounts: Vec::new(),
+            files: Vec::new(),
+            cap_add: Vec::new(),
+            machine: Some("m1".to_string()),
+            state: ServiceStateView::Restarting {
+                last_exit_reason: Some("killed by signal 9 (SIGKILL)".to_string()),
+            },
+            restarts: 1,
+            last_exit_reason: Some("killed by signal 9 (SIGKILL)".to_string()),
+        };
+        let json = serde_json::to_value(&view).unwrap();
+        assert_eq!(json["last_exit_reason"], "killed by signal 9 (SIGKILL)");
+        assert_eq!(
+            json["state"]["last_exit_reason"],
+            "killed by signal 9 (SIGKILL)"
+        );
+        assert!(json.get("last_exit_code").is_none());
+        assert!(json["state"].get("last_exit_code").is_none());
+    }
 }
 
 // ---- Client ----------------------------------------------------------------
