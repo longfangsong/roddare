@@ -136,8 +136,12 @@ pub struct Image {
 /// Pull `image_ref` (e.g. `docker.io/library/alpine:latest`) into `store_dir`,
 /// returning its extracted rootfs and the config blob's run fields.
 ///
-/// If the image's digest is already in the store, the pull is skipped entirely
-/// and the existing rootfs and config are returned.
+/// A fixed tag or digest already in the store is returned without contacting
+/// the registry. `latest` (and an untagged reference, which means `latest`) is
+/// mutable: the registry is asked which digest it currently names, and only a
+/// changed digest is pulled again. If the registry cannot be reached, a cached
+/// `latest` image is still returned so a restart does not fail because of a
+/// registry outage.
 pub async fn pull(image_ref: &str, store_dir: &Path) -> Result<Image> {
     let reference = Reference::try_from(image_ref).context("parsing image reference")?;
     // The marker names the reference in its canonical form, because that is
@@ -148,21 +152,45 @@ pub async fn pull(image_ref: &str, store_dir: &Path) -> Result<Image> {
     let marker = reference.to_string();
     let client = Client::new(Default::default());
 
-    // Resolve the digest first so we can skip a re-pull cheaply. A HEAD-style
-    // resolve is much cheaper than a full pull; if it fails (registry down,
-    // bad ref) we fall through and let `pull` produce the real error.
-    //
     // For a multi-platform tag the registry reports the *manifest list* digest,
     // while `pull` below resolves to this platform's manifest and stores under
     // that platform digest. The two differ, so keying the store on only one of
     // them would re-pull forever. Each extracted directory therefore carries a
     // marker file naming the reference it was pulled for; if any directory in
-    // the store matches this reference, we are done.
-    if let Some(dir) = find_for_reference(store_dir, &marker) {
-        return Ok(Image {
-            rootfs: dir.join("rootfs"),
-            config: stored_config(&dir)?,
-        });
+    // the store matches this reference, we can reuse it.
+    let cached = find_for_reference(store_dir, &marker);
+    if let Some(dir) = &cached {
+        if !is_latest_tag(&reference) {
+            return Ok(Image {
+                rootfs: dir.join("rootfs"),
+                config: stored_config(dir)?,
+            });
+        }
+        // `latest` may have moved in the registry. Resolve the platform
+        // manifest digest (a manifest fetch, not a full layer download) and
+        // reuse the cached image when it still points at the same digest.
+        match client
+            .pull_manifest(&reference, &RegistryAuth::Anonymous)
+            .await
+        {
+            Ok((_manifest, digest)) => {
+                if image_dir(store_dir, &digest) == *dir {
+                    return Ok(Image {
+                        rootfs: dir.join("rootfs"),
+                        config: stored_config(dir)?,
+                    });
+                }
+            }
+            Err(e) => {
+                eprintln!(
+                    "roddare: WARNING: could not resolve latest image '{image_ref}': {e:#}; using cached image"
+                );
+                return Ok(Image {
+                    rootfs: dir.join("rootfs"),
+                    config: stored_config(dir)?,
+                });
+            }
+        }
     }
 
     let image_data = client
@@ -372,6 +400,15 @@ fn etc_lines(rootfs: &Path, file: &str) -> Vec<String> {
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .map(str::to_string)
         .collect()
+}
+
+/// Whether `reference` names a mutable `latest` image rather than a pinned
+/// tag or digest. A reference without a digest whose tag is `latest` (including
+/// an untagged reference, which the OCI parser canonicalises to `:latest`)
+/// must be resolved against the registry on each use so a new image is picked
+/// up.
+fn is_latest_tag(reference: &Reference) -> bool {
+    reference.digest().is_none() && reference.tag().is_none_or(|tag| tag == "latest")
 }
 
 /// If any store directory was extracted for `image_ref`, return that directory.
@@ -726,6 +763,21 @@ mod tests {
             Some(store.join("sha256-aaa"))
         );
         std::fs::remove_dir_all(&store).unwrap();
+    }
+
+    #[test]
+    fn latest_and_untagged_references_are_mutable_but_pinned_ones_are_not() {
+        let latest = Reference::try_from("alpine:latest").unwrap();
+        assert!(is_latest_tag(&latest));
+        let untagged = Reference::try_from("alpine").unwrap();
+        assert!(is_latest_tag(&untagged));
+        let pinned = Reference::try_from("alpine:3.20").unwrap();
+        assert!(!is_latest_tag(&pinned));
+        let digest = Reference::try_from(
+            "alpine@sha256:abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890",
+        )
+        .unwrap();
+        assert!(!is_latest_tag(&digest));
     }
 
     #[test]
