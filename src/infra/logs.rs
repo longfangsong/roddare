@@ -63,103 +63,6 @@ pub fn remove_instance_logs(state_dir: &Path, service: &str) -> Result<()> {
     }
 }
 
-/// An append-only log file capped at a fixed size: once full, older bytes are
-/// dropped and only the newest bytes are kept.
-pub struct CappedLog {
-    file: File,
-    len: usize,
-    cap: usize,
-}
-
-impl CappedLog {
-    pub fn create(path: &Path, cap: usize) -> Result<Self> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("creating log directory {}", parent.display()))?;
-        }
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(true)
-            .open(path)
-            .with_context(|| format!("creating log file {}", path.display()))?;
-        Ok(CappedLog {
-            file,
-            len: 0,
-            cap: cap.max(1),
-        })
-    }
-
-    pub fn append(&mut self, data: &[u8]) -> Result<()> {
-        if data.is_empty() {
-            return Ok(());
-        }
-        if data.len() >= self.cap {
-            self.file.set_len(0)?;
-            self.file.seek(SeekFrom::Start(0))?;
-            self.file.write_all(&data[data.len() - self.cap..])?;
-            self.len = self.cap;
-            return Ok(());
-        }
-        if self.len + data.len() <= self.cap {
-            self.file.seek(SeekFrom::End(0))?;
-            self.file.write_all(data)?;
-            self.len += data.len();
-            return Ok(());
-        }
-
-        // Keep the newest `cap` bytes of the old content followed by `data`.
-        self.file.seek(SeekFrom::Start(0))?;
-        let mut combined = Vec::with_capacity(self.len);
-        self.file.read_to_end(&mut combined)?;
-        combined.extend_from_slice(data);
-        let start = combined.len() - self.cap;
-        self.file.set_len(0)?;
-        self.file.seek(SeekFrom::Start(0))?;
-        self.file.write_all(&combined[start..])?;
-        self.len = self.cap;
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn capped_log_keeps_only_the_newest_bytes() {
-        let dir = std::env::temp_dir().join(format!("roddare-logs-test-{}", std::process::id()));
-        let path = dir.join("current.log");
-        let mut log = CappedLog::create(&path, 10).unwrap();
-        log.append(b"123456").unwrap();
-        log.append(b"7890").unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "1234567890");
-        log.append(b"ab").unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "34567890ab");
-        log.append(b"0123456789xyz").unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "3456789xyz");
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn rotating_keeps_the_previous_instance_log() {
-        let dir =
-            std::env::temp_dir().join(format!("roddare-logs-rotate-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let current = rotate_instance_log(&dir, "web").unwrap();
-        std::fs::write(&current, "first run\n").unwrap();
-        let current = rotate_instance_log(&dir, "web").unwrap();
-        std::fs::write(&current, "second run\n").unwrap();
-        assert_eq!(read_instance_log(&dir, "web", true).unwrap(), "first run\n");
-        assert_eq!(
-            read_instance_log(&dir, "web", false).unwrap(),
-            "second run\n"
-        );
-        let _ = std::fs::remove_dir_all(dir);
-    }
-}
-
 /// Open (or create) a log file for appending, returning a handle the container
 /// can inherit as its stdout/stderr. Append mode means concurrent trims never
 /// leave a hole: new output always lands at the current end of the file.
@@ -181,7 +84,6 @@ pub fn open_log_append(path: &Path) -> Result<File> {
 pub fn trim_log_to_cap(path: &Path, cap: usize) -> Result<()> {
     let mut file = OpenOptions::new()
         .read(true)
-        .write(true)
         .append(true)
         .open(path)
         .with_context(|| format!("opening log file {}", path.display()))?;
@@ -195,4 +97,40 @@ pub fn trim_log_to_cap(path: &Path, cap: usize) -> Result<()> {
     file.set_len(0)?;
     file.write_all(&tail)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trimming_keeps_only_the_newest_bytes() {
+        let dir = std::env::temp_dir().join(format!("roddare-logs-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("current.log");
+        let mut log = open_log_append(&path).unwrap();
+        log.write_all(b"1234567890ab").unwrap();
+        trim_log_to_cap(&path, 10).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "34567890ab");
+        trim_log_to_cap(&path, 100).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "34567890ab");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rotating_keeps_the_previous_instance_log() {
+        let dir =
+            std::env::temp_dir().join(format!("roddare-logs-rotate-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let current = rotate_instance_log(&dir, "web").unwrap();
+        std::fs::write(&current, "first run\n").unwrap();
+        let current = rotate_instance_log(&dir, "web").unwrap();
+        std::fs::write(&current, "second run\n").unwrap();
+        assert_eq!(read_instance_log(&dir, "web", true).unwrap(), "first run\n");
+        assert_eq!(
+            read_instance_log(&dir, "web", false).unwrap(),
+            "second run\n"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
