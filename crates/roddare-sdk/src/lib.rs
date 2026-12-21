@@ -271,9 +271,9 @@ pub struct ServiceView {
     pub state: ServiceStateView,
     /// Restarts performed by the Keeper for the current Instance.
     pub restarts: u32,
-    /// The exit code of the last Instance that exited, if known.
+    /// A readable reason for the last Instance exit, if known.
     #[serde(default)]
-    pub last_exit_code: Option<i64>,
+    pub last_exit_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

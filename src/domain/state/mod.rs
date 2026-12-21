@@ -89,6 +89,42 @@ pub fn last_exit_code(desired: &DesiredState, observed: &ObservedState, name: &s
         .and_then(|r| r.last_exit_code)
 }
 
+/// A human-readable explanation of why an Instance exited, for `service show`.
+pub fn exit_reason(code: i64) -> String {
+    if (129..=192).contains(&code) {
+        let signal = code - 128;
+        return match signal_name(signal) {
+            Some(name) => format!("killed by signal {signal} ({name})"),
+            None => format!("killed by signal {signal}"),
+        };
+    }
+    format!("exited with code {code}")
+}
+
+fn signal_name(signal: i64) -> Option<&'static str> {
+    Some(match signal {
+        1 => "SIGHUP",
+        2 => "SIGINT",
+        3 => "SIGQUIT",
+        6 => "SIGABRT",
+        9 => "SIGKILL",
+        11 => "SIGSEGV",
+        13 => "SIGPIPE",
+        14 => "SIGALRM",
+        15 => "SIGTERM",
+        _ => return None,
+    })
+}
+
+/// Readable exit reason of the last Instance of one Service that exited.
+pub fn last_exit_reason(
+    desired: &DesiredState,
+    observed: &ObservedState,
+    name: &str,
+) -> Option<String> {
+    last_exit_code(desired, observed, name).map(exit_reason)
+}
+
 /// The other Machines `for_machine` must route to, each with the LAN address
 /// that is the next hop for its subnet (ADR 0006). A Machine without a subnet
 /// index yet, or that has not reported a LAN address, cannot be a route target

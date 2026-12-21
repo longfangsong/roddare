@@ -1505,3 +1505,11 @@ fn export_round_trips_into_an_empty_cluster_and_carries_no_secret_value() {
     assert_eq!(rebuilt.services, state.services);
     assert_eq!(rebuilt.volumes, state.volumes);
 }
+
+#[test]
+fn exit_reasons_are_readable_for_codes_and_signals() {
+    assert_eq!(exit_reason(42), "exited with code 42");
+    assert_eq!(exit_reason(137), "killed by signal 9 (SIGKILL)");
+    assert_eq!(exit_reason(143), "killed by signal 15 (SIGTERM)");
+    assert_eq!(exit_reason(200), "exited with code 200");
+}

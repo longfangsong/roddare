@@ -213,12 +213,6 @@ pub async fn show_service(client: &Client, name: &str, json: bool) -> Result<()>
         ),
         ("STATE", state_text(&view.state)),
         ("RESTARTS", view.restarts.to_string()),
-        (
-            "LAST EXIT CODE",
-            view.last_exit_code
-                .map(|code| code.to_string())
-                .unwrap_or_else(|| "-".to_string()),
-        ),
         ("RESTART REASON", restart_reason_text(&view)),
     ];
     let width = rows.iter().map(|(key, _)| key.len()).max().unwrap_or(0);
@@ -529,14 +523,14 @@ pub async fn export_desired_state(client: &Client, output: Option<&Path>) -> Res
 }
 
 fn restart_reason_text(view: &ServiceView) -> String {
+    if let Some(reason) = &view.last_exit_reason {
+        return reason.clone();
+    }
     let restarting = matches!(view.state, ServiceStateView::Restarting { .. });
-    if view.restarts == 0 && !restarting && view.last_exit_code.is_none() {
+    if view.restarts == 0 && !restarting {
         return "-".to_string();
     }
-    match view.last_exit_code {
-        Some(code) => format!("exited with code {code}"),
-        None => "process exited".to_string(),
-    }
+    "process exited".to_string()
 }
 
 fn state_text(s: &ServiceStateView) -> String {
@@ -546,7 +540,7 @@ fn state_text(s: &ServiceStateView) -> String {
         ServiceStateView::Pulling => "pulling".to_string(),
         ServiceStateView::Running => "running".to_string(),
         ServiceStateView::Restarting { last_exit_code } => match last_exit_code {
-            Some(code) => format!("restarting (last exit {code})"),
+            Some(code) => format!("restarting ({})", crate::domain::exit_reason(*code)),
             None => "restarting".to_string(),
         },
     }

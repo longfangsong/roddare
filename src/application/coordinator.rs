@@ -869,7 +869,7 @@ impl CoordinatorAppService {
             machine: desired.services[name].machine.clone(),
             state,
             restarts,
-            last_exit_code: domain::last_exit_code(desired, observed, name),
+            last_exit_reason: domain::last_exit_reason(desired, observed, name),
         }
     }
 

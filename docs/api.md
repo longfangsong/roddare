@@ -194,11 +194,11 @@ Service 不存在返回 `404`；尚未分配到 Machine 返回 `409`。
   "machine": "m1",
   "state": { "kind": "running" },
   "restarts": 0,
-  "last_exit_code": null
+  "last_exit_reason": null
 }
 ```
 
-`last_exit_code` 是最近一次退出的 Instance 的退出码（未知时为 `null`），即使 Instance 已重启并正在运行也保留，用于在 `service show` 中解释重启原因。
+`last_exit_reason` 是最近一次退出的 Instance 的可读原因（例如 `exited with code 42` 或 `killed by signal 9 (SIGKILL)`，未知时为 `null`），即使 Instance 已重启并正在运行也保留，用于在 `service show` 中解释重启原因。
 
 `state.kind` 取值：`waiting`（附 `reason`）、`starting`、`pulling`、`running`、`restarting`（附 `last_exit_code`）。
 
