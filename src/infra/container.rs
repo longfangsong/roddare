@@ -17,15 +17,19 @@
 //! per action, which also means a Keeper restart loses no state: runc's own
 //! records under `/run/roddare/runc` survive it (ADR 0003).
 //!
-//! Known gap: runc does not persist the init process's exit code anywhere
-//! readable after the fact (`state.json` has no status field; `list` reports
-//! only running/stopped). [`state`] therefore reports exits without a code;
-//! exact codes for restart accounting are a follow-up (the proto and PoC both
-//! surfaced this — Docker gave them for free, runc does not).
+//! For Instances the Keeper starts, `runc run --keep` is wrapped in a detached
+//! shell that writes the Instance's stdout and stderr to its capped log file and
+//! saves the exit code to a file the Keeper reads on its next reconciliation.
+//! The wrapper is in its own session, so the Instance and its exit status
+//! survive a Keeper restart; a restarted Keeper adopts the running Instance from
+//! runc's state under `/run/roddare/runc` (ADR 0003).
 
+use super::logs::open_log_append;
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 /// Where runc keeps its per-container state. Survives Keeper restarts.
 const RUNC_ROOT: &str = "/run/roddare/runc";
@@ -95,6 +99,10 @@ pub struct ContainerSpec<'a> {
 /// Create and start one Instance detached. Fails if a container with this id
 /// already exists — the caller checks or removes first (the Keeper's
 /// reconcile loop does exactly that).
+///
+/// The Keeper uses [`create_and_start_logged`]; this remains for a direct start
+/// without log capture (for example a future verification tool).
+#[allow(dead_code)]
 pub fn create_and_start(spec: &ContainerSpec<'_>) -> Result<()> {
     let bundle = prepare_bundle(spec)?;
 
@@ -108,6 +116,134 @@ pub fn create_and_start(spec: &ContainerSpec<'_>) -> Result<()> {
     run_runc(&["create", spec.service], &bundle)?;
     run_runc(&["start", spec.service], &bundle)?;
     Ok(())
+}
+
+/// Create and start one Instance while capturing its stdout/stderr into
+/// `log_path` (capped by [`super::logs::LOG_CAP_BYTES`]) and saving its exit
+/// code into `exit_code_path` when it exits. The wrapper and the container
+/// outlive a Keeper restart, so the exit status is still recorded if the
+/// Keeper is down when the Instance exits.
+pub fn create_and_start_logged(
+    spec: &ContainerSpec<'_>,
+    log_path: &Path,
+    exit_code_path: &Path,
+) -> Result<()> {
+    let bundle = prepare_bundle(spec)?;
+    let config = generate_spec(spec, &bundle.join("resolv.conf"), &bundle.join("hosts"));
+    std::fs::write(
+        bundle.join("config.json"),
+        serde_json::to_string_pretty(&config)?,
+    )
+    .context("writing OCI config.json")?;
+
+    if let Some(parent) = exit_code_path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
+    // The wrapper runs with the bundle as its working directory, so give it an
+    // absolute path even if the state dir was configured relative to ours.
+    let exit_code_path = std::path::absolute(exit_code_path)
+        .with_context(|| format!("resolving {}", exit_code_path.display()))?;
+    let _ = std::fs::remove_file(&exit_code_path);
+    let log_file = open_log_append(log_path)?;
+    log_file.set_len(0)?;
+    let stdout = log_file
+        .try_clone()
+        .context("cloning log file for stdout")?;
+    let stderr = log_file
+        .try_clone()
+        .context("cloning log file for stderr")?;
+
+    // A tiny shell wrapper is what makes the exit status outlive the Keeper:
+    // it waits for `runc run` and writes the code to a file, independently of
+    // any thread in this process. `--keep` keeps a stopped container visible to
+    // `runc list` until the Keeper removes it, so an Instance that exits
+    // immediately is still observed as Exited rather than as a failed start.
+    // The wrapper gets its own session so a terminal signal to the Keeper does
+    // not take the Instance down with it (ADR 0003).
+    const WRAPPER: &str = r#""$1" --root "$2" run --keep "$3"
+status=$?
+tmp="$4.tmp.$$"
+printf '%s\n' "$status" > "$tmp" && mv -f "$tmp" "$4"
+exit "$status"
+"#;
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", WRAPPER, "sh", "runc", RUNC_ROOT, spec.service])
+        .arg(&exit_code_path)
+        .current_dir(&bundle)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(stdout))
+        .stderr(Stdio::from(stderr));
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: setsid is async-signal-safe and only touches this new child.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    let mut child = cmd
+        .spawn()
+        .context("spawning runc run wrapper (is runc installed?)")?;
+
+    // Wait until runc has created the container (or already exited). Polling
+    // `runc list` avoids racing the short-lived runc process on fast exits.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut last_error = None;
+    loop {
+        match state(spec.service) {
+            Ok(ContainerState::Running) | Ok(ContainerState::Exited) => break,
+            Ok(ContainerState::Missing) => {}
+            Err(e) => last_error = Some(e),
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                // The wrapper can exit just before `runc list` reflects the
+                // container. Check once more before calling this a start
+                // failure.
+                match state(spec.service) {
+                    Ok(ContainerState::Running) | Ok(ContainerState::Exited) => break,
+                    Ok(ContainerState::Missing) => {
+                        bail!(
+                            "runc run exited before creating container '{}' ({status})",
+                            spec.service
+                        );
+                    }
+                    Err(e) => return Err(e.context(format!("starting '{}'", spec.service))),
+                }
+            }
+            Ok(None) => {}
+            Err(e) => return Err(e).context("waiting for runc run wrapper"),
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(e) = last_error {
+                return Err(e.context(format!("timed out starting '{}'", spec.service)));
+            }
+            bail!("timed out starting container '{}'", spec.service);
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    // Reap the wrapper while the Keeper is alive. The wrapper writes the exit
+    // code itself, so this is only about avoiding a zombie; if the Keeper exits
+    // first, the detached wrapper still records the status.
+    let _ = thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+/// Read the exit code saved by [`create_and_start_logged`], if the Instance
+/// has exited and the file is present.
+pub fn read_exit_code(path: &Path) -> Option<i64> {
+    std::fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
 /// What happened to the container's init process, read from `runc list`.
@@ -538,6 +674,7 @@ fn generate_spec(spec: &ContainerSpec<'_>, resolv_conf: &Path, hosts: &Path) -> 
     })
 }
 
+#[allow(dead_code)]
 fn run_runc(args: &[&str], bundle: &Path) -> Result<()> {
     let status = Command::new("runc")
         .args(["--root", RUNC_ROOT])

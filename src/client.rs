@@ -213,12 +213,44 @@ pub async fn show_service(client: &Client, name: &str, json: bool) -> Result<()>
         ),
         ("STATE", state_text(&view.state)),
         ("RESTARTS", view.restarts.to_string()),
+        ("RESTART REASON", restart_reason_text(&view)),
     ];
     let width = rows.iter().map(|(key, _)| key.len()).max().unwrap_or(0);
     for (key, value) in &rows {
         println!("{key:<width$}  {value}", width = width);
     }
     Ok(())
+}
+
+/// `service logs`: print a Service's captured stdout/stderr, optionally from
+/// the previous Instance and optionally following new output.
+pub async fn show_logs(
+    client: &Client,
+    name: &str,
+    previous: bool,
+    tail: Option<usize>,
+    follow: bool,
+) -> Result<()> {
+    let mut last = client.service_logs(name, previous, tail).await?;
+    print!("{last}");
+    let _ = std::io::stdout().flush();
+    if !follow {
+        return Ok(());
+    }
+    loop {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let current = client.service_logs(name, previous, tail).await?;
+        if current == last {
+            continue;
+        }
+        if current.starts_with(&last) {
+            print!("{}", &current[last.len()..]);
+        } else {
+            print!("{current}");
+        }
+        let _ = std::io::stdout().flush();
+        last = current;
+    }
 }
 
 pub async fn list_services(client: &Client, json: bool) -> Result<()> {
@@ -490,14 +522,25 @@ pub async fn export_desired_state(client: &Client, output: Option<&Path>) -> Res
     Ok(())
 }
 
+fn restart_reason_text(view: &ServiceView) -> String {
+    if let Some(reason) = &view.last_exit_reason {
+        return reason.clone();
+    }
+    let restarting = matches!(view.state, ServiceStateView::Restarting { .. });
+    if view.restarts == 0 && !restarting {
+        return "-".to_string();
+    }
+    "process exited".to_string()
+}
+
 fn state_text(s: &ServiceStateView) -> String {
     match s {
         ServiceStateView::Waiting { reason } => format!("waiting: {reason}"),
         ServiceStateView::Starting => "starting".to_string(),
         ServiceStateView::Pulling => "pulling".to_string(),
         ServiceStateView::Running => "running".to_string(),
-        ServiceStateView::Restarting { last_exit_code } => match last_exit_code {
-            Some(code) => format!("restarting (last exit {code})"),
+        ServiceStateView::Restarting { last_exit_reason } => match last_exit_reason {
+            Some(reason) => format!("restarting ({reason})"),
             None => "restarting".to_string(),
         },
     }

@@ -79,6 +79,74 @@ pub fn restart_count(desired: &DesiredState, observed: &ObservedState, name: &st
         .map(|r| r.restart_count)
 }
 
+/// The exit code of the last Instance of one Service that exited, if known.
+pub fn last_exit_code(desired: &DesiredState, observed: &ObservedState, name: &str) -> Option<i64> {
+    let svc = desired.services.get(name)?;
+    let machine = svc.machine.as_ref()?;
+    observed
+        .instances_of(machine)
+        .get(name)
+        .and_then(|r| r.last_exit_code)
+}
+
+/// A human-readable explanation of why an Instance exited, for `service show`.
+pub fn exit_reason(code: i64) -> String {
+    if (129..=192).contains(&code) {
+        let signal = code - 128;
+        return match signal_name(signal) {
+            Some(name) => format!("killed by signal {signal} ({name})"),
+            None => format!("killed by signal {signal}"),
+        };
+    }
+    format!("exited with code {code}")
+}
+
+fn signal_name(signal: i64) -> Option<&'static str> {
+    Some(match signal {
+        1 => "SIGHUP",
+        2 => "SIGINT",
+        3 => "SIGQUIT",
+        4 => "SIGILL",
+        5 => "SIGTRAP",
+        6 => "SIGABRT",
+        7 => "SIGBUS",
+        8 => "SIGFPE",
+        9 => "SIGKILL",
+        10 => "SIGUSR1",
+        11 => "SIGSEGV",
+        12 => "SIGUSR2",
+        13 => "SIGPIPE",
+        14 => "SIGALRM",
+        15 => "SIGTERM",
+        16 => "SIGSTKFLT",
+        17 => "SIGCHLD",
+        18 => "SIGCONT",
+        19 => "SIGSTOP",
+        20 => "SIGTSTP",
+        21 => "SIGTTIN",
+        22 => "SIGTTOU",
+        23 => "SIGURG",
+        24 => "SIGXCPU",
+        25 => "SIGXFSZ",
+        26 => "SIGVTALRM",
+        27 => "SIGPROF",
+        28 => "SIGWINCH",
+        29 => "SIGIO",
+        30 => "SIGPWR",
+        31 => "SIGSYS",
+        _ => return None,
+    })
+}
+
+/// Readable exit reason of the last Instance of one Service that exited.
+pub fn last_exit_reason(
+    desired: &DesiredState,
+    observed: &ObservedState,
+    name: &str,
+) -> Option<String> {
+    last_exit_code(desired, observed, name).map(exit_reason)
+}
+
 /// The other Machines `for_machine` must route to, each with the LAN address
 /// that is the next hop for its subnet (ADR 0006). A Machine without a subnet
 /// index yet, or that has not reported a LAN address, cannot be a route target
