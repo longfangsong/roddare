@@ -145,37 +145,6 @@ enum Cmd {
         #[command(subcommand)]
         cmd: NetworkCmd,
     },
-    /// Run one container directly via runc (verification aid; the Keeper does
-    /// this internally as part of reconciliation).
-    Container {
-        #[command(subcommand)]
-        cmd: ContainerCmd,
-    },
-}
-
-#[derive(Subcommand)]
-enum ContainerCmd {
-    /// Create, start and check one container; prints its state.
-    Run {
-        /// Service name (also the runc id).
-        service: String,
-        /// Extracted rootfs directory.
-        #[arg(long)]
-        rootfs: PathBuf,
-        /// Network namespace path, e.g. /run/netns/roddare-web.
-        #[arg(long)]
-        netns_path: PathBuf,
-        /// DNS server address for the container's resolv.conf.
-        #[arg(long, default_value = "10.200.0.1")]
-        dns_server: String,
-        /// Command to run, after `--`.
-        #[arg(last = true, allow_hyphen_values = true)]
-        command: Vec<String>,
-    },
-    /// Observe one container's state (running / exited / missing).
-    State { service: String },
-    /// Remove one container and its bundle.
-    Rm { service: String },
 }
 
 #[derive(Subcommand)]
@@ -589,51 +558,6 @@ async fn main() -> Result<()> {
             NetworkCmd::InstanceDown { service, state_dir } => {
                 infra::network::teardown_instance(&service, &state_dir)?;
                 println!("instance '{service}' network removed");
-                Ok(())
-            }
-        },
-        Cmd::Container { cmd } => match cmd {
-            ContainerCmd::Run {
-                service,
-                rootfs,
-                netns_path,
-                dns_server,
-                command,
-            } => {
-                let env = [("PATH".to_string(), infra::image::DEFAULT_PATH.to_string())];
-                let overlay_dir = default_state_dir()
-                    .join("instances")
-                    .join(&service)
-                    .join("overlay");
-                let spec = infra::container::ContainerSpec {
-                    service: &service,
-                    rootfs: &rootfs,
-                    args: if command.is_empty() {
-                        None
-                    } else {
-                        Some(&command)
-                    },
-                    env: &env,
-                    user: (0, 0),
-                    cwd: "/",
-                    netns_path: &netns_path,
-                    dns_server: &dns_server,
-                    ip: "127.0.0.1",
-                    overlay_dir: &overlay_dir,
-                    mounts: &[],
-                    cap_add: &[],
-                };
-                infra::container::create_and_start(&spec)?;
-                println!("{:?}", infra::container::state(&service)?);
-                Ok(())
-            }
-            ContainerCmd::State { service } => {
-                println!("{:?}", infra::container::state(&service)?);
-                Ok(())
-            }
-            ContainerCmd::Rm { service } => {
-                infra::container::remove(&service)?;
-                println!("container '{service}' removed");
                 Ok(())
             }
         },
