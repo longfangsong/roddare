@@ -279,11 +279,17 @@ pub struct ServiceView {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum ServiceStateView {
-    Waiting { reason: String },
+    Waiting {
+        reason: String,
+    },
     Starting,
     Pulling,
     Running,
-    Restarting { last_exit_reason: Option<String> },
+    /// The Instance exited and is waiting to be restarted; carries a readable
+    /// explanation of the exit, not a raw code.
+    Restarting {
+        last_exit_reason: Option<String>,
+    },
 }
 
 /// What `volume ls` shows for one Volume.
