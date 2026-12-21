@@ -127,44 +127,9 @@ impl DynuProvider {
         }
         Ok(())
     }
-
-    async fn ensure_cname_record(&self, name: &str, target: &str) -> Result<()> {
-        let root = self.get_root(name).await?;
-        let target = target.trim_end_matches('.').to_ascii_lowercase();
-        let records = self.records(name, "CNAME").await.unwrap_or_default();
-        if records.iter().any(|r| {
-            r.host
-                .as_deref()
-                .map(|h| h.trim_end_matches('.').eq_ignore_ascii_case(&target))
-                .unwrap_or(false)
-        }) {
-            return Ok(());
-        }
-        for record in records {
-            if record.id != 0 {
-                let _ = self.delete_record(root.id, record.id).await;
-            }
-        }
-        let node = node_name(name, &root.domain_name);
-        let body = json!({
-            "domainId": root.id,
-            "domainName": root.domain_name,
-            "hostname": name,
-            "nodeName": node,
-            "recordType": "CNAME",
-            "host": target,
-            "state": true,
-            "ttl": 300,
-        });
-        self.create_record(root.id, body).await
-    }
 }
 
 impl DnsHooks for DynuProvider {
-    fn supports_cname(&self) -> bool {
-        true
-    }
-
     fn present_txt<'a>(
         &'a self,
         _domain: &'a str,
@@ -181,10 +146,6 @@ impl DnsHooks for DynuProvider {
         value: &'a str,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(self.cleanup_txt_record(record_name, value))
-    }
-
-    fn ensure_cname<'a>(&'a self, name: &'a str, target: &'a str) -> BoxFuture<'a, Result<()>> {
-        Box::pin(self.ensure_cname_record(name, target))
     }
 }
 
@@ -221,8 +182,6 @@ struct DynuRecord {
     id: i64,
     #[serde(default, rename = "textData")]
     text_data: Option<String>,
-    #[serde(default)]
-    host: Option<String>,
 }
 
 #[cfg(test)]

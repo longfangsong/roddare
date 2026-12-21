@@ -1,5 +1,5 @@
-//! Certificate lifecycle: building the serving map, ACME renewal, logging
-//! certificate status, and generated-subdomain CNAMEs.
+//! Certificate lifecycle: building the serving map, ACME renewal, and logging
+//! certificate status.
 
 use crate::acme;
 use crate::address::ServiceAddr;
@@ -136,27 +136,4 @@ pub(super) async fn cert_loop(state: Arc<GatewayState>) {
             _ = tokio::time::sleep(wait) => {},
         }
     }
-}
-
-pub(super) fn spawn_cnames(config: &ResolvedConfig) {
-    let Some(provider) = dns::provider_from_config(&config.acme.dns_provider) else {
-        return;
-    };
-    if !provider.supports_cname() {
-        return;
-    }
-    let Some(base) = config.base_domain.clone() else {
-        return;
-    };
-    let hosts = config.cname_hosts();
-    if hosts.is_empty() {
-        return;
-    }
-    tokio::spawn(async move {
-        for host in hosts {
-            if let Err(e) = provider.ensure_cname(&host, &base).await {
-                log!("ensuring CNAME for {host} failed: {e:#}");
-            }
-        }
-    });
 }

@@ -113,7 +113,6 @@ pub async fn run(config_path: PathBuf, ports: Ports) -> Result<()> {
     let mut listeners = listeners::ListenerSet::default();
     let prepared = listeners.prepare(&initial).await?;
     listeners.commit(prepared, &state);
-    certificates::spawn_cnames(&initial);
     log!(
         "started with {} HTTP route(s), {} TCP route(s), {} UDP route(s)",
         initial.http_routes.len(),
@@ -172,7 +171,6 @@ async fn apply_config(
     let prepared = listeners.prepare(&new_config).await?;
     state.set_config(new_config.clone(), new_certs);
     listeners.commit(prepared, state);
-    certificates::spawn_cnames(&new_config);
     state.notify_certs();
     Ok(())
 }

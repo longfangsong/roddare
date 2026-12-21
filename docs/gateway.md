@@ -56,7 +56,7 @@ roddare service run gateway \
 
 完整示例见 `crates/roddare-gateway/config.example.yaml`，要点：
 
-- `base_domain`: 预置的 n 级域名。路由写 `subdomain: true` 时自动生成 `<service>.<base_domain>`（服务名小写、`_` 换成 `-`）；配置了 DNS provider 时还会自动确保 `<service>.<base_domain>` 的 CNAME 指向 `base_domain`。
+- `base_domain`: 预置的 n 级域名。路由写 `subdomain: true` 时自动生成 `<service>.<base_domain>`（服务名小写、`_` 换成 `-`）。域名对应的 DNS 记录由 operator 负责。
 - `http.routes`: 每条路由写 `host` 或 `subdomain: true`，以及 `service`、`port`、`tls`。
   - `tls` 默认 `auto`（ACME 自动签发/续期），`off` 关闭，或 `{ mode: manual, cert, key }` 使用手动证书。
   - 有证书的域名默认 HTTP 301 到 HTTPS；可用 `http.redirect_https: false` 或单条路由的 `redirect_https: false` 关闭。
@@ -83,7 +83,7 @@ acme:
     # api_key_file: /etc/roddare-gateway/dynu.key   # 或从 Volume 文件读
 ```
 
-使用 Dynu REST API v2（`API-Key` 头）管理 `_acme-challenge` TXT 记录和子域名 CNAME。
+使用 Dynu REST API v2（`API-Key` 头）管理 DNS-01 的 `_acme-challenge` TXT 记录。除 `_acme-challenge` TXT 外，zone 里的每条记录都由 operator 负责，网关不会创建或删除它们。
 
 ### 通用 `exec` hook
 
@@ -93,11 +93,9 @@ acme:
     type: exec
     present: ["/etc/roddare-gateway/dns-present.sh"]
     cleanup: ["/etc/roddare-gateway/dns-cleanup.sh"]
-    ensure_cname: ["/etc/roddare-gateway/dns-cname.sh"]   # 可选
 ```
 
 - `present` / `cleanup` 收到环境变量：`RODDARE_DNS_DOMAIN`、`RODDARE_DNS_RECORD_NAME`、`RODDARE_DNS_RECORD_VALUE`。
-- `ensure_cname` 收到：`RODDARE_DNS_CNAME_NAME`、`RODDARE_DNS_CNAME_TARGET`。
 
 ## 热加载与错误处理
 

@@ -8,8 +8,7 @@
 # absolute.
 
 # Pre-set n-level domain: routes with `subdomain: true` become
-# <service>.<base_domain>, and (when a DNS provider is configured) the gateway
-# ensures a CNAME from <service>.<base_domain> to base_domain.
+# <service>.<base_domain>. The operator owns the DNS records for those names.
 base_domain: apps.example.com
 
 acme:
@@ -19,7 +18,7 @@ acme:
   storage_dir: /etc/roddare-gateway/certs
   # directory_url: https://acme-staging-v02.api.letsencrypt.org/directory
 
-  # Built-in Dynu provider: manages _acme-challenge TXT records and CNAMEs.
+  # Built-in Dynu provider: manages _acme-challenge TXT records for DNS-01.
   dns_provider:
     type: dynu
     api_key_env: DYNU_API_KEY
@@ -30,12 +29,10 @@ acme:
   #   type: exec
   #   present: ["/etc/roddare-gateway/dns-present.sh"]
   #   cleanup: ["/etc/roddare-gateway/dns-cleanup.sh"]
-  #   ensure_cname: ["/etc/roddare-gateway/dns-cname.sh"]
   #
   # Environment variables passed to exec commands:
   #   present/cleanup: RODDARE_DNS_DOMAIN, RODDARE_DNS_RECORD_NAME,
   #                    RODDARE_DNS_RECORD_VALUE
-  #   ensure_cname:    RODDARE_DNS_CNAME_NAME, RODDARE_DNS_CNAME_TARGET
 
 http:
   redirect_https: true
