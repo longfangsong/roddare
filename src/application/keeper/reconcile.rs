@@ -163,19 +163,10 @@ impl Keeper {
         if applied.as_ref() == Some(&desired) {
             return Ok(());
         }
-        if let Some(previous) = applied.as_ref() {
-            for (service, (ip, ports)) in previous {
-                network::remove_machine_ports(service, ip, ports);
-            }
-        }
-        for (service, (ip, ports)) in &desired {
-            network::ensure_machine_ports(service, ip, ports).with_context(|| {
-                format!(
-                    "opening the Machine ports of '{service}' on {}",
-                    self.machine
-                )
-            })?;
-        }
+        // The whole set is written in one transaction: a port that is gone is
+        // closed in the same commit that opens the new one.
+        network::apply_machine_ports(&desired)
+            .with_context(|| format!("forwarding the Machine ports on {}", self.machine))?;
         let count: usize = desired.values().map(|(_, ports)| ports.len()).sum();
         if count > 0 {
             eprintln!(

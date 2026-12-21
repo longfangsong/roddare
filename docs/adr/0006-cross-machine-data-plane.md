@@ -25,15 +25,15 @@ The alternatives considered:
 
 1. **Subnet index assignment.** The Coordinator assigns each **Machine** a unique index (1–254) when it joins, persisted on its `MachineRecord`. Index 1 → `10.1.0.0/24`, index 2 → `10.2.0.0/24`. The index is stable for the Machine's lifetime; a rejoining Keeper keeps its index.
 2. **Container addresses are cluster-unique.** Because subnets do not overlap, an Instance's bridge IP identifies one Service cluster-wide. DNS entries map `service → container bridge IP`, not Machine IP. Each Keeper reports its Instances' bridge IPs in the heartbeat; the Coordinator builds the mapping from those.
-3. **Routes travel on the heartbeat.** The heartbeat response carries every other Machine as `(index, lan_ip)`. On receipt the Keeper ensures `ip route add 10.<N>.0/24 via <lan-ip>` and an iptables rule excluding that subnet from MASQUERADE, so cross-Machine traffic is routed rather than NATed.
+3. **Routes travel on the heartbeat.** The heartbeat response carries every other Machine as `(index, lan_ip)`. On receipt the Keeper ensures `ip route add 10.<N>.0/24 via <lan-ip>` and writes the peer subnets into the exclusion of its MASQUERADE rule, so cross-Machine traffic is routed rather than NATed.
 4. **`rp_filter` is loose (2).** Cross-Machine paths are asymmetric from a single Machine's point of view; strict reverse-path filtering drops the return packets.
 5. **Outbound NAT still applies** to destinations outside every cluster subnet, so Instances reach the internet as before.
 
-Validated end-to-end on two Machines before landing: a listener container on m2 answered `hello-from-m2` to a curl from m1's host and from m1's container network, and vice versa, using only `ip route` and `iptables`.
+Validated end-to-end on two Machines before landing: a listener container on m2 answered `hello-from-m2` to a curl from m1's host and from m1's container network, and vice versa, using only `ip route` and the firewall rules.
 
 ## Consequences
 
-- **Zero new dependencies and zero new daemons.** The data plane is kernel routing plus two iptables rules per peer, all observable with standard tools.
+- **Zero new dependencies and zero new daemons.** The data plane is kernel routing plus one firewall rule per Machine, all observable with standard tools.
 - **Container-to-container traffic is L3-direct.** No proxy hop, no encryption, no MTU tuning. Traffic between Machines crosses the LAN in the clear — acceptable for a single trusted operator on one network (PRD), and the reason an overlay was not chosen.
 - **The `10.x.0.0/16` space is reserved for roddare.** An operator whose LAN already uses part of it will see conflicts; this is documented rather than configurable, matching the existing stance on bridge subnets. 254 Machines is the ceiling, far beyond the PRD's ~10.
 - **Routes are refreshed every heartbeat**, so a Machine whose LAN IP changes (DHCP) self-heals within seconds while it is alive. A Machine that leaves permanently leaves a black-hole route behind; removing routes for departed Machines is future work, since Machines cannot be removed from the cluster yet.

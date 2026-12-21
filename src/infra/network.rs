@@ -7,19 +7,48 @@
 //! decisions live in `domain/`. The single caller today is
 //! [`crate::application::keeper`].
 //!
-//! Implementation note: we shell out to `ip` and `iptables` instead of pulling
+//! Implementation note: we shell out to `ip` and `nft` instead of pulling
 //! in a netlink crate. This is what CNI plugins do under the hood, it keeps
 //! the dependency surface small, and every operation is observable with
 //! standard tools when something goes wrong on an operator's Machine.
+//!
+//! Every firewall rule lives in one table, `inet roddare`, with one chain per
+//! concern (ADR 0012). Each chain is rewritten as a whole in a single `nft`
+//! transaction, so the host never sees a half-applied set and roddare never
+//! touches a rule it does not own.
 
-use crate::domain::{MachinePort, PortBind};
+use crate::domain::{MachinePort, PortBind, RoutingPeer};
 use anyhow::{Context, Result, bail};
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 /// Name of the per-Machine bridge every Instance attaches to.
 pub const BRIDGE_NAME: &str = "roddare0";
+
+/// The nftables table roddare owns. Nothing outside it is ever modified, so the
+/// host's own firewall and `nft list table inet roddare` tells an operator
+/// exactly what roddare did.
+const NFT_TABLE: &str = "roddare";
+
+/// The chains roddare owns: name, and the `nft` declaration that creates it as a
+/// base chain. Priorities are numbers because the names for them (`dstnat`,
+/// `srcnat`, `filter`) need a newer nft than the oldest distro we might run on:
+/// -100 is `dstnat`, 0 is `filter`, 100 is `srcnat`.
+const CHAIN_POSTROUTING: (&str, &str) = (
+    "postrouting",
+    "type nat hook postrouting priority 100; policy accept;",
+);
+const CHAIN_PREROUTING: (&str, &str) = (
+    "prerouting",
+    "type nat hook prerouting priority -100; policy accept;",
+);
+const CHAIN_OUTPUT: (&str, &str) = (
+    "output",
+    "type nat hook output priority -100; policy accept;",
+);
+const CHAIN_INPUT: (&str, &str) = ("input", "type filter hook input priority 0; policy accept;");
 
 /// The cluster-wide subnet space: Machine `index` owns `10.<index>.0/24`
 /// (ADR 0006). Index 0 is unused so no subnet reads as a network address.
@@ -66,8 +95,9 @@ pub fn instance_ip(service: &str, state_dir: &Path) -> Option<String> {
 /// Bring the Machine's bridge up on its assigned subnet (idempotent), and make
 /// sure Instance traffic is forwarded. Safe to call on every Keeper start.
 ///
-/// NAT is *not* configured here: whether outbound traffic is masqueraded depends
-/// on which peers exist, so [`ensure_nat`] owns that and the Keeper calls both.
+/// Firewall rules are *not* configured here: whether outbound traffic is
+/// masqueraded depends on which peers exist, so [`ensure_nat`] owns that and the
+/// Keeper calls both.
 pub fn ensure_bridge(subnet_index: u8) -> Result<()> {
     let gateway = gateway_for(subnet_index);
     if !device_exists(BRIDGE_NAME)? {
@@ -101,38 +131,6 @@ pub fn ensure_bridge(subnet_index: u8) -> Result<()> {
         format!("/proc/sys/net/ipv4/conf/{BRIDGE_NAME}/route_localnet"),
         "1",
     );
-    ensure_loopback_nat()?;
-    Ok(())
-}
-
-/// Let a connection the Machine itself makes to a Machine port work: the
-/// packet leaves with the Machine's loopback as its source, which an Instance
-/// would drop as a martian arriving on its `eth0`. Masquerading such packets to
-/// the bridge gateway is what Docker does for `-p 127.0.0.1:…`. Idempotent, and
-/// harmless when no Machine port exists.
-fn ensure_loopback_nat() -> Result<()> {
-    let rule = [
-        "-s",
-        "127.0.0.0/8",
-        "!",
-        "-d",
-        "127.0.0.0/8",
-        "-j",
-        "MASQUERADE",
-    ];
-    let present = Command::new("iptables")
-        .args(["-t", "nat", "-C", "POSTROUTING"])
-        .args(rule)
-        .status()
-        .is_ok_and(|s| s.success());
-    if present {
-        return Ok(());
-    }
-    Command::new("iptables")
-        .args(["-t", "nat", "-A", "POSTROUTING"])
-        .args(rule)
-        .status()
-        .context("masquerading loopback-sourced traffic to Instances")?;
     Ok(())
 }
 
@@ -140,71 +138,35 @@ fn ensure_loopback_nat() -> Result<()> {
 /// traffic destined for other Machines' subnets unrouted-by-NAT so it goes over
 /// the static routes [`ensure_route`] installs.
 ///
-/// Idempotent: existing rules for this subnet are removed before being added,
-/// so repeated calls (every heartbeat, in practice) neither duplicate nor
-/// reorder anything. Peers are excluded first because iptables walks rules in
-/// order and the general MASQUERADE would otherwise swallow cluster traffic.
-pub fn ensure_nat(subnet_index: u8, peers: &[crate::domain::RoutingPeer]) -> Result<()> {
+/// Also masquerades traffic the Machine itself sends to an Instance with a
+/// loopback source — the packet leaves with `127.0.0.1` as its source, which an
+/// Instance would drop as a martian arriving on its `eth0`; masquerading it to
+/// the bridge gateway is what Docker does for `-p 127.0.0.1:…`. Harmless when
+/// no Machine port exists.
+///
+/// The whole chain is replaced in one transaction, so repeated calls (every
+/// heartbeat, in practice) neither duplicate nor reorder anything, and the
+/// exclusion is written into the masquerade rule itself rather than as a
+/// separate rule that has to sit above it.
+pub fn ensure_nat(subnet_index: u8, peers: &[RoutingPeer]) -> Result<()> {
     let own_cidr = subnet_cidr(subnet_index);
+    let peer_cidrs: Vec<String> = peers
+        .iter()
+        .filter(|peer| peer.subnet_index != subnet_index)
+        .map(|peer| subnet_cidr(peer.subnet_index))
+        .collect();
 
-    // Drop any previous rule for our subnet so re-adding cannot duplicate it.
-    let _ = Command::new("iptables")
-        .args([
-            "-t",
-            "nat",
-            "-D",
-            "POSTROUTING",
-            "-s",
-            &own_cidr,
-            "-j",
-            "MASQUERADE",
-        ])
-        .status();
+    let mut rules = vec!["ip saddr 127.0.0.0/8 ip daddr != 127.0.0.0/8 masquerade".to_string()];
+    // Traffic for a peer's subnet goes over the LAN as-is: it is already
+    // cluster-unique and masquerading it would hide the sender from the peer.
+    let not_peer = if peer_cidrs.is_empty() {
+        String::new()
+    } else {
+        format!("ip daddr != {{ {} }} ", peer_cidrs.join(", "))
+    };
+    rules.push(format!("ip saddr {own_cidr} {not_peer}masquerade"));
 
-    // Exclusions go in first (-I puts them at the top of POSTROUTING), so by the
-    // time the MASQUERADE rule is appended they are already ahead of it.
-    for peer in peers {
-        if peer.subnet_index == subnet_index {
-            continue;
-        }
-        let _ = Command::new("iptables")
-            .args([
-                "-t",
-                "nat",
-                "-I",
-                "POSTROUTING",
-                "-d",
-                &subnet_cidr(peer.subnet_index),
-                "-j",
-                "ACCEPT",
-            ])
-            .status();
-    }
-
-    let nat = Command::new("iptables")
-        .args([
-            "-t",
-            "nat",
-            "-A",
-            "POSTROUTING",
-            "-s",
-            &own_cidr,
-            "-j",
-            "MASQUERADE",
-        ])
-        .status()
-        .context("running iptables for Instance NAT")?;
-    if !nat.success() {
-        // A duplicate MASQUERADE rule is not fatal — the kernel allows it and
-        // traffic still flows. Only a real failure (no iptables, no permission)
-        // matters, and that shows up as a non-zero exit we cannot distinguish
-        // here, so warn rather than fail: Instances keep working for inbound
-        // name resolution even without outbound NAT.
-        eprintln!(
-            "roddare: WARNING: iptables MASQUERADE rule failed; Instances may not reach outside networks"
-        );
-    }
-    Ok(())
+    replace_chains(&[(CHAIN_POSTROUTING, rules)])
 }
 
 /// Route one peer Machine's subnet through its LAN address, replacing any stale
@@ -223,121 +185,82 @@ pub fn ensure_route(peer: &crate::domain::RoutingPeer) -> Result<()> {
 }
 
 /// Let Instances query the in-Machine DNS responder, which listens on the bridge
-/// gateway's port 53: a container's query arrives on the host's INPUT chain, so
-/// a host firewall with a DROP policy would otherwise swallow it. Idempotent.
+/// gateway's port 53: a container's query arrives on the host's INPUT hook, so a
+/// host firewall with a DROP policy would otherwise swallow it.
+///
+/// A host firewall of its own (a DROP policy in another table) still wins: an
+/// `accept` verdict only ends roddare's chain, not the whole hook. What this
+/// guarantees is that roddare never drops the query itself.
 pub fn ensure_dns_reachable(subnet_index: u8) -> Result<()> {
     let cidr = subnet_cidr(subnet_index);
-    for proto in ["udp", "tcp"] {
-        let rule = ["-s", &cidr, "-p", proto, "--dport", "53", "-j", "ACCEPT"];
-        let present = Command::new("iptables")
-            .args(["-C", "INPUT"])
-            .args(rule)
-            .status()
-            .is_ok_and(|s| s.success());
-        if !present {
-            // A missing rule is not fatal: most hosts accept INPUT by default.
-            let _ = Command::new("iptables")
-                .args(["-I", "INPUT", "1"])
-                .args(rule)
-                .status();
-        }
-    }
-    Ok(())
+    let rules = vec![
+        format!("ip saddr {cidr} udp dport 53 accept"),
+        format!("ip saddr {cidr} tcp dport 53 accept"),
+    ];
+    replace_chains(&[(CHAIN_INPUT, rules)])
 }
 
-/// Forward one Service's Machine ports to its Instance (PRD 0002): DNAT rules
-/// in the Machine's `nat` table, so a client outside the cluster reaches the
+/// Forward every Service's Machine ports to its Instance (PRD 0002): DNAT rules
+/// in roddare's `nat` chains, so a client outside the cluster reaches the
 /// Instance at the Machine's address and the Service's own port.
 ///
-/// Idempotent: a rule already present is left alone, so this costs one
-/// `iptables -C` per rule and no changes once the port is open.
+/// `desired` is the whole set: Service name → (Instance IP, its ports). Both
+/// chains are replaced in one transaction, so a port that is gone is closed in
+/// the same commit that opens the new one.
 ///
 /// A port bound to `Any` answers on every address of the Machine (its LAN
-/// address and its loopback), so it needs the `OUTPUT` chain as well as
-/// `PREROUTING` — a connection the Machine itself makes never traverses
-/// `PREROUTING`. A port bound to `Loopback` gets only the `OUTPUT` rule, which
+/// address and its loopback), so it needs a rule on the `output` chain as well
+/// as `prerouting` — a connection the Machine itself makes never reaches
+/// `prerouting`. A port bound to `Loopback` gets only the `output` rule, which
 /// is what keeps the LAN out.
-pub fn ensure_machine_ports(service: &str, instance_ip: &str, ports: &[MachinePort]) -> Result<()> {
-    for port in ports {
-        for rule in machine_port_rules(service, instance_ip, port) {
-            let present = Command::new("iptables")
-                .args(["-t", "nat", "-C"])
-                .args(&rule)
-                .status()
-                .is_ok_and(|s| s.success());
-            if present {
-                continue;
-            }
-            let out = Command::new("iptables")
-                .args(["-t", "nat", "-A"])
-                .args(&rule)
-                .output()
-                .context("spawning iptables for a Machine port")?;
-            if !out.status.success() {
-                bail!(
-                    "opening Machine port {port} of '{service}' failed: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                );
-            }
+pub fn apply_machine_ports(desired: &BTreeMap<String, (String, Vec<MachinePort>)>) -> Result<()> {
+    let mut prerouting = Vec::new();
+    let mut output = Vec::new();
+    for (service, (instance_ip, ports)) in desired {
+        for port in ports {
+            let (lan, local) = machine_port_rules(service, instance_ip, port);
+            prerouting.extend(lan);
+            output.extend(local);
         }
     }
-    Ok(())
+    replace_chains(&[(CHAIN_PREROUTING, prerouting), (CHAIN_OUTPUT, output)])
 }
 
-/// Close one Service's Machine ports: the exact rules
-/// [`ensure_machine_ports`] added, so nothing else on the Machine is touched.
-/// Best-effort — a rule that is already gone is not an error.
-pub fn remove_machine_ports(service: &str, instance_ip: &str, ports: &[MachinePort]) {
-    for port in ports {
-        for rule in machine_port_rules(service, instance_ip, port) {
-            let _ = Command::new("iptables")
-                .args(["-t", "nat", "-D"])
-                .args(&rule)
-                .status();
-        }
-    }
-}
-
-/// The `nat` rules behind one Machine port, each a full rule spec after the
-/// chain (so `-A` adds it and `-D` removes exactly it). The comment tags the
-/// rule as roddare's, which is what an operator sees in `iptables -t nat -S`.
-fn machine_port_rules(service: &str, instance_ip: &str, port: &MachinePort) -> Vec<Vec<String>> {
-    let destination = format!("{instance_ip}:{}", port.port);
-    let number = port.port.to_string();
+/// The two rules behind one Machine port: the one that catches clients on the
+/// LAN (`prerouting`, absent when the port is loopback-only) and the one that
+/// catches the Machine's own connections (`output`, always present).
+///
+/// `fib daddr type local` is iptables' `-m addrtype --dst-type LOCAL`: any
+/// address of this Machine. The table is `inet`, so the rule says `meta nfproto
+/// ipv4` to leave IPv6 alone — the addresses and the DNAT target are IPv4.
+/// The comment names the Service and the port, which is what an operator sees
+/// in `nft list table inet roddare`.
+fn machine_port_rules(
+    service: &str,
+    instance_ip: &str,
+    port: &MachinePort,
+) -> (Option<String>, Option<String>) {
     let protocol = port.protocol.as_str();
+    let number = port.port;
     let tag = format!("roddare-{service}-{protocol}-{number}");
-    let to_destination = ["-j", "DNAT", "--to-destination", destination.as_str()];
-    let comment = ["-m", "comment", "--comment", tag.as_str()];
-    let port_match = ["-p", protocol, "--dport", number.as_str()];
+    let to_instance = format!("dnat to {instance_ip}:{number} comment \"{tag}\"");
 
-    let mut rules = Vec::new();
     match port.bind {
         PortBind::Any => {
-            for chain in ["PREROUTING", "OUTPUT"] {
-                let mut rule: Vec<String> = vec![chain.to_string()];
-                rule.extend(port_match.iter().map(|s| s.to_string()));
-                rule.extend(
-                    ["-m", "addrtype", "--dst-type", "LOCAL"]
-                        .iter()
-                        .map(|s| s.to_string()),
-                );
-                rule.extend(comment.iter().map(|s| s.to_string()));
-                rule.extend(to_destination.iter().map(|s| s.to_string()));
-                rules.push(rule);
-            }
+            let rule = format!(
+                "meta nfproto ipv4 fib daddr type local {protocol} dport {number} {to_instance}"
+            );
+            (Some(rule.clone()), Some(rule))
         }
-        PortBind::Loopback => {
-            // `-d 127.0.0.1` is the whole point: traffic from the LAN arrives
-            // with the Machine's LAN address as its destination and is left alone.
-            let mut rule: Vec<String> = vec!["OUTPUT".to_string()];
-            rule.extend(port_match.iter().map(|s| s.to_string()));
-            rule.extend(["-d", "127.0.0.1"].iter().map(|s| s.to_string()));
-            rule.extend(comment.iter().map(|s| s.to_string()));
-            rule.extend(to_destination.iter().map(|s| s.to_string()));
-            rules.push(rule);
-        }
+        // `ip daddr 127.0.0.1` is the whole point: traffic from the LAN arrives
+        // with the Machine's LAN address as its destination and is left alone.
+        PortBind::Loopback => (
+            None,
+            Some(format!(
+                "ip daddr 127.0.0.1 {protocol} dport {number} {to_instance}"
+            )),
+        ),
     }
-    rules
 }
 
 /// Allocate a network namespace and bridge address for one Instance, wiring up
@@ -548,6 +471,51 @@ fn device_exists(name: &str) -> Result<bool> {
     Ok(out.status.success())
 }
 
+/// Replace the rules of the given chains in roddare's table, in one `nft`
+/// transaction: `nft` reads the whole script before touching the kernel, so
+/// either every rule lands or none does. Each chain is flushed first, which is
+/// what makes the calls idempotent — re-applying the same set is a no-op from
+/// the kernel's point of view, with no duplicate and no stale rule left behind.
+fn replace_chains(chains: &[((&str, &str), Vec<String>)]) -> Result<()> {
+    let mut script = format!("add table inet {NFT_TABLE}\n");
+    for ((chain, header), rules) in chains {
+        script.push_str(&format!(
+            "add chain inet {NFT_TABLE} {chain} {{ {header} }}\n"
+        ));
+        script.push_str(&format!("flush chain inet {NFT_TABLE} {chain}\n"));
+        for rule in rules {
+            script.push_str(&format!("add rule inet {NFT_TABLE} {chain} {rule}\n"));
+        }
+    }
+    run_nft(&script)
+}
+
+/// Apply one nft script. On failure the script is quoted back: an operator
+/// reading the Keeper's log has everything needed to reproduce it by hand.
+fn run_nft(script: &str) -> Result<()> {
+    let mut child = Command::new("nft")
+        .args(["-f", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("spawning `nft -f -`")?;
+    child
+        .stdin
+        .take()
+        .context("nft was spawned without a stdin pipe")?
+        .write_all(script.as_bytes())
+        .context("writing the ruleset to nft")?;
+    let out = child.wait_with_output().context("waiting for nft")?;
+    if !out.status.success() {
+        bail!(
+            "`nft -f -` failed: {}\nruleset:\n{script}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
 fn run_ip(args: &[&str]) -> Result<()> {
     let status = Command::new("ip")
         .args(args)
@@ -564,45 +532,39 @@ mod tests {
     use super::*;
     use crate::domain::PortProtocol;
 
-    fn rules(port: MachinePort) -> Vec<String> {
+    fn rules(port: MachinePort) -> (Option<String>, Option<String>) {
         machine_port_rules("web", "10.1.0.2", &port)
-            .into_iter()
-            .map(|r| r.join(" "))
-            .collect()
     }
 
     #[test]
     fn an_any_bound_machine_port_is_forwarded_for_remote_and_local_clients() {
-        let got = rules(MachinePort {
+        let (lan, local) = rules(MachinePort {
             port: 3425,
             protocol: PortProtocol::Tcp,
             bind: PortBind::Any,
         });
-        // PREROUTING catches clients on the LAN; a connection the Machine
-        // itself makes never traverses PREROUTING, so OUTPUT is needed too.
-        assert_eq!(got.len(), 2);
-        assert_eq!(
-            got[0],
-            "PREROUTING -p tcp --dport 3425 -m addrtype --dst-type LOCAL \
-             -m comment --comment roddare-web-tcp-3425 -j DNAT --to-destination 10.1.0.2:3425"
-        );
-        assert!(got[1].starts_with("OUTPUT -p tcp --dport 3425 -m addrtype --dst-type LOCAL"));
-        assert!(got[1].ends_with("-j DNAT --to-destination 10.1.0.2:3425"));
+        // `prerouting` catches clients on the LAN; a connection the Machine
+        // itself makes never reaches it, so `output` is needed too.
+        let expected = "meta nfproto ipv4 fib daddr type local tcp dport 3425 \
+             dnat to 10.1.0.2:3425 comment \"roddare-web-tcp-3425\"";
+        assert_eq!(lan.as_deref(), Some(expected));
+        assert_eq!(local.as_deref(), Some(expected));
     }
 
     #[test]
     fn a_loopback_bound_machine_port_only_answers_the_machine_itself() {
-        let got = rules(MachinePort {
+        let (lan, local) = rules(MachinePort {
             port: 3430,
             protocol: PortProtocol::Udp,
             bind: PortBind::Loopback,
         });
+        assert_eq!(lan, None);
         assert_eq!(
-            got,
-            vec![
-                "OUTPUT -p udp --dport 3430 -d 127.0.0.1 -m comment --comment roddare-web-udp-3430 \
-                 -j DNAT --to-destination 10.1.0.2:3430"
-            ]
+            local.as_deref(),
+            Some(
+                "ip daddr 127.0.0.1 udp dport 3430 dnat to 10.1.0.2:3430 \
+                 comment \"roddare-web-udp-3430\""
+            )
         );
     }
 

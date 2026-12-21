@@ -216,9 +216,9 @@
       <li><b>解析名字。</b>容器 <code>resolv.conf</code> 指向 <code>10.2.0.1</code>（bridge 网关）并带 <code>search roddare</code>，所以 <code>web</code> 和 <code>web.roddare</code> 都会把 UDP 查询发到本机网关的 53 端口。</li>
       <li><b>Keeper 内应答。</b>m2 的应答器在心跳下发的 <code>dns_entries</code> 里查到 <code>web → 10.1.0.2</code>，回 A 记录（TTL 5s）。AAAA 回空 NOERROR（让客户端回退到 A），未知名字回 NXDOMAIN，非 <code>.roddare</code> 名字原样转发给上游。</li>
       <li><b>查路由。</b>容器把 TCP 发到 <code>10.1.0.2:8080</code>，经 veth 到 <code>roddare0</code>，宿主机路由表命中 <code>10.1.0.0/24 via 192.168.139.99 dev eth0</code>（由心跳 peer 列表安装）。</li>
-      <li><b>出 m2 不 NAT。</b>POSTROUTING 里 <code>-d 10.1.0.0/24 -j ACCEPT</code> 排在 MASQUERADE 之前，源地址保持 <code>10.2.0.3</code>——所以 m1 上能直接路由回来。</li>
+      <li><b>出 m2 不 NAT。</b>postrouting 链的 MASQUERADE 规则自己排除 peer 子网（<code>ip saddr 10.2.0.0/24 ip daddr != 10.1.0.0/24 masquerade</code>），源地址保持 <code>10.2.0.3</code>——所以 m1 上能直接路由回来。</li>
       <li><b>m1 交付。</b>包经 <code>roddare0</code> 交给 <code>web</code> 的 netns（<code>10.1.0.2</code>）。回程走 m1 的 <code>10.2.0.0/24 via 192.168.139.108</code>；<code>rp_filter=2</code>（loose）保证这种非对称路径的回包不被丢。</li>
-      <li><b>每 3s 自愈。</b>心跳全量重发：实例 bridge IP 重建 DNS 映射；peer 列表重算路由与 NAT 例外，只有变化时才动 iptables。</li>
+      <li><b>每 3s 自愈。</b>心跳全量重发：实例 bridge IP 重建 DNS 映射；peer 列表重算路由与 NAT 例外，只有变化时才动 nftables。</li>
     </ol>
     <p class="note">Coordinator 或 Keeper 挂掉时：容器继续跑；Keeper 活着就用最后一次映射继续应答（实例比 Coordinator 活得久，ADR 0003）。</p>
   </div>
@@ -242,7 +242,7 @@
     <div class="legend">
       <span><span class="sw blue"></span>Coordinator</span>
       <span><span class="sw indigo"></span>Keeper（进程内任务）</span>
-      <span><span class="sw green"></span>宿主机内核网络（bridge / 路由 / iptables）</span>
+      <span><span class="sw green"></span>宿主机内核网络（bridge / 路由 / nftables）</span>
       <span><span class="sw orange"></span>实例 netns（runc 容器）</span>
       <span><span class="sw pink"></span>DNS 应答器</span>
     </div>
@@ -285,11 +285,11 @@
 
   <!-- nat table -->
   <rect x="380" y="94" width="1016" height="122" rx="10" fill="#ecfdf5" stroke="#6ee7b7" stroke-width="1.5"/>
-  <text x="396" y="117" font-size="13" font-weight="700" fill="#047857">iptables -t nat（Keeper 装，注释 <tspan class="mono" font-size="11.5">roddare-web-tcp-8080</tspan>）</text>
-  <text x="396" y="140" font-size="11.5" fill="#065f46" class="mono">PREROUTING  -p tcp --dport 8080 -m addrtype --dst-type LOCAL -j DNAT --to 10.1.0.2:8080</text>
-  <text x="396" y="158" font-size="11.5" fill="#065f46" class="mono">OUTPUT      -p tcp --dport 8080 -m addrtype --dst-type LOCAL -j DNAT --to 10.1.0.2:8080</text>
-  <text x="396" y="176" font-size="11.5" fill="#065f46" class="mono">OUTPUT      -p tcp -d 127.0.0.1 --dport 3430 -j DNAT --to 10.1.0.2:3430   ← 只绑 loopback 的端口</text>
-  <text x="396" y="194" font-size="11.5" fill="#065f46" class="mono">POSTROUTING -s 127.0.0.0/8 ! -d 127.0.0.0/8 -j MASQUERADE（配合 route_localnet=1）</text>
+  <text x="396" y="117" font-size="13" font-weight="700" fill="#047857">nftables <tspan class="mono" font-size="11.5">table inet roddare</tspan>（Keeper 装，注释 <tspan class="mono" font-size="11.5">roddare-web-tcp-8080</tspan>）</text>
+  <text x="396" y="140" font-size="11.5" fill="#065f46" class="mono">prerouting  meta nfproto ipv4 fib daddr type local tcp dport 8080 dnat to 10.1.0.2:8080</text>
+  <text x="396" y="158" font-size="11.5" fill="#065f46" class="mono">output      meta nfproto ipv4 fib daddr type local tcp dport 8080 dnat to 10.1.0.2:8080</text>
+  <text x="396" y="176" font-size="11.5" fill="#065f46" class="mono">output      ip daddr 127.0.0.1 tcp dport 3430 dnat to 10.1.0.2:3430   ← 只绑 loopback 的端口</text>
+  <text x="396" y="194" font-size="11.5" fill="#065f46" class="mono">postrouting ip saddr 127.0.0.0/8 ip daddr != 127.0.0.0/8 masquerade（配合 route_localnet=1）</text>
   <text x="396" y="210" font-size="10.5" fill="#64748b">前两条在 Instance 有地址时才有；删 Service / 迁走时被删掉</text>
 
   <!-- bridge -->
@@ -350,7 +350,7 @@
       <li><b>端口跟着 Instance 的存在走。</b>Instance 还没有地址（正在拉镜像）或已被删除，就没有规则 → 客户端拿到 connection refused；Instance 退出/重启时规则还在，指向没有监听者的 netns → 也是 refused，起来就好。</li>
       <li><b>每台 Machine 自己编号。</b>同样的 8080 可以在 m2 上给另一个 Service 用；只有同一台 Machine 上两个 Service 抢同一个 (端口, 协议) 才算冲突，后来的那个等待并显示原因。</li>
     </ol>
-    <p class="note">规则带 <code>-m comment --comment roddare-&lt;service&gt;-&lt;proto&gt;-&lt;port&gt;</code>：<code>iptables -t nat -S</code> 一眼看出哪条是 roddare 装的、属于哪个 Service；Keeper 只在「应有的端口集合」变化时才动 iptables，稳态集群一条命令都不跑。</p>
+    <p class="note">规则带 <code>comment "roddare-&lt;service&gt;-&lt;proto&gt;-&lt;port&gt;"</code>：<code>nft list table inet roddare</code> 一眼看出哪条是 roddare 装的、属于哪个 Service；Keeper 只在「应有的端口集合」变化时才动 nftables，稳态集群一条命令都不跑。</p>
   </div>
 
   <div class="card">
@@ -376,7 +376,7 @@
       </tbody>
     </table>
     <div class="legend">
-      <span><span class="sw green"></span>宿主机内核网络（bridge / 路由 / iptables / DNAT）</span>
+      <span><span class="sw green"></span>宿主机内核网络（bridge / 路由 / nftables / DNAT）</span>
       <span><span class="sw orange"></span>实例 netns（runc 容器）</span>
       <span><span class="solid"></span>请求路径</span>
       <span><span class="dash"></span>回包（conntrack 反变换）</span>

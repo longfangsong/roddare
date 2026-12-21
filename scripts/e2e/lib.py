@@ -244,7 +244,7 @@ def volume_dir(name: str) -> Path:
 def add_hosts(entries: Dict[str, str]) -> Callable[[], None]:
     """Append host entries for the scenario and return a restore callback.
 
-    E2E scenarios run as root (the Keeper needs it for bridges and iptables),
+    E2E scenarios run as root (the Keeper needs it for bridges and nftables),
     so /etc/hosts is writable. The gateway process runs on the host, outside a
     cluster container, so this is how its cluster DNS names resolve to the
     Services' Instance addresses.

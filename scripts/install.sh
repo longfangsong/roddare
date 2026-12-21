@@ -313,7 +313,7 @@ log "checksum verified"
 
 install_dependencies() {
   missing=""
-  for tool in runc iptables ip; do
+  for tool in runc nft ip; do
     if ! command -v "$tool" >/dev/null 2>&1; then
       missing="$missing $tool"
     fi
@@ -326,6 +326,7 @@ install_dependencies() {
   for tool in $missing; do
     case "$tool" in
       ip) packages="$packages iproute2" ;;
+      nft) packages="$packages nftables" ;;
       *) packages="$packages $tool" ;;
     esac
   done

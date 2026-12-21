@@ -210,11 +210,11 @@ pub async fn run(cfg: Config) -> Result<()> {
     let mut first_heartbeat_done = false;
     // What the host's routing table and NAT rules were last built from. Reconcile
     // only touches them when this differs from what the Coordinator now says, so
-    // a steady cluster runs no iptables commands at all.
+    // a steady cluster runs no nft commands at all.
     let mut applied_network: Option<MachineNetwork> = None;
     // The Machine ports currently forwarded, by Service: (Instance IP, ports).
     // Reconciling them only when this differs keeps a steady cluster off
-    // iptables entirely (PRD 0002).
+    // nft entirely (PRD 0002).
     let mut applied_ports: Option<BTreeMap<String, (String, Vec<MachinePort>)>> = None;
     // The Volume names this Machine was last asked to keep directories for.
     let mut applied_volumes: Option<Vec<String>> = None;

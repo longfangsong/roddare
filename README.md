@@ -18,7 +18,7 @@ The install script downloads and verifies the matching release, installs
 `/usr/local/bin/roddare`, creates `/var/lib/roddare`, and runs roddare as a
 service that starts at boot: `roddare.service` under systemd on Linux,
 `org.roddare` under launchd on macOS. On Linux it also installs the runtime
-dependencies (`runc`, `iptables`, `iproute2`):
+dependencies (`runc`, `nftables`, `iproute2`):
 
 ```sh
 curl -fsSL https://github.com/longfangsong/roddare/raw/main/scripts/install.sh | sudo sh -s -- init --name m1
