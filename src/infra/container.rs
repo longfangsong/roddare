@@ -88,6 +88,8 @@ pub struct ContainerSpec<'a> {
     pub overlay_dir: &'a Path,
     /// The Volumes mounted into this Instance, each already prepared on disk.
     pub mounts: &'a [BindMount],
+    /// Extra Linux capabilities to add to the container beyond the defaults.
+    pub cap_add: &'a [String],
 }
 
 /// Create and start one Instance detached. Fails if a container with this id
@@ -436,6 +438,14 @@ fn generate_spec(spec: &ContainerSpec<'_>, resolv_conf: &Path, hosts: &Path) -> 
         ],
     };
     let env: Vec<String> = spec.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    let mut capabilities: Vec<String> = CAPABILITIES.iter().map(|c| c.to_string()).collect();
+    for capability in spec.cap_add {
+        if let Some(name) = roddare_sdk::canonical_capability(capability)
+            && !capabilities.contains(&name)
+        {
+            capabilities.push(name);
+        }
+    }
     let mut mounts = serde_json::json!([
             {"destination": "/proc", "type": "proc", "source": "proc"},
             {"destination": "/dev", "type": "tmpfs", "source": "tmpfs",
@@ -495,10 +505,10 @@ fn generate_spec(spec: &ContainerSpec<'_>, resolv_conf: &Path, hosts: &Path) -> 
             "env": env,
             "cwd": spec.cwd,
             "capabilities": {
-                "bounding": CAPABILITIES,
-                "effective": CAPABILITIES,
-                "inheritable": CAPABILITIES,
-                "permitted": CAPABILITIES
+                "bounding": &capabilities,
+                "effective": &capabilities,
+                "inheritable": &capabilities,
+                "permitted": &capabilities
             },
             "rlimits": [{"type": "RLIMIT_NOFILE", "hard": 65536, "soft": 65536}]
         },
@@ -575,6 +585,7 @@ mod tests {
             ip: "10.1.0.5",
             overlay_dir: Path::new("/var/lib/roddare/instances/web/overlay"),
             mounts: &[],
+            cap_add: &[],
         }
     }
 
@@ -641,6 +652,37 @@ mod tests {
                     "{set} is missing {required}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn spec_adds_declared_capabilities_to_every_capability_set() {
+        let env: [(String, String); 0] = [];
+        let cap_add = ["SYS_ADMIN".to_string(), "CAP_NET_ADMIN".to_string()];
+        let s = ContainerSpec {
+            cap_add: &cap_add,
+            ..spec(None, &env)
+        };
+        let config = generate_spec(
+            &s,
+            Path::new("/run/roddare/bundles/web/resolv.conf"),
+            Path::new("/run/roddare/bundles/web/hosts"),
+        );
+        let capabilities = &config["process"]["capabilities"];
+        for set in ["bounding", "effective", "inheritable", "permitted"] {
+            let caps = capabilities[set].as_array().unwrap();
+            for required in ["CAP_SYS_ADMIN", "CAP_NET_ADMIN", "CAP_CHOWN"] {
+                assert!(
+                    caps.iter().any(|c| c == required),
+                    "{set} is missing {required}"
+                );
+            }
+            // Defaults that are already present are not duplicated.
+            assert_eq!(
+                caps.iter().filter(|c| *c == "CAP_CHOWN").count(),
+                1,
+                "{set} duplicates CAP_CHOWN"
+            );
         }
     }
 

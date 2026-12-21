@@ -206,6 +206,7 @@ pub async fn show_service(client: &Client, name: &str, json: bool) -> Result<()>
             "FILES",
             joined(view.files.iter().map(|f| f.label()).collect()),
         ),
+        ("CAP_ADD", joined(view.cap_add.clone())),
         (
             "MACHINE",
             view.machine.clone().unwrap_or_else(|| "-".into()),

@@ -129,6 +129,7 @@ impl Keeper {
             ip: &net.ip,
             overlay_dir: &instance_dir.join("overlay"),
             mounts: &mounts,
+            cap_add: &spec.cap_add,
         };
         container::create_and_start(&container_spec)?;
 

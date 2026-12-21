@@ -62,6 +62,7 @@ mod tests {
             ports: Vec::new(),
             mounts: Vec::new(),
             files: Vec::new(),
+            cap_add: Vec::new(),
             name: name.to_string(),
             image: image.to_string(),
             user: None,

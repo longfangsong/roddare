@@ -260,6 +260,10 @@ enum ServiceCmd {
         /// sent inline. Repeatable. The file is read-only in the Instance.
         #[arg(long = "file")]
         files: Vec<String>,
+        /// Add a Linux capability to the container, e.g. SYS_ADMIN or
+        /// CAP_NET_ADMIN. Repeatable.
+        #[arg(long = "cap-add")]
+        cap_add: Vec<String>,
         /// Command for the container, after `--`. Replaces the image's Cmd;
         /// the image's Entrypoint still comes first.
         #[arg(last = true, allow_hyphen_values = true)]
@@ -465,6 +469,7 @@ async fn main() -> Result<()> {
                 ports,
                 volumes,
                 files,
+                cap_add,
                 command,
             } => {
                 let mut parsed_env = parse_env(&env)?;
@@ -486,6 +491,7 @@ async fn main() -> Result<()> {
                     ports: parse_machine_ports(&ports)?,
                     mounts: parse_mounts(&volumes)?,
                     files: parse_declared_files(&files)?,
+                    cap_add,
                 };
                 client::upsert_service(&api, &spec).await
             }
@@ -615,6 +621,7 @@ async fn main() -> Result<()> {
                     ip: "127.0.0.1",
                     overlay_dir: &overlay_dir,
                     mounts: &[],
+                    cap_add: &[],
                 };
                 infra::container::create_and_start(&spec)?;
                 println!("{:?}", infra::container::state(&service)?);
@@ -1180,6 +1187,29 @@ mod tests {
                 assert_eq!(command, vec!["sh"]);
             }
             _ => panic!("expected service exec"),
+        }
+    }
+
+    #[test]
+    fn cap_add_flags_parse_from_the_command_line() {
+        let cli = Cli::try_parse_from([
+            "roddare",
+            "service",
+            "run",
+            "web",
+            "--image",
+            "alpine",
+            "--cap-add",
+            "SYS_ADMIN",
+            "--cap-add",
+            "CAP_NET_ADMIN",
+        ])
+        .unwrap();
+        match cli.cmd {
+            Cmd::Service {
+                cmd: ServiceCmd::Run { cap_add, .. },
+            } => assert_eq!(cap_add, vec!["SYS_ADMIN", "CAP_NET_ADMIN"]),
+            _ => panic!("expected service run"),
         }
     }
 

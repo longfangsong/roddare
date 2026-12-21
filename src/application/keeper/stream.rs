@@ -391,6 +391,7 @@ mod tests {
             ports: Vec::new(),
             mounts: Vec::new(),
             files: Vec::new(),
+            cap_add: Vec::new(),
         };
         app.create_service(spec).await.unwrap();
 
