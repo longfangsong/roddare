@@ -115,6 +115,8 @@ impl Keeper {
             spec.name, self.machine, net.ip
         );
         let instance_dir = self.state_dir.join("instances").join(&spec.name);
+        let log_path = crate::infra::logs::rotate_instance_log(&self.state_dir, &spec.name)?;
+        let exit_code_path = instance_dir.join("exit-code");
         let container_spec = container::ContainerSpec {
             service: &spec.name,
             rootfs,
@@ -131,7 +133,7 @@ impl Keeper {
             mounts: &mounts,
             cap_add: &spec.cap_add,
         };
-        container::create_and_start(&container_spec)?;
+        container::create_and_start_logged(&container_spec, &log_path, &exit_code_path)?;
 
         // Stamp the spec so reconcile sees this Instance as matching next time.
         std::fs::create_dir_all(&instance_dir)

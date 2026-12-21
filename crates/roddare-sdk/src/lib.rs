@@ -271,16 +271,25 @@ pub struct ServiceView {
     pub state: ServiceStateView,
     /// Restarts performed by the Keeper for the current Instance.
     pub restarts: u32,
+    /// A readable reason for the last Instance exit, if known.
+    #[serde(default)]
+    pub last_exit_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum ServiceStateView {
-    Waiting { reason: String },
+    Waiting {
+        reason: String,
+    },
     Starting,
     Pulling,
     Running,
-    Restarting { last_exit_code: Option<i64> },
+    /// The Instance exited and is waiting to be restarted; carries a readable
+    /// explanation of the exit, not a raw code.
+    Restarting {
+        last_exit_reason: Option<String>,
+    },
 }
 
 /// What `volume ls` shows for one Volume.
@@ -501,6 +510,37 @@ mod tests {
         assert!(parse_declarations(b"").unwrap().is_empty());
         let err = parse_declarations(b"kind: task\nname: backup\n").unwrap_err();
         assert!(err.contains("task"), "{err}");
+    }
+
+    #[test]
+    fn service_views_expose_a_readable_exit_reason_not_a_raw_code() {
+        let view = ServiceView {
+            name: "web".to_string(),
+            image: "nginx:alpine".to_string(),
+            command: None,
+            env: BTreeMap::new(),
+            user: None,
+            on: None,
+            constraints: Vec::new(),
+            ports: Vec::new(),
+            mounts: Vec::new(),
+            files: Vec::new(),
+            cap_add: Vec::new(),
+            machine: Some("m1".to_string()),
+            state: ServiceStateView::Restarting {
+                last_exit_reason: Some("killed by signal 9 (SIGKILL)".to_string()),
+            },
+            restarts: 1,
+            last_exit_reason: Some("killed by signal 9 (SIGKILL)".to_string()),
+        };
+        let json = serde_json::to_value(&view).unwrap();
+        assert_eq!(json["last_exit_reason"], "killed by signal 9 (SIGKILL)");
+        assert_eq!(
+            json["state"]["last_exit_reason"],
+            "killed by signal 9 (SIGKILL)"
+        );
+        assert!(json.get("last_exit_code").is_none());
+        assert!(json["state"].get("last_exit_code").is_none());
     }
 }
 
@@ -732,6 +772,35 @@ impl Client {
         self.send(Method::DELETE, &format!("/api/v1/services/{name}"))
             .await?;
         Ok(())
+    }
+
+    /// Read a Service's logs. `previous` selects the Instance before the
+    /// current one; `tail` keeps only the last N lines.
+    pub async fn service_logs(
+        &self,
+        name: &str,
+        previous: bool,
+        tail: Option<usize>,
+    ) -> Result<String, Error> {
+        let mut path = format!("/api/v1/services/{name}/logs");
+        let mut query = Vec::new();
+        if previous {
+            query.push("previous=true".to_string());
+        }
+        if let Some(tail) = tail {
+            query.push(format!("tail={tail}"));
+        }
+        if !query.is_empty() {
+            path.push('?');
+            path.push_str(&query.join("&"));
+        }
+        let resp = self.send(Method::GET, &path).await?;
+        resp.text().await.map_err(|e| Error::Decode(e.to_string()))
+    }
+
+    /// Read a Service's current logs (all retained lines).
+    pub async fn service_log(&self, name: &str) -> Result<String, Error> {
+        self.service_logs(name, false, None).await
     }
 
     pub async fn service_exec(&self, name: &str, command: &[String]) -> Result<ExecResult, Error> {

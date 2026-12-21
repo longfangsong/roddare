@@ -252,6 +252,21 @@ enum ServiceCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Show a Service's logs (stdout and stderr).
+    #[command(alias = "log")]
+    Logs {
+        /// Unique Service name.
+        name: String,
+        /// Show the previous Instance's logs instead of the current one.
+        #[arg(short = 'p', long)]
+        previous: bool,
+        /// Only show the last N lines.
+        #[arg(long)]
+        tail: Option<usize>,
+        /// Keep following new output.
+        #[arg(short = 'f', long)]
+        follow: bool,
+    },
     /// Remove a Service.
     Rm { name: String },
     /// Run a command inside a Service's Instance.
@@ -466,6 +481,12 @@ async fn main() -> Result<()> {
             }
             ServiceCmd::Ls { json } => client::list_services(&api, json).await,
             ServiceCmd::Show { name, json } => client::show_service(&api, &name, json).await,
+            ServiceCmd::Logs {
+                name,
+                previous,
+                tail,
+                follow,
+            } => client::show_logs(&api, &name, previous, tail, follow).await,
             ServiceCmd::Rm { name } => client::remove_service(&api, &name).await,
             ServiceCmd::Exec {
                 name,

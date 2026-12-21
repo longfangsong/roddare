@@ -132,6 +132,15 @@ Keeper 打开的长连接双向流：请求体和响应体都是按行分隔的 
 
 成功返回 `204`，无响应体。
 
+#### `GET /api/v1/services/{name}/logs?previous=true|false&tail=N`
+
+返回该 Service 的 Instance 输出的日志（stdout 和 stderr 合并，`Content-Type: text/plain`）。日志由运行它的 Machine 上的 Keeper 保存，每个 Instance 上限 1 MiB（保留最新的字节）。
+
+- `previous=true` 读取上一个 Instance 的日志（例如崩溃并重启前的输出）；默认读取当前 Instance。
+- `tail=N` 只返回最后 N 行。
+
+Service 不存在返回 `404`；尚未分配到 Machine 返回 `409`。
+
 #### `POST /api/v1/services/{name}/exec`
 
 在 Service 的 Instance 中一次性运行一条非交互式命令（不转发 stdin），等待命令结束并返回退出码与捕获的输出：
@@ -184,11 +193,14 @@ Keeper 打开的长连接双向流：请求体和响应体都是按行分隔的 
 {
   "machine": "m1",
   "state": { "kind": "running" },
-  "restarts": 0
+  "restarts": 0,
+  "last_exit_reason": null
 }
 ```
 
-`state.kind` 取值：`waiting`（附 `reason`）、`starting`、`pulling`、`running`、`restarting`（附 `last_exit_code`）。
+`last_exit_reason` 是最近一次退出的 Instance 的可读原因（例如 `exited with code 42` 或 `killed by signal 9 (SIGKILL)`，未知时为 `null`），即使 Instance 已重启并正在运行也保留，用于在 `service show` 中解释重启原因。
+
+`state.kind` 取值：`waiting`（附 `reason`）、`starting`、`pulling`、`running`、`restarting`（附可读的 `last_exit_reason`）。
 
 ### Volumes
 

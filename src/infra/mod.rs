@@ -6,6 +6,7 @@
 //!   rootfs directory.
 //! - [`network`]: bridge, netns, veth, routes and NAT for Instances.
 //! - [`container`]: runc lifecycle.
+//! - [`logs`]: per-Instance log capture and rotation.
 //! - [`dns`]: the in-Machine responder for `*.roddare` names.
 //!
 //! This layer holds *mechanism*, not *policy*. It answers "how do I get this
@@ -24,6 +25,7 @@
 pub mod container;
 pub mod dns;
 pub mod image;
+pub mod logs;
 pub mod network;
 pub mod tls;
 pub mod utils;

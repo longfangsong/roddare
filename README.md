@@ -72,6 +72,9 @@ roddare service run web --image nginx:alpine --port 8080
 roddare service run privileged --image alpine --cap-add SYS_ADMIN
 roddare service ls
 roddare machine ls
+roddare service show web
+roddare service logs web
+roddare service logs web --previous --tail 100
 roddare service exec web -- magpie gateway-key add Laptop
 roddare service exec -it web -- sh
 roddare service rm web
