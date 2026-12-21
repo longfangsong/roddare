@@ -45,6 +45,7 @@ impl Keeper {
                         self.machine
                     );
                     self.remove_instance(svc_name)?;
+                    crate::infra::logs::remove_instance_logs(&self.state_dir, svc_name)?;
                     trackers.remove(svc_name);
                 }
                 Decision::Replace(spec) => {
@@ -208,9 +209,12 @@ impl Keeper {
                 // a crash between create and stamp). The restart policy decides
                 // when to rebuild either way; `remove` is best-effort, so it is
                 // also the clean-up for a Missing container.
-                //
-                // runc does not persist exit codes (see infra::container docs),
-                // so the report carries none; restart accounting still works.
+                let exit_code_path = self
+                    .state_dir
+                    .join("instances")
+                    .join(svc_name)
+                    .join("exit-code");
+                let last_exit_code = container::read_exit_code(&exit_code_path);
                 let attempts = {
                     let tracker = trackers.entry(svc_name.to_string()).or_default();
                     match tracker.observe_exited(Instant::now()) {
@@ -243,8 +247,14 @@ impl Keeper {
                         }
                     }
                 };
-                self.report(shared, svc_name, InstancePhase::Exited, attempts, None)
-                    .await;
+                self.report(
+                    shared,
+                    svc_name,
+                    InstancePhase::Exited,
+                    attempts,
+                    last_exit_code,
+                )
+                .await;
             }
         }
         Ok(())
@@ -279,6 +289,10 @@ impl Keeper {
     ) {
         let ip = network::instance_ip(service, &self.state_dir);
         let mut s = shared.lock().await;
+        // The last exit code stays visible while the restarted Instance runs,
+        // so `service show` can still explain why it restarted.
+        let last_exit_code =
+            last_exit_code.or_else(|| s.instances.get(service).and_then(|r| r.last_exit_code));
         s.instances.insert(
             service.to_string(),
             InstanceReport {

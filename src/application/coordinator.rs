@@ -74,6 +74,18 @@ enum ExecEvent {
     },
 }
 
+/// Log requests waiting for their Keeper to read the file on its Machine.
+#[derive(Default)]
+struct LogsQueue {
+    next_id: u64,
+    pending: BTreeMap<u64, PendingLogs>,
+}
+
+struct PendingLogs {
+    machine: String,
+    tx: tokio::sync::oneshot::Sender<Result<String, String>>,
+}
+
 /// Active bidirectional Keeper streams, one per Machine (the latest connection
 /// wins if a Keeper reconnects before its old stream is torn down).
 #[derive(Default)]
@@ -99,6 +111,8 @@ pub struct CoordinatorAppService {
     observed: tokio::sync::Mutex<ObservedState>,
     /// Exec commands in flight and the callers waiting for their output.
     exec: tokio::sync::Mutex<ExecQueue>,
+    /// Log reads in flight and the callers waiting for their content.
+    logs: tokio::sync::Mutex<LogsQueue>,
     /// The long-lived stream each Machine's Keeper opened to receive commands.
     streams: tokio::sync::Mutex<StreamHub>,
 }
@@ -111,6 +125,7 @@ impl CoordinatorAppService {
             desired: tokio::sync::Mutex::new(desired),
             observed: tokio::sync::Mutex::new(ObservedState::default()),
             exec: tokio::sync::Mutex::new(ExecQueue::default()),
+            logs: tokio::sync::Mutex::new(LogsQueue::default()),
             streams: tokio::sync::Mutex::new(StreamHub::default()),
         }
     }
@@ -318,6 +333,21 @@ impl CoordinatorAppService {
                 });
             }
         }
+        drop(exec);
+        let mut logs = self.logs.lock().await;
+        let ids: Vec<u64> = logs
+            .pending
+            .iter()
+            .filter(|(_, pending)| pending.machine == name)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            if let Some(pending) = logs.pending.remove(&id) {
+                let _ = pending
+                    .tx
+                    .send(Err(format!("Keeper stream for Machine '{name}' closed")));
+            }
+        }
     }
 
     async fn send_to_machine(&self, machine: &str, message: CoordinatorMessage) -> Result<()> {
@@ -364,6 +394,28 @@ impl CoordinatorAppService {
             }
             KeeperMessage::ExecFailed { id, message } => {
                 self.fail_exec(name, id, message).await;
+            }
+            KeeperMessage::LogsResult { id, logs } => {
+                let mut queue = self.logs.lock().await;
+                if queue
+                    .pending
+                    .get(&id)
+                    .is_some_and(|pending| pending.machine == name)
+                    && let Some(pending) = queue.pending.remove(&id)
+                {
+                    let _ = pending.tx.send(Ok(logs));
+                }
+            }
+            KeeperMessage::LogsFailed { id, message } => {
+                let mut queue = self.logs.lock().await;
+                if queue
+                    .pending
+                    .get(&id)
+                    .is_some_and(|pending| pending.machine == name)
+                    && let Some(pending) = queue.pending.remove(&id)
+                {
+                    let _ = pending.tx.send(Err(message));
+                }
             }
         }
     }
@@ -468,6 +520,59 @@ impl CoordinatorAppService {
                 .send_to_machine(&pending.machine, CoordinatorMessage::ExecCancel { id })
                 .await;
         }
+    }
+
+    /// Read the logs of Service `name` from the Machine running it, over its
+    /// Keeper stream. `previous` selects the Instance before the current one;
+    /// `tail` keeps only the last N lines.
+    pub async fn logs_service(
+        &self,
+        name: String,
+        previous: bool,
+        tail: Option<usize>,
+    ) -> Result<String> {
+        let machine = {
+            let desired = self.desired.lock().await;
+            let service = desired
+                .services
+                .get(&name)
+                .ok_or_else(|| anyhow::anyhow!("service '{name}' does not exist"))?;
+            service
+                .machine
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("service '{name}' is not assigned to a Machine"))?
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let id = {
+            let mut queue = self.logs.lock().await;
+            let id = queue.next_id;
+            queue.next_id = queue.next_id.wrapping_add(1);
+            queue.pending.insert(
+                id,
+                PendingLogs {
+                    machine: machine.clone(),
+                    tx,
+                },
+            );
+            id
+        };
+        let message = CoordinatorMessage::LogsRequest {
+            id,
+            service: name.clone(),
+            previous,
+        };
+        if let Err(e) = self.send_to_machine(&machine, message).await {
+            self.logs.lock().await.pending.remove(&id);
+            return Err(anyhow::anyhow!(
+                "Machine '{machine}' for service '{name}' has no active stream: {e:#}"
+            ));
+        }
+        let logs = match rx.await {
+            Ok(Ok(logs)) => logs,
+            Ok(Err(message)) => return Err(anyhow::anyhow!(message)),
+            Err(_) => anyhow::bail!("Keeper stream closed before logs arrived"),
+        };
+        Ok(tail_lines(&logs, tail))
     }
 
     /// Run a one-shot command for the Instance of Service `name` and wait for
@@ -764,6 +869,7 @@ impl CoordinatorAppService {
             machine: desired.services[name].machine.clone(),
             state,
             restarts,
+            last_exit_code: domain::last_exit_code(desired, observed, name),
         }
     }
 
@@ -817,6 +923,7 @@ pub fn router(coord: CoordinatorAppServiceRef) -> Router {
             "/api/v1/services/{name}",
             get(get_service).put(update_service).delete(delete_service),
         )
+        .route("/api/v1/services/{name}/logs", get(get_service_logs))
         .route("/api/v1/services/{name}/exec", post(exec_service))
         .route(
             "/api/v1/services/{name}/exec/stream",
@@ -1082,6 +1189,56 @@ async fn delete_service(
 ) -> Result<StatusCode, ApiError> {
     c.delete_service(name).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct LogsQuery {
+    #[serde(default)]
+    previous: bool,
+    #[serde(default)]
+    tail: Option<usize>,
+}
+
+/// Read a Service's logs from whichever Machine runs its Instance (PRD 0001
+/// stories 73–75). The response body is the log text itself.
+/// `?previous=true` reads the previous Instance's log; `?tail=N` keeps the
+/// last N lines.
+async fn get_service_logs(
+    State(c): State<CoordinatorAppServiceRef>,
+    Path(name): Path<String>,
+    Query(query): Query<LogsQuery>,
+) -> Result<Response, ApiError> {
+    match c
+        .logs_service(name.clone(), query.previous, query.tail)
+        .await
+    {
+        Ok(logs) => Ok(Response::builder()
+            .header(
+                axum::http::header::CONTENT_TYPE,
+                "text/plain; charset=utf-8",
+            )
+            .body(axum::body::Body::from(logs))
+            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?),
+        Err(e) if e.to_string().contains("does not exist") => Err(ApiError::not_found(format!(
+            "Service '{name}' does not exist"
+        ))),
+        Err(e) if e.to_string().contains("not assigned") => {
+            Err(ApiError::new(StatusCode::CONFLICT, format!("{e:#}")))
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn tail_lines(text: &str, tail: Option<usize>) -> String {
+    let Some(n) = tail else {
+        return text.to_string();
+    };
+    if n == 0 {
+        return String::new();
+    }
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let start = lines.len().saturating_sub(n);
+    lines[start..].concat()
 }
 
 /// Run a one-off command inside a Service's Instance. Non-interactive: returns
@@ -1537,6 +1694,67 @@ mod tests {
         assert_eq!(result.exit_code, 0);
         assert_eq!(result.stdout, "hi\n");
         assert!(result.stderr.is_empty());
+    }
+
+    #[tokio::test]
+    async fn log_requests_use_the_keeper_stream_and_tail_lines() {
+        let path = std::env::temp_dir().join(format!(
+            "roddare-coord-logs-test-{}.json",
+            std::process::id()
+        ));
+        let app = Arc::new(CoordinatorAppService::new(
+            path,
+            DesiredState::default(),
+            "m1".to_string(),
+        ));
+        app.join("m1".to_string(), BTreeMap::new(), None)
+            .await
+            .unwrap();
+        let spec = ServiceSpec {
+            name: "web".to_string(),
+            image: "nginx:alpine".to_string(),
+            command: None,
+            env: BTreeMap::new(),
+            user: None,
+            on: Some("m1".to_string()),
+            constraints: Vec::new(),
+            ports: Vec::new(),
+            mounts: Vec::new(),
+            files: Vec::new(),
+            cap_add: Vec::new(),
+        };
+        app.create_service(spec).await.unwrap();
+
+        let (stream_tx, mut stream_rx) = tokio::sync::mpsc::unbounded_channel();
+        app.register_stream("m1".to_string(), stream_tx).await;
+
+        let logs_app = app.clone();
+        let waiter = tokio::spawn(async move {
+            logs_app
+                .logs_service("web".to_string(), true, Some(2))
+                .await
+                .unwrap()
+        });
+        let request = stream_rx.recv().await.expect("logs request on stream");
+        let CoordinatorMessage::LogsRequest {
+            id,
+            service,
+            previous,
+        } = request
+        else {
+            panic!("expected LogsRequest, got {request:?}");
+        };
+        assert_eq!(service, "web");
+        assert!(previous);
+        app.handle_keeper_message(
+            "m1",
+            KeeperMessage::LogsResult {
+                id,
+                logs: "one\ntwo\nthree\n".to_string(),
+            },
+        )
+        .await;
+        assert_eq!(waiter.await.unwrap(), "two\nthree\n");
     }
 
     #[tokio::test]

@@ -271,6 +271,9 @@ pub struct ServiceView {
     pub state: ServiceStateView,
     /// Restarts performed by the Keeper for the current Instance.
     pub restarts: u32,
+    /// The exit code of the last Instance that exited, if known.
+    #[serde(default)]
+    pub last_exit_code: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -732,6 +735,35 @@ impl Client {
         self.send(Method::DELETE, &format!("/api/v1/services/{name}"))
             .await?;
         Ok(())
+    }
+
+    /// Read a Service's logs. `previous` selects the Instance before the
+    /// current one; `tail` keeps only the last N lines.
+    pub async fn service_logs(
+        &self,
+        name: &str,
+        previous: bool,
+        tail: Option<usize>,
+    ) -> Result<String, Error> {
+        let mut path = format!("/api/v1/services/{name}/logs");
+        let mut query = Vec::new();
+        if previous {
+            query.push("previous=true".to_string());
+        }
+        if let Some(tail) = tail {
+            query.push(format!("tail={tail}"));
+        }
+        if !query.is_empty() {
+            path.push('?');
+            path.push_str(&query.join("&"));
+        }
+        let resp = self.send(Method::GET, &path).await?;
+        resp.text().await.map_err(|e| Error::Decode(e.to_string()))
+    }
+
+    /// Read a Service's current logs (all retained lines).
+    pub async fn service_log(&self, name: &str) -> Result<String, Error> {
+        self.service_logs(name, false, None).await
     }
 
     pub async fn service_exec(&self, name: &str, command: &[String]) -> Result<ExecResult, Error> {

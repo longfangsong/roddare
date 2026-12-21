@@ -79,6 +79,16 @@ pub fn restart_count(desired: &DesiredState, observed: &ObservedState, name: &st
         .map(|r| r.restart_count)
 }
 
+/// The exit code of the last Instance of one Service that exited, if known.
+pub fn last_exit_code(desired: &DesiredState, observed: &ObservedState, name: &str) -> Option<i64> {
+    let svc = desired.services.get(name)?;
+    let machine = svc.machine.as_ref()?;
+    observed
+        .instances_of(machine)
+        .get(name)
+        .and_then(|r| r.last_exit_code)
+}
+
 /// The other Machines `for_machine` must route to, each with the LAN address
 /// that is the next hop for its subnet (ADR 0006). A Machine without a subnet
 /// index yet, or that has not reported a LAN address, cannot be a route target

@@ -13,6 +13,7 @@ use bytes::Bytes;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
@@ -42,6 +43,12 @@ pub enum CoordinatorMessage {
     ExecCancel {
         id: u64,
     },
+    LogsRequest {
+        id: u64,
+        service: String,
+        #[serde(default)]
+        previous: bool,
+    },
 }
 
 /// Which output stream a chunk of an exec came from.
@@ -68,6 +75,14 @@ pub enum KeeperMessage {
         exit_code: i32,
     },
     ExecFailed {
+        id: u64,
+        message: String,
+    },
+    LogsResult {
+        id: u64,
+        logs: String,
+    },
+    LogsFailed {
         id: u64,
         message: String,
     },
@@ -121,7 +136,7 @@ pub(super) async fn run_stream(http: &reqwest::Client, cfg: &Config) -> Result<(
             }
             let message: CoordinatorMessage =
                 serde_json::from_slice(line).context("parsing Coordinator stream message")?;
-            handle_coordinator_message(message, &out_tx, &running).await;
+            handle_coordinator_message(message, &out_tx, &running, &cfg.state_dir).await;
         }
     }
 
@@ -151,6 +166,7 @@ async fn handle_coordinator_message(
     message: CoordinatorMessage,
     out_tx: &mpsc::UnboundedSender<Bytes>,
     running: &RunningExecs,
+    state_dir: &Path,
 ) {
     match message {
         CoordinatorMessage::Hello => {}
@@ -207,6 +223,24 @@ async fn handle_coordinator_message(
                 let _ = tx.send(StdinCommand::Cancel);
             }
         }
+        CoordinatorMessage::LogsRequest {
+            id,
+            service,
+            previous,
+        } => match crate::infra::logs::read_instance_log(state_dir, &service, previous) {
+            Ok(logs) => {
+                let _ = send_message(out_tx, &KeeperMessage::LogsResult { id, logs });
+            }
+            Err(e) => {
+                let _ = send_message(
+                    out_tx,
+                    &KeeperMessage::LogsFailed {
+                        id,
+                        message: format!("{e:#}"),
+                    },
+                );
+            }
+        },
     }
 }
 

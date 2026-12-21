@@ -17,15 +17,20 @@
 //! per action, which also means a Keeper restart loses no state: runc's own
 //! records under `/run/roddare/runc` survive it (ADR 0003).
 //!
-//! Known gap: runc does not persist the init process's exit code anywhere
-//! readable after the fact (`state.json` has no status field; `list` reports
-//! only running/stopped). [`state`] therefore reports exits without a code;
-//! exact codes for restart accounting are a follow-up (the proto and PoC both
-//! surfaced this — Docker gave them for free, runc does not).
+//! For Instances the Keeper starts, `runc run` is supervised from a background
+//! thread: its stdout and stderr go directly to the Instance's capped log file,
+//! and the container's exit status is saved to a file the Keeper can read on
+//! its next reconciliation. A restarted Keeper still adopts running Instances
+//! from runc's state under `/run/roddare/runc` (ADR 0003).
 
+use super::logs::{LOG_CAP_BYTES, open_log_append, trim_log_to_cap};
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
 
 /// Where runc keeps its per-container state. Survives Keeper restarts.
 const RUNC_ROOT: &str = "/run/roddare/runc";
@@ -108,6 +113,131 @@ pub fn create_and_start(spec: &ContainerSpec<'_>) -> Result<()> {
     run_runc(&["create", spec.service], &bundle)?;
     run_runc(&["start", spec.service], &bundle)?;
     Ok(())
+}
+
+/// Create and start one Instance while capturing its stdout/stderr into
+/// `log_path` (capped by [`LOG_CAP_BYTES`]) and saving its exit code into
+/// `exit_code_path` when it exits. The wait and log reader threads live in the
+/// Keeper process; the container itself still outlives a Keeper restart.
+pub fn create_and_start_logged(
+    spec: &ContainerSpec<'_>,
+    log_path: &Path,
+    exit_code_path: &Path,
+) -> Result<()> {
+    let bundle = prepare_bundle(spec)?;
+    let config = generate_spec(spec, &bundle.join("resolv.conf"), &bundle.join("hosts"));
+    std::fs::write(
+        bundle.join("config.json"),
+        serde_json::to_string_pretty(&config)?,
+    )
+    .context("writing OCI config.json")?;
+
+    if let Some(parent) = exit_code_path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
+    let _ = std::fs::remove_file(exit_code_path);
+    let log_file = open_log_append(log_path)?;
+    log_file.set_len(0)?;
+    let stdout = log_file
+        .try_clone()
+        .context("cloning log file for stdout")?;
+    let stderr = log_file
+        .try_clone()
+        .context("cloning log file for stderr")?;
+
+    let mut cmd = Command::new("runc");
+    cmd.args(["--root", RUNC_ROOT, "run"])
+        .arg(spec.service)
+        .current_dir(&bundle)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(stdout))
+        .stderr(Stdio::from(stderr));
+    let mut child = cmd
+        .spawn()
+        .context("spawning runc run (is it installed?)")?;
+
+    let trimming = Arc::new(AtomicBool::new(true));
+    let trim_running = trimming.clone();
+    let trim_path = log_path.to_path_buf();
+    let trim_handle = thread::spawn(move || {
+        while trim_running.load(Ordering::Relaxed) {
+            let _ = trim_log_to_cap(&trim_path, LOG_CAP_BYTES);
+            thread::sleep(Duration::from_millis(50));
+        }
+        let _ = trim_log_to_cap(&trim_path, LOG_CAP_BYTES);
+    });
+
+    // Wait until runc has created the container (or already exited). Polling
+    // `runc list` avoids racing the short-lived runc process on fast exits.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut early_status: Option<ExitStatus> = None;
+    let mut last_error = None;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                early_status = Some(status);
+                break;
+            }
+            Ok(None) => {}
+            Err(e) => return Err(e).context("waiting for runc run"),
+        }
+        match state(spec.service) {
+            Ok(ContainerState::Running) | Ok(ContainerState::Exited) => break,
+            Ok(ContainerState::Missing) => {}
+            Err(e) => last_error = Some(e),
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            trimming.store(false, Ordering::Relaxed);
+            let _ = trim_handle.join();
+            if let Some(e) = last_error {
+                return Err(e.context(format!("timed out starting '{}'", spec.service)));
+            }
+            bail!("timed out starting container '{}'", spec.service);
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    if let Some(status) = early_status {
+        trimming.store(false, Ordering::Relaxed);
+        let _ = trim_handle.join();
+        write_exit_code(exit_code_path, &status)?;
+        return Ok(());
+    }
+
+    let exit_code_path = exit_code_path.to_path_buf();
+    thread::spawn(move || {
+        if let Ok(status) = child.wait() {
+            trimming.store(false, Ordering::Relaxed);
+            let _ = trim_handle.join();
+            let _ = write_exit_code(&exit_code_path, &status);
+        }
+    });
+    Ok(())
+}
+
+fn write_exit_code(path: &Path, status: &ExitStatus) -> Result<()> {
+    let code = status.code().map(i64::from).unwrap_or_else(|| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            status.signal().map(|s| 128 + i64::from(s)).unwrap_or(1)
+        }
+        #[cfg(not(unix))]
+        {
+            1
+        }
+    });
+    std::fs::write(path, code.to_string())
+        .with_context(|| format!("writing exit code to {}", path.display()))
+}
+
+/// Read the exit code saved by [`create_and_start_logged`], if the Instance
+/// has exited and the file is present.
+pub fn read_exit_code(path: &Path) -> Option<i64> {
+    std::fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
 /// What happened to the container's init process, read from `runc list`.
