@@ -97,6 +97,13 @@ pub fn validate_spec(spec: &ServiceSpec, volumes: &BTreeMap<String, Volume>) -> 
     if spec.image.trim().is_empty() {
         return Err("image must not be empty".to_string());
     }
+    for capability in &spec.cap_add {
+        if roddare_sdk::canonical_capability(capability).is_none() {
+            return Err(format!(
+                "invalid capability {capability:?}: expected a name like SYS_ADMIN or CAP_SYS_ADMIN"
+            ));
+        }
+    }
     for (key, value) in &spec.env {
         if let EnvValue::Secret(reference) = value {
             validate_secret_name(&reference.secret)

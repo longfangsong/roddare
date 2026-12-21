@@ -175,6 +175,21 @@ impl From<&str> for EnvValue {
     }
 }
 
+/// Canonical OCI capability name: uppercase and prefixed with `CAP_`. Accepts
+/// names such as `SYS_ADMIN`, `CAP_NET_ADMIN` or lowercase variants. Returns
+/// `None` when the name contains characters a capability name cannot have.
+pub fn canonical_capability(name: &str) -> Option<String> {
+    if name.is_empty() {
+        return None;
+    }
+    let upper = name.to_ascii_uppercase();
+    let bare = upper.strip_prefix("CAP_").unwrap_or(&upper);
+    if bare.is_empty() || !bare.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
+    Some(format!("CAP_{bare}"))
+}
+
 /// A Container Service as declared by the operator.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ServiceSpec {
@@ -208,6 +223,10 @@ pub struct ServiceSpec {
     /// Instance (PRD 0006). Unlike a Volume, it does not pin the Service.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<DeclaredFile>,
+    /// Extra Linux capabilities granted to the container beyond roddare's
+    /// defaults, e.g. `SYS_ADMIN` or `CAP_NET_ADMIN`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cap_add: Vec<String>,
 }
 
 impl ServiceSpec {
@@ -243,6 +262,10 @@ pub struct ServiceView {
     /// Instance (PRD 0006).
     #[serde(default)]
     pub files: Vec<DeclaredFile>,
+    /// Extra Linux capabilities granted to the container beyond roddare's
+    /// defaults.
+    #[serde(default)]
+    pub cap_add: Vec<String>,
     /// The Machine this Service is assigned to.
     pub machine: Option<String>,
     pub state: ServiceStateView,
@@ -386,6 +409,7 @@ pub struct AccessKeyCreated {
 /// and the object names itself. Order inside a file is irrelevant.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
+#[allow(clippy::large_enum_variant)]
 pub enum Declaration {
     Service(ServiceSpec),
     Volume(VolumeRequest),

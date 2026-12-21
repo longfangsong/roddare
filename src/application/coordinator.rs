@@ -760,6 +760,7 @@ impl CoordinatorAppService {
             ports: spec.ports.clone(),
             mounts: spec.mounts.clone(),
             files: spec.files.clone(),
+            cap_add: spec.cap_add.clone(),
             machine: desired.services[name].machine.clone(),
             state,
             restarts,
@@ -1487,6 +1488,7 @@ mod tests {
             ports: Vec::new(),
             mounts: Vec::new(),
             files: Vec::new(),
+            cap_add: Vec::new(),
         };
         app.create_service(spec).await.unwrap();
 
@@ -1570,6 +1572,7 @@ mod tests {
             ports: Vec::new(),
             mounts: Vec::new(),
             files: Vec::new(),
+            cap_add: Vec::new(),
         };
         app.create_service(spec).await.unwrap();
 
