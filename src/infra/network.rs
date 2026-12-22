@@ -495,6 +495,28 @@ pub fn setup_instance(
     }
 
     run_ip(&["netns", "add", &netns])?;
+    // A fresh namespace defaults to IPv4 forwarding on and IPv6 forwarding off,
+    // and the Instance cannot change either because `/proc/sys` is mounted
+    // read-only inside it. Set both here so forwarding does not depend on a
+    // kernel default and dual-stack Instances can forward IPv6 too.
+    run_ip(&[
+        "netns",
+        "exec",
+        &netns,
+        "sh",
+        "-c",
+        "echo 1 > /proc/sys/net/ipv4/ip_forward",
+    ])?;
+    if ipv6 {
+        run_ip(&[
+            "netns",
+            "exec",
+            &netns,
+            "sh",
+            "-c",
+            "echo 1 > /proc/sys/net/ipv6/conf/all/forwarding",
+        ])?;
+    }
     // `ip netns add` leaves loopback down with no address, so anything inside
     // the Instance binding or dialing 127.0.0.1 would fail.
     run_ip(&["netns", "exec", &netns, "ip", "link", "set", "lo", "up"])?;
