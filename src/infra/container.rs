@@ -595,8 +595,10 @@ fn generate_spec(spec: &ContainerSpec<'_>, resolv_conf: &Path, hosts: &Path) -> 
              "options": ["nosuid", "noexec", "nodev", "mode=1777", "size=65536k"]},
             // The standard device nodes the host already has: an empty /dev
             // tmpfs breaks every image that redirects to /dev/null or reads
-            // /dev/urandom.
+            // /dev/urandom, and a tun device needs /dev/net/tun to exist.
             {"destination": "/dev/null", "type": "bind", "source": "/dev/null",
+             "options": ["rbind", "rprivate", "rw", "nosuid", "noexec"]},
+            {"destination": "/dev/net/tun", "type": "bind", "source": "/dev/net/tun",
              "options": ["rbind", "rprivate", "rw", "nosuid", "noexec"]},
             {"destination": "/dev/zero", "type": "bind", "source": "/dev/zero",
              "options": ["rbind", "rprivate", "rw", "nosuid", "noexec"]},
@@ -665,6 +667,22 @@ fn generate_spec(spec: &ContainerSpec<'_>, resolv_conf: &Path, hosts: &Path) -> 
                 {"type": "ipc"},
                 {"type": "uts"},
                 {"type": "mount"}
+            ],
+            "devices": [
+                {"path": "/dev/null", "type": "c", "major": 1, "minor": 3,
+                 "fileMode": 438, "uid": 0, "gid": 0},
+                {"path": "/dev/net/tun", "type": "c", "major": 10, "minor": 200,
+                 "fileMode": 438, "uid": 0, "gid": 0},
+                {"path": "/dev/zero", "type": "c", "major": 1, "minor": 5,
+                 "fileMode": 438, "uid": 0, "gid": 0},
+                {"path": "/dev/full", "type": "c", "major": 1, "minor": 7,
+                 "fileMode": 438, "uid": 0, "gid": 0},
+                {"path": "/dev/random", "type": "c", "major": 1, "minor": 8,
+                 "fileMode": 438, "uid": 0, "gid": 0},
+                {"path": "/dev/urandom", "type": "c", "major": 1, "minor": 9,
+                 "fileMode": 438, "uid": 0, "gid": 0},
+                {"path": "/dev/tty", "type": "c", "major": 5, "minor": 0,
+                 "fileMode": 438, "uid": 0, "gid": 0}
             ],
             "resources": {"devices": [{"allow": false, "access": "rwm"}]},
             "maskedPaths": [
@@ -850,9 +868,11 @@ mod tests {
                 .unwrap_or_else(|| panic!("no mount at {destination}"))
         };
         // An empty /dev tmpfs breaks every image that uses /dev/null or
-        // /dev/urandom: the standard nodes are there, plus pts and shm.
+        // /dev/urandom, and Services that open a tun device need /dev/net/tun:
+        // the standard nodes are there, plus pts and shm.
         for device in [
             "/dev/null",
+            "/dev/net/tun",
             "/dev/zero",
             "/dev/full",
             "/dev/random",
@@ -861,7 +881,24 @@ mod tests {
         ] {
             assert_eq!(mount(device)["type"], "bind");
             assert_eq!(mount(device)["source"], device);
+            assert!(
+                config["linux"]["devices"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|d| d["path"] == device),
+                "linux.devices is missing {device}"
+            );
         }
+        let tun = config["linux"]["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["path"] == "/dev/net/tun")
+            .unwrap();
+        assert_eq!(tun["type"], "c");
+        assert_eq!(tun["major"], 10);
+        assert_eq!(tun["minor"], 200);
         assert_eq!(mount("/dev/pts")["type"], "devpts");
         assert_eq!(mount("/dev/shm")["type"], "tmpfs");
         // /sys is readable but not writable.
