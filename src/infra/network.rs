@@ -109,11 +109,34 @@ pub struct InstanceNetwork {
 }
 
 /// One Service's persisted bridge allocation, both families (ADR 0013).
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct InstanceAllocation {
     pub ipv4: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ipv6: Option<String>,
+}
+
+impl<'de> serde::Deserialize<'de> for InstanceAllocation {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        // v0.0.3 wrote a bare IPv4 string per Service; v0.0.4 writes an object.
+        #[derive(serde::Deserialize)]
+        #[serde(untagged)]
+        enum Repr {
+            V4(String),
+            Dual {
+                ipv4: String,
+                #[serde(default)]
+                ipv6: Option<String>,
+            },
+        }
+        Ok(match Repr::deserialize(deserializer)? {
+            Repr::V4(ipv4) => InstanceAllocation { ipv4, ipv6: None },
+            Repr::Dual { ipv4, ipv6 } => InstanceAllocation { ipv4, ipv6 },
+        })
+    }
 }
 
 /// The addresses allocated to one Service, if its network is wired up. Read from
@@ -1087,6 +1110,37 @@ mod tests {
         assert_eq!(loaded, allocations);
         // No temp file left behind.
         assert!(!dir.join("network-allocations.tmp").exists());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn allocations_read_the_v0_0_3_string_format_as_ipv4_only() {
+        let dir =
+            std::env::temp_dir().join(format!("roddare-net-test-v003-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("network-allocations.json"),
+            r#"{ "gateway": "10.1.0.3", "magpie": "10.1.0.2" }"#,
+        )
+        .unwrap();
+
+        let loaded = load_allocations(&dir).unwrap();
+        assert_eq!(
+            loaded.get("gateway"),
+            Some(&InstanceAllocation {
+                ipv4: "10.1.0.3".to_string(),
+                ipv6: None,
+            })
+        );
+        assert_eq!(
+            loaded.get("magpie"),
+            Some(&InstanceAllocation {
+                ipv4: "10.1.0.2".to_string(),
+                ipv6: None,
+            })
+        );
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
