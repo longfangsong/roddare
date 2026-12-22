@@ -992,11 +992,7 @@ mod tests {
         // A bind mount of a path the Machine does not have fails the whole
         // container start, so a node the host lacks is absent everywhere.
         let mounts = config["mounts"].as_array().unwrap();
-        assert!(
-            !mounts
-                .iter()
-                .any(|m| m["destination"] == "/dev/net/tun")
-        );
+        assert!(!mounts.iter().any(|m| m["destination"] == "/dev/net/tun"));
         assert!(
             !config["linux"]["devices"]
                 .as_array()
@@ -1090,7 +1086,12 @@ mod tests {
         // read it as a crash and restart-loop); the placeholder sleeps.
         let env: [(String, String); 0] = [];
         let s = spec(None, &env);
-        let config = generate_spec(&s, Path::new("/x/resolv.conf"), Path::new("/x/hosts"), &DEVICES);
+        let config = generate_spec(
+            &s,
+            Path::new("/x/resolv.conf"),
+            Path::new("/x/hosts"),
+            &DEVICES,
+        );
         let args = config["process"]["args"].as_array().unwrap();
         assert!(
             args.iter()
