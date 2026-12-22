@@ -166,7 +166,7 @@ enum NetworkCmd {
         /// This Machine's subnet index; its Instances live on 10.<index>.0/24.
         #[arg(long)]
         subnet_index: u8,
-        /// Also bring up the IPv6 bridge gateway fd00:<index>::1.
+        /// Also bring up the IPv6 bridge gateway fe00:<index>::1.
         #[arg(long)]
         ipv6: bool,
     },
@@ -177,7 +177,7 @@ enum NetworkCmd {
         /// This Machine's subnet index.
         #[arg(long)]
         subnet_index: u8,
-        /// Also assign an IPv6 address on fd00:<index>::/64.
+        /// Also assign an IPv6 address on fe00:<index>::/64.
         #[arg(long)]
         ipv6: bool,
         /// State directory holding allocation records.

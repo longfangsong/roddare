@@ -54,9 +54,9 @@ const CHAIN_INPUT: (&str, &str) = ("input", "type filter hook input priority 0; 
 /// (ADR 0006). Index 0 is unused so no subnet reads as a network address.
 pub const SUBNET_IPV4_BASE: &str = "10";
 
-/// The cluster-wide IPv6 ULA subnet space: Machine `index` owns
-/// `fd00:<index>::/64` (ADR 0013), mirroring the IPv4 per-Machine /24.
-pub const SUBNET_IPV6_BASE: &str = "fd00";
+/// The cluster-wide IPv6 subnet space: Machine `index` owns
+/// `fe00:<index>::/64` (ADR 0013), mirroring the IPv4 per-Machine /24.
+pub const SUBNET_IPV6_BASE: &str = "fe00";
 
 /// The bridge subnet prefix for one Machine, without the prefix length:
 /// index 1 → `10.1.0`, index 2 → `10.2.0`.
@@ -75,7 +75,7 @@ pub fn subnet_cidr_ipv4(index: u8) -> String {
     format!("{}.0/24", subnet_prefix_ipv4(index))
 }
 
-/// The bridge's own IPv6 address on a Machine's ULA subnet.
+/// The bridge's own IPv6 address on a Machine's subnet.
 pub fn gateway_ipv6_for(index: u8) -> String {
     format!("{SUBNET_IPV6_BASE}:{index}::1")
 }
@@ -194,8 +194,8 @@ pub fn ensure_bridge(subnet_index: u8, ipv6: bool) -> Result<()> {
                 ])?;
             }
         } else {
-            // A degraded IPv4-only Machine must not keep a stale ULA gateway_ipv4
-            // from an earlier run on the same bridge.
+            // A degraded IPv4-only Machine must not keep a stale IPv6 gateway
+            // address from an earlier run on the same bridge.
             let _ = Command::new("ip")
                 .args(["-6", "addr", "flush", "dev", BRIDGE_NAME, "scope", "global"])
                 .status();
@@ -804,7 +804,7 @@ mod tests {
     use crate::domain::PortProtocol;
 
     fn rules(port: MachinePort) -> (Vec<String>, Vec<String>) {
-        machine_port_rules("web", "10.1.0.2", Some("fd00:1::2"), &port)
+        machine_port_rules("web", "10.1.0.2", Some("fe00:1::2"), &port)
     }
 
     #[test]
@@ -820,7 +820,7 @@ mod tests {
         let expected_ipv4 = "meta nfproto ipv4 fib daddr type local tcp dport 3425 \
              dnat to 10.1.0.2:3425 comment \"roddare-web-tcp-3425\"";
         let expected_ipv6 = "meta nfproto ipv6 fib daddr type local tcp dport 3425 \
-             dnat to [fd00:1::2]:3425 comment \"roddare-web-tcp-3425\"";
+             dnat to [fe00:1::2]:3425 comment \"roddare-web-tcp-3425\"";
         assert_eq!(lan, vec![expected_ipv4, expected_ipv6]);
         assert_eq!(local, vec![expected_ipv4, expected_ipv6]);
     }
@@ -839,7 +839,7 @@ mod tests {
                 "ip daddr 127.0.0.1 udp dport 3430 dnat to 10.1.0.2:3430 \
                  comment \"roddare-web-udp-3430\""
                     .to_string(),
-                "ip6 daddr ::1 udp dport 3430 dnat to [fd00:1::2]:3430 \
+                "ip6 daddr ::1 udp dport 3430 dnat to [fe00:1::2]:3430 \
                  comment \"roddare-web-udp-3430\""
                     .to_string(),
             ]
@@ -885,11 +885,11 @@ mod tests {
         assert_eq!(gateway_ipv4_for(1), "10.1.0.1");
         assert_eq!(gateway_ipv4_for(42), "10.42.0.1");
         assert_eq!(subnet_cidr_ipv4(7), "10.7.0.0/24");
-        // ADR 0013: index N owns fd00:N::/64 with gateway_ipv4 ::1.
-        assert_eq!(gateway_ipv6_for(1), "fd00:1::1");
-        assert_eq!(gateway_ipv6_for(42), "fd00:42::1");
-        assert_eq!(subnet_cidr_ipv6(7), "fd00:7::/64");
-        assert_eq!(instance_ipv6_for(3, "5"), "fd00:3::5");
+        // ADR 0013: index N owns fe00:N::/64 with gateway_ipv4 ::1.
+        assert_eq!(gateway_ipv6_for(1), "fe00:1::1");
+        assert_eq!(gateway_ipv6_for(42), "fe00:42::1");
+        assert_eq!(subnet_cidr_ipv6(7), "fe00:7::/64");
+        assert_eq!(instance_ipv6_for(3, "5"), "fe00:3::5");
     }
 
     #[test]
@@ -962,7 +962,7 @@ mod tests {
             "web".to_string(),
             InstanceAllocation {
                 ipv4: "10.200.0.2".to_string(),
-                ipv6: Some("fd00:200::2".to_string()),
+                ipv6: Some("fe00:200::2".to_string()),
             },
         );
         save_allocations(&dir, &allocations).unwrap();
@@ -989,12 +989,12 @@ mod tests {
             "web".to_string(),
             InstanceAllocation {
                 ipv4: "10.4.0.2".to_string(),
-                ipv6: Some("fd00:4::2".to_string()),
+                ipv6: Some("fe00:4::2".to_string()),
             },
         );
         save_allocations(&dir, &allocations).unwrap();
         assert_eq!(instance_ipv4("web", &dir).as_deref(), Some("10.4.0.2"));
-        assert_eq!(instance_ipv6("web", &dir).as_deref(), Some("fd00:4::2"));
+        assert_eq!(instance_ipv6("web", &dir).as_deref(), Some("fe00:4::2"));
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -1004,7 +1004,7 @@ mod tests {
         let peer = RoutingPeer {
             subnet_index: 2,
             lan_ipv4: "192.168.1.11".into(),
-            lan_ipv6: Some("fd00::11".into()),
+            lan_ipv6: Some("fe00::11".into()),
         };
         let dual = nat_rules(1, std::slice::from_ref(&peer), true);
         assert_eq!(
@@ -1018,7 +1018,7 @@ mod tests {
         assert_eq!(dual[2], "ip6 saddr ::1 ip6 daddr != ::1 masquerade");
         assert_eq!(
             dual[3],
-            "ip6 saddr fd00:1::/64 ip6 daddr != { fd00:2::/64 } masquerade"
+            "ip6 saddr fe00:1::/64 ip6 daddr != { fe00:2::/64 } masquerade"
         );
 
         let v4_only = nat_rules(1, &[peer], false);
@@ -1034,8 +1034,8 @@ mod tests {
             vec![
                 "ip saddr 10.3.0.0/24 udp dport 53 accept",
                 "ip saddr 10.3.0.0/24 tcp dport 53 accept",
-                "ip6 saddr fd00:3::/64 udp dport 53 accept",
-                "ip6 saddr fd00:3::/64 tcp dport 53 accept",
+                "ip6 saddr fe00:3::/64 udp dport 53 accept",
+                "ip6 saddr fe00:3::/64 tcp dport 53 accept",
             ]
         );
         assert_eq!(dns_reachability_rules(3, false).len(), 2);

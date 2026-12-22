@@ -6,7 +6,7 @@
 //! on this Machine right now", never "should this Service exist" — the mapping
 //! arrives from the Coordinator on the heartbeat. It runs as a task inside the
 //! Keeper and binds the bridge gateways (`10.<index>.0.1:53` and
-//! `fd00:<index>::1:53`), so one socket per family serves every Instance on the
+//! `fe00:<index>::1:53`), so one socket per family serves every Instance on the
 //! Machine through the default gateway the Instances already have. No separate
 //! daemon, no socket, no IPC.
 //!
@@ -385,7 +385,7 @@ mod tests {
 
     #[test]
     fn aaaa_returns_the_instance_ipv6_address_when_present() {
-        let entries = entries(&[("web", "10.1.0.2", Some("fd00:1::2"))]);
+        let entries = entries(&[("web", "10.1.0.2", Some("fe00:1::2"))]);
         let q = query("web.roddare", TYPE_AAAA);
         let reply = tokio::runtime::Runtime::new()
             .unwrap()
@@ -397,13 +397,13 @@ mod tests {
         assert_eq!(reply.len(), q.len() + 28);
         assert_eq!(&reply[q.len()..q.len() + 2], &[0xC0, 0x0C]);
         assert_eq!(&reply[q.len() + 2..q.len() + 4], &TYPE_AAAA.to_be_bytes());
-        let expected = "fd00:1::2".parse::<Ipv6Addr>().unwrap().octets();
+        let expected = "fe00:1::2".parse::<Ipv6Addr>().unwrap().octets();
         assert_eq!(&reply[reply.len() - 16..], &expected);
     }
 
     #[test]
     fn any_query_returns_both_families() {
-        let entries = entries(&[("web", "10.1.0.2", Some("fd00:1::2"))]);
+        let entries = entries(&[("web", "10.1.0.2", Some("fe00:1::2"))]);
         let q = query("web.roddare", TYPE_ANY);
         let reply = tokio::runtime::Runtime::new()
             .unwrap()
@@ -434,7 +434,7 @@ mod tests {
 
     #[test]
     fn tcp_answers_cluster_queries_with_the_same_reply() {
-        let entries = entries(&[("web", "10.1.0.2", Some("fd00:1::2"))]);
+        let entries = entries(&[("web", "10.1.0.2", Some("fe00:1::2"))]);
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();

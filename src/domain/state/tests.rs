@@ -530,10 +530,10 @@ fn dns_entries_use_the_instance_bridge_ip_not_the_machine_lan_ip() {
             restart_count: 0,
             last_exit_code: None,
             ipv4: Some("10.1.0.2".into()),
-            ipv6: Some("fd00:1::2".into()),
+            ipv6: Some("fe00:1::2".into()),
         }],
         Some("192.168.1.10".into()),
-        Some("fd00::10".into()),
+        Some("fe00::10".into()),
         now,
     );
     // m2's instance is not running yet.
@@ -545,10 +545,10 @@ fn dns_entries_use_the_instance_bridge_ip_not_the_machine_lan_ip() {
             restart_count: 0,
             last_exit_code: None,
             ipv4: Some("10.2.0.2".into()),
-            ipv6: Some("fd00:2::2".into()),
+            ipv6: Some("fe00:2::2".into()),
         }],
         Some("192.168.1.11".into()),
-        Some("fd00::11".into()),
+        Some("fe00::11".into()),
         now,
     );
 
@@ -557,7 +557,7 @@ fn dns_entries_use_the_instance_bridge_ip_not_the_machine_lan_ip() {
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].name, "api");
     assert_eq!(entries[0].ipv4, "10.1.0.2");
-    assert_eq!(entries[0].ipv6.as_deref(), Some("fd00:1::2"));
+    assert_eq!(entries[0].ipv6.as_deref(), Some("fe00:1::2"));
 
     // Now m2's instance starts running.
     observed.record_heartbeat(
@@ -568,10 +568,10 @@ fn dns_entries_use_the_instance_bridge_ip_not_the_machine_lan_ip() {
             restart_count: 0,
             last_exit_code: None,
             ipv4: Some("10.2.0.2".into()),
-            ipv6: Some("fd00:2::2".into()),
+            ipv6: Some("fe00:2::2".into()),
         }],
         Some("192.168.1.11".into()),
-        Some("fd00::11".into()),
+        Some("fe00::11".into()),
         now,
     );
     let entries = dns_entries(&state, &observed);
@@ -579,10 +579,10 @@ fn dns_entries_use_the_instance_bridge_ip_not_the_machine_lan_ip() {
     // Sorted by name.
     assert_eq!(entries[0].name, "api");
     assert_eq!(entries[0].ipv4, "10.1.0.2");
-    assert_eq!(entries[0].ipv6.as_deref(), Some("fd00:1::2"));
+    assert_eq!(entries[0].ipv6.as_deref(), Some("fe00:1::2"));
     assert_eq!(entries[1].name, "web");
     assert_eq!(entries[1].ipv4, "10.2.0.2");
-    assert_eq!(entries[1].ipv6.as_deref(), Some("fd00:2::2"));
+    assert_eq!(entries[1].ipv6.as_deref(), Some("fe00:2::2"));
 }
 
 #[test]
@@ -645,14 +645,14 @@ fn routing_peers_list_every_other_machine_that_has_reported_an_ip() {
         "m1".into(),
         vec![],
         Some("192.168.1.10".into()),
-        Some("fd00::10".into()),
+        Some("fe00::10".into()),
         now,
     );
     observed.record_heartbeat(
         "m2".into(),
         vec![],
         Some("192.168.1.11".into()),
-        Some("fd00::11".into()),
+        Some("fe00::11".into()),
         now,
     );
 
@@ -662,7 +662,7 @@ fn routing_peers_list_every_other_machine_that_has_reported_an_ip() {
         vec![RoutingPeer {
             subnet_index: 2,
             lan_ipv4: "192.168.1.11".into(),
-            lan_ipv6: Some("fd00::11".into()),
+            lan_ipv6: Some("fe00::11".into()),
         }]
     );
     // Sorted by subnet index regardless of join order.
@@ -672,12 +672,12 @@ fn routing_peers_list_every_other_machine_that_has_reported_an_ip() {
             RoutingPeer {
                 subnet_index: 1,
                 lan_ipv4: "192.168.1.10".into(),
-                lan_ipv6: Some("fd00::10".into()),
+                lan_ipv6: Some("fe00::10".into()),
             },
             RoutingPeer {
                 subnet_index: 2,
                 lan_ipv4: "192.168.1.11".into(),
-                lan_ipv6: Some("fd00::11".into()),
+                lan_ipv6: Some("fe00::11".into()),
             },
         ]
     );
