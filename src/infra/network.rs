@@ -153,6 +153,10 @@ pub fn ensure_bridge_with_local_subnets(
     local_subnets: &[u8],
     ipv6: bool,
 ) -> Result<()> {
+    // An upgraded Machine may still carry the rules v0.0.3 wrote with iptables.
+    // They are frozen at upgrade time, so a Machine port that moves would keep
+    // being DNATed to the old Instance. Clean them up once on startup.
+    remove_legacy_iptables_rules();
     let indices = local_indices(subnet_index, local_subnets);
     if !device_exists(BRIDGE_NAME)? {
         run_ip(&["link", "add", BRIDGE_NAME, "type", "bridge"])?;
@@ -877,6 +881,144 @@ fn replace_chains(chains: &[((&str, &str), Vec<String>)]) -> Result<()> {
     run_nft(&script)
 }
 
+/// Remove the firewall rules v0.0.3 installed with `iptables`, before roddare
+/// moved to its own nftables table (ADR 0012). Those rules live in `table ip
+/// nat` / `table ip filter`, shared with the host's own firewall, so only the
+/// exact shapes roddare wrote are deleted: machine-port DNAT rules tagged
+/// `roddare-*`, the loopback and cluster-subnet MASQUERADE rules, the peer
+/// subnet ACCEPT rules, and the DNS ACCEPT rules.
+///
+/// Best-effort and idempotent: a fresh Machine has no `iptables` (or none of
+/// these rules), and a failure here must not keep the bridge or nft rules from
+/// coming up.
+fn remove_legacy_iptables_rules() {
+    // The filter table is iptables' default; nat needs `-t nat`.
+    for (table, list_args) in [("nat", &["-t", "nat", "-S"][..]), ("filter", &["-S"][..])] {
+        let Ok(out) = Command::new("iptables").args(list_args).output() else {
+            // `iptables` is not installed on a fresh v0.0.4 Machine.
+            return;
+        };
+        if !out.status.success() {
+            continue;
+        }
+        let listing = String::from_utf8_lossy(&out.stdout);
+        for line in listing.lines() {
+            let tokens = split_iptables_rule(line);
+            if tokens.first().map(String::as_str) != Some("-A")
+                || !is_legacy_roddare_rule(table, &tokens)
+            {
+                continue;
+            }
+            let mut args = Vec::new();
+            if table == "nat" {
+                args.extend(["-t".to_string(), table.to_string()]);
+            }
+            args.push("-D".to_string());
+            args.extend(tokens[1..].iter().cloned());
+            // Ignore a rule that vanished under us (two Keepers sharing a host
+            // may clean the same table concurrently).
+            let _ = Command::new("iptables").args(&args).output();
+        }
+    }
+}
+
+/// Whether one `iptables -S` rule line is one v0.0.3 installed. `tokens` starts
+/// with `-A <chain>`.
+fn is_legacy_roddare_rule(table: &str, tokens: &[String]) -> bool {
+    let Some(chain) = tokens.get(1).map(String::as_str) else {
+        return false;
+    };
+    let has = |flag: &str, value: &str| {
+        tokens
+            .windows(2)
+            .any(|pair| pair[0] == flag && pair[1] == value)
+    };
+    let has_cluster_source = tokens
+        .windows(2)
+        .any(|pair| pair[0] == "-s" && is_cluster_subnet_cidr(&pair[1]));
+    let has_cluster_dest = tokens
+        .windows(2)
+        .any(|pair| pair[0] == "-d" && is_cluster_subnet_cidr(&pair[1]));
+    let is_tagged = tokens
+        .windows(2)
+        .any(|pair| pair[0] == "--comment" && pair[1].starts_with("roddare-"));
+    match table {
+        "nat" => match chain {
+            "PREROUTING" | "OUTPUT" => has("-j", "DNAT") && is_tagged,
+            "POSTROUTING" => {
+                if has("-j", "MASQUERADE") {
+                    // Loopback-sourced traffic, or an Instance subnet.
+                    let loopback = has("-s", "127.0.0.0/8")
+                        && has("-d", "127.0.0.0/8")
+                        && tokens.iter().any(|t| t == "!");
+                    loopback || has_cluster_source
+                } else {
+                    // Peer subnets excluded from MASQUERADE.
+                    has("-j", "ACCEPT") && has_cluster_dest
+                }
+            }
+            _ => false,
+        },
+        "filter" => {
+            chain == "INPUT"
+                && has("-j", "ACCEPT")
+                && has("--dport", "53")
+                && (has("-p", "tcp") || has("-p", "udp"))
+                && has_cluster_source
+        }
+        _ => false,
+    }
+}
+
+/// Whether a CIDR is one Machine's cluster subnet (`10.<index>.0.0/24`).
+fn is_cluster_subnet_cidr(cidr: &str) -> bool {
+    let Some(prefix) = cidr.strip_suffix("/24") else {
+        return false;
+    };
+    let octets: Vec<&str> = prefix.split('.').collect();
+    octets.len() == 4
+        && octets[0] == "10"
+        && octets[1].parse::<u8>().is_ok()
+        && octets[2] == "0"
+        && octets[3] == "0"
+}
+
+/// Split an `iptables -S` line into arguments, honouring the shell-style quotes
+/// iptables puts around comments containing spaces or special characters.
+fn split_iptables_rule(line: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some('"') if c == '\\' => {
+                if let Some(next) = chars.next() {
+                    current.push(next);
+                }
+            }
+            Some(_) => current.push(c),
+            None if c == '\'' || c == '"' => quote = Some(c),
+            None if c == '\\' => {
+                if let Some(next) = chars.next() {
+                    current.push(next);
+                }
+            }
+            None if c.is_whitespace() => {
+                if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
+            }
+            None => current.push(c),
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
 /// Apply one nft script. On failure the script is quoted back: an operator
 /// reading the Keeper's log has everything needed to reproduce it by hand.
 fn run_nft(script: &str) -> Result<()> {
@@ -1196,5 +1338,78 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("roddare-net-missing-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         assert!(load_allocations(&dir).unwrap().is_empty());
+    }
+
+    fn legacy_rule(table: &str, line: &str) -> bool {
+        let tokens = split_iptables_rule(line);
+        tokens.first().map(String::as_str) == Some("-A") && is_legacy_roddare_rule(table, &tokens)
+    }
+
+    #[test]
+    fn legacy_iptables_rules_are_recognised_and_host_rules_are_not() {
+        // Rules installed by v0.0.3, as `iptables -S` prints them.
+        assert!(legacy_rule(
+            "nat",
+            "-A PREROUTING -p tcp --dport 8080 -m addrtype --dst-type LOCAL \
+             -m comment --comment roddare-gateway-tcp-8080 -j DNAT \
+             --to-destination 10.1.0.3:8080"
+        ));
+        assert!(legacy_rule(
+            "nat",
+            "-A OUTPUT -p tcp --dport 8080 -d 127.0.0.1 \
+             -m comment --comment roddare-gateway-tcp-8080 -j DNAT \
+             --to-destination 10.1.0.3:8080"
+        ));
+        assert!(legacy_rule(
+            "nat",
+            "-A POSTROUTING -s 127.0.0.0/8 ! -d 127.0.0.0/8 -j MASQUERADE"
+        ));
+        assert!(legacy_rule(
+            "nat",
+            "-A POSTROUTING -s 10.1.0.0/24 -j MASQUERADE"
+        ));
+        assert!(legacy_rule(
+            "nat",
+            "-A POSTROUTING -d 10.2.0.0/24 -j ACCEPT"
+        ));
+        assert!(legacy_rule(
+            "filter",
+            "-A INPUT -s 10.1.0.0/24 -p tcp -m tcp --dport 53 -j ACCEPT"
+        ));
+        assert!(legacy_rule(
+            "filter",
+            "-A INPUT -s 10.1.0.0/24 -p udp -m udp --dport 53 -j ACCEPT"
+        ));
+
+        // Host rules with the same shape but outside roddare's ranges stay.
+        assert!(!legacy_rule(
+            "nat",
+            "-A POSTROUTING -s 192.168.1.0/24 -j MASQUERADE"
+        ));
+        assert!(!legacy_rule(
+            "nat",
+            "-A POSTROUTING -s 10.1.1.0/24 -j MASQUERADE"
+        ));
+        assert!(!legacy_rule(
+            "nat",
+            "-A PREROUTING -p tcp --dport 80 -j DNAT --to-destination 10.1.0.3:80"
+        ));
+        assert!(!legacy_rule(
+            "filter",
+            "-A INPUT -s 10.1.0.0/24 -p tcp --dport 80 -j ACCEPT"
+        ));
+        assert!(!legacy_rule("filter", "-A INPUT -j ACCEPT"));
+    }
+
+    #[test]
+    fn iptables_listing_tokens_keep_quoted_comments_intact() {
+        let tokens = split_iptables_rule(
+            "-A PREROUTING -p tcp -m comment --comment \"roddare-my app-tcp-8080\" \
+             -j DNAT --to-destination 10.1.0.3:8080",
+        );
+        assert_eq!(
+            tokens[7], "roddare-my app-tcp-8080",
+            "quoted comment should be one token"
+        );
     }
 }
