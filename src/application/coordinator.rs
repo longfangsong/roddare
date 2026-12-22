@@ -131,7 +131,7 @@ impl CoordinatorAppService {
     }
 
     /// Whether a request from `ip` comes from inside the cluster: a Machine's
-    /// cluster subnet (`10.<index>.0.0/24` or `fd00:<index>::/64`) or an
+    /// cluster subnet (`10.<index>.0.0/24` or `fe00:<index>::/64`) or an
     /// already-joined Machine's LAN address (ADR 0008, ADR 0013). Everything
     /// else is outside and needs an Access key.
     pub async fn is_in_cluster_source(&self, addr: IpAddr) -> bool {
@@ -150,11 +150,10 @@ impl CoordinatorAppService {
                 }
             }
             IpAddr::V6(v6) => {
-                if desired
-                    .machines
-                    .values()
-                    .any(|m| m.subnet_index.is_some_and(|index| in_ula_subnet(v6, index)))
-                {
+                if desired.machines.values().any(|m| {
+                    m.subnet_index
+                        .is_some_and(|index| in_cluster_ipv6_subnet(v6, index))
+                }) {
                     return true;
                 }
             }
@@ -294,7 +293,7 @@ impl CoordinatorAppService {
             dns_entries.push(DnsEntry {
                 name: COORDINATOR_NAME.to_string(),
                 ipv4: format!("10.{index}.0.1"),
-                ipv6: own_has_ipv6.then(|| format!("fd00:{index}::1")),
+                ipv6: own_has_ipv6.then(|| format!("fe00:{index}::1")),
             });
             dns_entries.sort_by(|a, b| a.name.cmp(&b.name));
         }
@@ -1616,10 +1615,10 @@ async fn revoke_key(
     }
 }
 
-/// Whether `ip` is in Machine `index`'s IPv6 ULA subnet `fd00:<index>::/64`.
-fn in_ula_subnet(addr: Ipv6Addr, index: u8) -> bool {
+/// Whether `ip` is in Machine `index`'s IPv6 subnet `fe00:<index>::/64`.
+fn in_cluster_ipv6_subnet(addr: Ipv6Addr, index: u8) -> bool {
     let segments = addr.segments();
-    segments[0] == 0xfd00 && segments[1] == u16::from(index)
+    segments[0] == 0xfe00 && segments[1] == u16::from(index)
 }
 
 #[cfg(test)]
@@ -1649,18 +1648,18 @@ mod tests {
             app.is_in_cluster_source("192.168.139.108".parse().unwrap())
                 .await
         );
-        // IPv6 ULA subnets and reported IPv6 LAN addresses are in-cluster too.
-        assert!(app.is_in_cluster_source("fd00:1::5".parse().unwrap()).await);
+        // IPv6 cluster subnets and reported IPv6 LAN addresses are in-cluster too.
+        assert!(app.is_in_cluster_source("fe00:1::5".parse().unwrap()).await);
         assert!(
-            app.is_in_cluster_source("fd00:2::10".parse().unwrap())
+            app.is_in_cluster_source("fe00:2::10".parse().unwrap())
                 .await
         );
         assert!(
             app.is_in_cluster_source("2001:db8::10".parse().unwrap())
                 .await
         );
-        assert!(!app.is_in_cluster_source("fd00:3::5".parse().unwrap()).await);
-        assert!(!app.is_in_cluster_source("fd00::10".parse().unwrap()).await);
+        assert!(!app.is_in_cluster_source("fe00:3::5".parse().unwrap()).await);
+        assert!(!app.is_in_cluster_source("fe00::10".parse().unwrap()).await);
         assert!(!app.is_in_cluster_source("127.0.0.1".parse().unwrap()).await);
         assert!(
             !app.is_in_cluster_source("192.168.139.50".parse().unwrap())
@@ -1949,7 +1948,7 @@ mod tests {
                 BTreeMap::new(),
                 Vec::new(),
                 None,
-                Some("fd00::1".to_string()),
+                Some("fe00::1".to_string()),
             )
             .await
             .unwrap()
@@ -1960,7 +1959,7 @@ mod tests {
             .find(|e| e.name == COORDINATOR_NAME)
             .expect("coordinator entry");
         assert_eq!(entry.ipv4, "10.1.0.1");
-        assert_eq!(entry.ipv6.as_deref(), Some("fd00:1::1"));
+        assert_eq!(entry.ipv6.as_deref(), Some("fe00:1::1"));
     }
 
     #[tokio::test]

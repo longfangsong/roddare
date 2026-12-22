@@ -741,7 +741,7 @@ mod tests {
             netns_path: Path::new("/run/netns/roddare-web"),
             dns_server: "10.200.0.1",
             ipv4: "10.1.0.5",
-            ipv6: Some("fd00:1::5"),
+            ipv6: Some("fe00:1::5"),
             overlay_dir: Path::new("/var/lib/roddare/instances/web/overlay"),
             mounts: &[],
             cap_add: &[],

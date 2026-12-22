@@ -59,7 +59,7 @@ Authorization: Bearer <access-key>
 {
   "labels": { "os": "linux", "arch": "x86_64" },
   "instances": [
-    { "service": "web", "phase": "running", "restart_count": 0, "last_exit_code": null, "ipv4": "10.1.0.2", "ipv6": "fd00:1::2" }
+    { "service": "web", "phase": "running", "restart_count": 0, "last_exit_code": null, "ipv4": "10.1.0.2", "ipv6": "fe00:1::2" }
   ],
   "lan_ipv4": "192.168.139.108",
   "lan_ipv6": "fd12:3456::108"
@@ -72,8 +72,8 @@ Authorization: Bearer <access-key>
 {
   "services": [ /* ServiceSpec[]，分配给本 Machine 的全部 Service */ ],
   "dns_entries": [
-    { "name": "web", "ipv4": "10.1.0.2", "ipv6": "fd00:1::2" },
-    { "name": "coordinator", "ipv4": "10.1.0.1", "ipv6": "fd00:1::1" }
+    { "name": "web", "ipv4": "10.1.0.2", "ipv6": "fe00:1::2" },
+    { "name": "coordinator", "ipv4": "10.1.0.1", "ipv6": "fe00:1::1" }
   ],
   "subnet_index": 2,
   "peers": [ { "subnet_index": 1, "lan_ipv4": "192.168.139.99", "lan_ipv6": "fd12:3456::99" } ],

@@ -83,7 +83,7 @@ pub struct DnsEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoutingPeer {
     /// The peer's subnet index; its Instances live on `10.<index>.0/24` and
-    /// `fd00:<index>::/64` (ADR 0006, ADR 0013).
+    /// `fe00:<index>::/64` (ADR 0006, ADR 0013).
     pub subnet_index: u8,
     /// The peer's IPv4 LAN address, the next hop for its IPv4 subnet.
     pub lan_ipv4: String,
