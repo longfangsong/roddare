@@ -9,6 +9,7 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::{TcpListener, UdpSocket};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 enum Bound {
@@ -24,6 +25,8 @@ pub(super) struct PreparedListeners {
 #[derive(Default)]
 pub(super) struct ListenerSet {
     tasks: HashMap<Listener, JoinHandle<()>>,
+    udp_routes: HashMap<u16, (String, u16)>,
+    udp_resets: HashMap<u16, watch::Sender<u64>>,
 }
 
 impl ListenerSet {
@@ -59,6 +62,29 @@ impl ListenerSet {
             if let Some(handle) = self.tasks.remove(&key) {
                 handle.abort();
             }
+            if let Listener::Udp(port) = key {
+                self.udp_routes.remove(&port);
+                self.udp_resets.remove(&port);
+            }
+        }
+        let config = state.config();
+        for key in &prepared.desired {
+            if !self.tasks.contains_key(key) {
+                continue;
+            }
+            if let Listener::Udp(port) = *key
+                && let Some(route) = config.udp_route(port)
+            {
+                let route = (route.service.clone(), route.port);
+                if self.udp_routes.get(&port) != Some(&route) {
+                    self.udp_routes.insert(port, route);
+                    if let Some(reset) = self.udp_resets.get(&port) {
+                        reset.send_modify(|generation| {
+                            *generation = generation.wrapping_add(1);
+                        });
+                    }
+                }
+            }
         }
         for (key, listener) in prepared.bound {
             let handle = match listener {
@@ -68,7 +94,13 @@ impl ListenerSet {
                 }
                 Bound::Udp(port, socket) => {
                     let state = state.clone();
-                    tokio::spawn(async move { udp::serve(port, socket, state).await })
+                    let (reset_tx, reset_rx) = watch::channel(0u64);
+                    if let Some(route) = config.udp_route(port) {
+                        self.udp_routes
+                            .insert(port, (route.service.clone(), route.port));
+                    }
+                    self.udp_resets.insert(port, reset_tx);
+                    tokio::spawn(async move { udp::serve(port, socket, state, reset_rx).await })
                 }
             };
             self.tasks.insert(key, handle);
