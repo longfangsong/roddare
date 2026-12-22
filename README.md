@@ -42,7 +42,8 @@ tail -f /var/lib/roddare/roddare.log      # macOS
 ```
 
 `sudo sh -s -- uninstall` stops and disables the service and removes the
-service file and the Access key file.
+service file. It keeps `/etc/roddare/access-key` so a reinstall or upgrade can
+authenticate against the existing Desired state.
 
 To install only the `roddare` CLI into PATH, without installing runtime
 dependencies or setting up or starting a service, run:

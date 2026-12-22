@@ -123,9 +123,10 @@ uninstall_service() {
   if [ "$OS" != "Darwin" ] && command -v "$SYSTEMCTL" >/dev/null 2>&1; then
     "$SYSTEMCTL" daemon-reload >/dev/null 2>&1 || true
   fi
-  rm -f "$ACCESS_KEY_FILE"
-  rmdir "$(dirname "$ACCESS_KEY_FILE")" 2>/dev/null || true
-  log "removed $UNIT_PATH and $ACCESS_KEY_FILE"
+  # Keep the Access key: it is a credential, not part of the unit, and the
+  # Coordinator's Desired state only stores its hash. Removing it would leave
+  # a reinstall or upgrade unable to authenticate.
+  log "removed $UNIT_PATH (kept $ACCESS_KEY_FILE)"
 }
 
 if [ "$ACTION" = "uninstall" ]; then
