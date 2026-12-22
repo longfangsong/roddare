@@ -166,6 +166,9 @@ enum NetworkCmd {
         /// This Machine's subnet index; its Instances live on 10.<index>.0/24.
         #[arg(long)]
         subnet_index: u8,
+        /// Also bring up the IPv6 bridge gateway fd00:<index>::1.
+        #[arg(long)]
+        ipv6: bool,
     },
     /// Allocate a namespace + address for one Service and print them as JSON.
     InstanceUp {
@@ -174,6 +177,9 @@ enum NetworkCmd {
         /// This Machine's subnet index.
         #[arg(long)]
         subnet_index: u8,
+        /// Also assign an IPv6 address on fd00:<index>::/64.
+        #[arg(long)]
+        ipv6: bool,
         /// State directory holding allocation records.
         #[arg(long, default_value = "/var/lib/roddare")]
         state_dir: PathBuf,
@@ -216,8 +222,8 @@ enum ServiceCmd {
         #[arg(long = "constraint")]
         constraints: Vec<String>,
         /// Machine port to open on the Machine running the Service:
-        /// PORT[/tcp|udp], or 127.0.0.1:PORT[/proto] for the Machine alone.
-        /// Repeatable.
+        /// PORT[/tcp|udp], or 127.0.0.1:PORT[/proto] / [::1]:PORT[/proto] for
+        /// the Machine alone. Repeatable.
         #[arg(long = "port")]
         ports: Vec<String>,
         /// Volume to mount into the Instance, as NAME:PATH. Repeatable. The
@@ -558,21 +564,27 @@ async fn main() -> Result<()> {
             }
         },
         Cmd::Network { cmd } => match cmd {
-            NetworkCmd::BridgeUp { subnet_index } => {
-                infra::network::ensure_bridge(subnet_index)?;
+            NetworkCmd::BridgeUp { subnet_index, ipv6 } => {
+                infra::network::ensure_bridge(subnet_index, ipv6)?;
                 println!(
-                    "bridge {} up ({})",
+                    "bridge {} up ({}{})",
                     infra::network::BRIDGE_NAME,
-                    infra::network::gateway_for(subnet_index)
+                    infra::network::gateway_for(subnet_index),
+                    if ipv6 {
+                        format!(", {}", infra::network::gateway6_for(subnet_index))
+                    } else {
+                        String::new()
+                    }
                 );
                 Ok(())
             }
             NetworkCmd::InstanceUp {
                 service,
                 subnet_index,
+                ipv6,
                 state_dir,
             } => {
-                let net = infra::network::setup_instance(&service, &state_dir, subnet_index)?;
+                let net = infra::network::setup_instance(&service, &state_dir, subnet_index, ipv6)?;
                 println!("{}", serde_json::to_string(&net)?);
                 Ok(())
             }
@@ -633,42 +645,57 @@ async fn cmd_init(
     let wildcard_same_port =
         external_addr.ip().is_unspecified() && external_addr.port() == COORDINATOR_PORT;
 
+    let port = external_addr.port();
     if wildcard_same_port {
-        // The internal listener owns the bridge gateway on port 7777, so the
-        // external wildcard binds loopback now and the Machine's LAN address
-        // once the Keeper reports it (ADR 0008).
-        let loopback = SocketAddr::new(
-            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-            external_addr.port(),
-        );
-        let listener = tokio::net::TcpListener::bind(loopback)
+        // The internal listener owns the bridge gateways on port 7777, so the
+        // external wildcard binds both loopbacks now and both LAN addresses
+        // once the Keeper reports them (ADR 0008, ADR 0013).
+        let v4_loopback =
+            SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), port);
+        let listener = tokio::net::TcpListener::bind(v4_loopback)
             .await
-            .with_context(|| format!("binding {loopback}"))?;
-        let router = app.clone();
-        let tls_clone = tls.clone();
-        tokio::spawn(async move {
-            if let Err(e) = serve_external(router, listener, tls_clone).await {
-                eprintln!("roddare: external Coordinator listener stopped: {e:#}");
-            }
-        });
+            .with_context(|| format!("binding {v4_loopback}"))?;
+        spawn_external_listener(app.clone(), listener, tls.clone());
+        let v6_loopback =
+            SocketAddr::new(std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), port);
+        match tokio::net::TcpListener::bind(v6_loopback).await {
+            Ok(listener) => spawn_external_listener(app.clone(), listener, tls.clone()),
+            Err(e) => eprintln!(
+                "roddare: external IPv6 loopback listener unavailable ({v6_loopback}): {e}"
+            ),
+        }
         let router = app.clone();
         let coord = coord.clone();
         let tls_clone = tls.clone();
         tokio::spawn(async move {
+            let mut bound_v4 = false;
+            let mut bound_v6 = false;
             loop {
-                if let Some(ip) = coord.own_lan_ip().await
+                if !bound_v4
+                    && let Some(ip) = coord.own_lan_ip().await
                     && let Ok(ip) = ip.parse::<std::net::Ipv4Addr>()
                     && ip != std::net::Ipv4Addr::LOCALHOST
                 {
-                    let addr = SocketAddr::new(std::net::IpAddr::V4(ip), COORDINATOR_PORT);
+                    let addr = SocketAddr::new(std::net::IpAddr::V4(ip), port);
                     if let Ok(listener) = tokio::net::TcpListener::bind(addr).await {
-                        if let Err(e) =
-                            serve_external(router.clone(), listener, tls_clone.clone()).await
-                        {
-                            eprintln!("roddare: external LAN listener stopped: {e:#}");
-                        }
-                        break;
+                        eprintln!("roddare: external LAN listener on http://{addr}");
+                        spawn_external_listener(router.clone(), listener, tls_clone.clone());
+                        bound_v4 = true;
                     }
+                }
+                if !bound_v6
+                    && let Some(ip) = coord.own_lan_ipv6().await
+                    && let Ok(ip) = ip.parse::<std::net::Ipv6Addr>()
+                {
+                    let addr = SocketAddr::new(std::net::IpAddr::V6(ip), port);
+                    if let Ok(listener) = tokio::net::TcpListener::bind(addr).await {
+                        eprintln!("roddare: external LAN listener on http://{addr}");
+                        spawn_external_listener(router.clone(), listener, tls_clone.clone());
+                        bound_v6 = true;
+                    }
+                }
+                if bound_v4 && bound_v6 {
+                    break;
                 }
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
@@ -677,35 +704,45 @@ async fn cmd_init(
         let listener = tokio::net::TcpListener::bind(external_addr)
             .await
             .with_context(|| format!("binding {listen}"))?;
-        let router = app.clone();
-        tokio::spawn(async move {
-            if let Err(e) = serve_external(router, listener, tls).await {
-                eprintln!("roddare: external Coordinator listener stopped: {e:#}");
-            }
-        });
+        spawn_external_listener(app.clone(), listener, tls);
     }
 
-    // Internal listener: always on this Machine's bridge gateway, once its
-    // subnet index is known and the bridge exists (ADR 0008).
+    // Internal listeners: always on this Machine's bridge gateways, once its
+    // subnet index is known and the bridges exist (ADR 0008, ADR 0013).
     {
         let router = app.clone();
         let coord = coord.clone();
         tokio::spawn(async move {
+            let mut bound_v4 = false;
+            let mut bound_v6 = false;
             loop {
                 if let Some(index) = coord.own_subnet_index().await {
-                    let addr: SocketAddr = format!("10.{index}.0.1:{COORDINATOR_PORT}")
-                        .parse()
-                        .expect("bridge gateway address");
-                    if let Ok(listener) = tokio::net::TcpListener::bind(addr).await {
-                        eprintln!("roddare: Coordinator internal listener on http://{addr}");
-                        let make = router
-                            .clone()
-                            .into_make_service_with_connect_info::<SocketAddr>();
-                        if let Err(e) = axum::serve(listener, make).await {
-                            eprintln!("roddare: internal Coordinator listener stopped: {e:#}");
+                    if !bound_v4 {
+                        let addr: SocketAddr = format!("10.{index}.0.1:{COORDINATOR_PORT}")
+                            .parse()
+                            .expect("bridge gateway address");
+                        if let Ok(listener) = tokio::net::TcpListener::bind(addr).await {
+                            eprintln!("roddare: Coordinator internal listener on http://{addr}");
+                            spawn_internal_listener(router.clone(), listener);
+                            bound_v4 = true;
                         }
-                        break;
                     }
+                    if !bound_v6 && coord.own_lan_ipv6().await.is_some() {
+                        let addr: SocketAddr = format!(
+                            "[{}]:{COORDINATOR_PORT}",
+                            infra::network::gateway6_for(index)
+                        )
+                        .parse()
+                        .expect("IPv6 bridge gateway address");
+                        if let Ok(listener) = tokio::net::TcpListener::bind(addr).await {
+                            eprintln!("roddare: Coordinator internal listener on http://{addr}");
+                            spawn_internal_listener(router.clone(), listener);
+                            bound_v6 = true;
+                        }
+                    }
+                }
+                if bound_v4 && bound_v6 {
+                    break;
                 }
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
@@ -719,10 +756,14 @@ async fn cmd_init(
     );
 
     // The Keeper of the first Machine talks to the local Coordinator. A
-    // wildcard listen address still means 127.0.0.1 for this connection.
-    let port = external_addr.port();
+    // wildcard listen address binds loopback for this connection; an explicit
+    // one is reached at that address.
     let scheme = if tls_enabled { "https" } else { "http" };
-    let keeper_url = format!("{scheme}://127.0.0.1:{port}");
+    let keeper_url = if external_addr.ip().is_unspecified() {
+        format!("{scheme}://127.0.0.1:{port}")
+    } else {
+        format!("{scheme}://{}:{port}", url_host(external_addr.ip()))
+    };
 
     let keeper_cert = coordinator_cert.or(tls_cert_for_keeper);
     let keeper = application::keeper::run(application::keeper::Config {
@@ -739,6 +780,37 @@ async fn cmd_init(
         res = keeper => res,
         _ = shutdown_signal() => Ok(()),
     }
+}
+
+/// Format an IP for a URL authority: IPv6 addresses need brackets.
+fn url_host(ip: std::net::IpAddr) -> String {
+    match ip {
+        std::net::IpAddr::V4(ip) => ip.to_string(),
+        std::net::IpAddr::V6(ip) => format!("[{ip}]"),
+    }
+}
+
+/// Spawn the serving task for one external listener.
+fn spawn_external_listener(
+    router: axum::Router,
+    listener: tokio::net::TcpListener,
+    tls: Option<(PathBuf, PathBuf)>,
+) {
+    tokio::spawn(async move {
+        if let Err(e) = serve_external(router, listener, tls).await {
+            eprintln!("roddare: external Coordinator listener stopped: {e:#}");
+        }
+    });
+}
+
+/// Spawn the serving task for one internal listener.
+fn spawn_internal_listener(router: axum::Router, listener: tokio::net::TcpListener) {
+    tokio::spawn(async move {
+        let make = router.into_make_service_with_connect_info::<SocketAddr>();
+        if let Err(e) = axum::serve(listener, make).await {
+            eprintln!("roddare: internal Coordinator listener stopped: {e:#}");
+        }
+    });
 }
 
 /// Serve the external listener, with TLS when the operator supplied a
@@ -905,12 +977,16 @@ fn parse_machine_ports(items: &[String]) -> Result<Vec<MachinePort>> {
             Some((_, other)) => bail!("unknown protocol {other:?} in port {item:?}"),
             None => (item.as_str(), PortProtocol::Tcp),
         };
-        let (bind, number) = match rest.split_once(':') {
-            Some(("127.0.0.1", number)) => (PortBind::Loopback, number),
-            Some((addr, _)) => bail!(
-                "port {item:?}: bind address {addr:?} is not supported; use 127.0.0.1 (the Machine alone) or omit it"
-            ),
-            None => (PortBind::Any, rest),
+        let (bind, number) = if let Some(number) = rest.strip_prefix("127.0.0.1:") {
+            (PortBind::Loopback, number)
+        } else if let Some(number) = rest.strip_prefix("[::1]:") {
+            (PortBind::Loopback, number)
+        } else if rest.contains(':') {
+            bail!(
+                "port {item:?}: bind address is not supported; use 127.0.0.1 (the Machine alone), [::1], or omit it"
+            )
+        } else {
+            (PortBind::Any, rest)
         };
         let port: u16 = number
             .parse()
@@ -1031,6 +1107,8 @@ mod tests {
             "3425/udp".to_string(),
             "127.0.0.1:3430".to_string(),
             "127.0.0.1:3430/udp".to_string(),
+            "[::1]:3430".to_string(),
+            "[::1]:3430/udp".to_string(),
         ])
         .unwrap();
         assert_eq!(
@@ -1045,6 +1123,16 @@ mod tests {
                     port: 3425,
                     protocol: PortProtocol::Udp,
                     bind: PortBind::Any
+                },
+                MachinePort {
+                    port: 3430,
+                    protocol: PortProtocol::Tcp,
+                    bind: PortBind::Loopback
+                },
+                MachinePort {
+                    port: 3430,
+                    protocol: PortProtocol::Udp,
+                    bind: PortBind::Loopback
                 },
                 MachinePort {
                     port: 3430,

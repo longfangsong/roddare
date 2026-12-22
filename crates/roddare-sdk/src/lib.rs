@@ -376,9 +376,13 @@ pub struct MachineView {
     /// The Machine's slice of the cluster subnet space: its Instances live on
     /// `10.<subnet_index>.0/24` (ADR 0006).
     pub subnet_index: Option<u8>,
-    /// The Machine's LAN address as last reported by its Keeper; absent until
-    /// the first heartbeat carries it.
+    /// The Machine's IPv4 LAN address as last reported by its Keeper; absent
+    /// until the first heartbeat carries it.
     pub lan_ip: Option<String>,
+    /// The Machine's IPv6 LAN address as last reported by its Keeper; absent
+    /// on an IPv4-only Machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lan_ipv6: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

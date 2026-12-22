@@ -33,10 +33,10 @@ impl Keeper {
             return Ok(());
         }
 
-        network::ensure_bridge(network.subnet_index)
+        network::ensure_bridge(network.subnet_index, self.ipv6)
             .with_context(|| format!("bringing up bridge on subnet {}", network.subnet_index))?;
         for peer in &network.peers {
-            network::ensure_route(peer).with_context(|| {
+            network::ensure_route(peer, self.ipv6).with_context(|| {
                 format!(
                     "routing {} via {}",
                     network::subnet_cidr(peer.subnet_index),
@@ -44,9 +44,9 @@ impl Keeper {
                 )
             })?;
         }
-        network::ensure_nat(network.subnet_index, &network.peers)
+        network::ensure_nat(network.subnet_index, &network.peers, self.ipv6)
             .with_context(|| format!("configuring NAT for subnet {}", network.subnet_index))?;
-        network::ensure_dns_reachable(network.subnet_index).with_context(|| {
+        network::ensure_dns_reachable(network.subnet_index, self.ipv6).with_context(|| {
             format!(
                 "allowing Instances to reach the DNS responder on subnet {}",
                 network.subnet_index

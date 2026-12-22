@@ -84,9 +84,12 @@ pub struct ContainerSpec<'a> {
     /// Address to write into the container's `/etc/resolv.conf`. Today this is
     /// the Machine's DNS proxy; Step 6 wires the proxy itself up.
     pub dns_server: &'a str,
-    /// The Instance's bridge address, written into its `/etc/hosts` next to its
-    /// hostname.
+    /// The Instance's IPv4 bridge address, written into its `/etc/hosts` next
+    /// to its hostname.
     pub ip: &'a str,
+    /// The Instance's IPv6 bridge address, also written into `/etc/hosts`;
+    /// absent on an IPv4-only Machine.
+    pub ipv6: Option<&'a str>,
     /// This Instance's writable-layer directory: the overlay's `upper/` and
     /// `work/` live inside it, and deleting it discards the writable layer.
     pub overlay_dir: &'a Path,
@@ -527,14 +530,14 @@ fn prepare_bundle(spec: &ContainerSpec<'_>) -> Result<PathBuf> {
     )
     .context("writing resolv.conf")?;
 
-    std::fs::write(
-        bundle.join("hosts"),
-        format!(
-            "127.0.0.1 localhost\n{} roddare-{}\n",
-            spec.ip, spec.service
-        ),
-    )
-    .context("writing hosts")?;
+    let mut hosts = format!(
+        "127.0.0.1 localhost\n::1 localhost\n{} roddare-{}\n",
+        spec.ip, spec.service
+    );
+    if let Some(ipv6) = spec.ipv6 {
+        hosts.push_str(&format!("{ipv6} roddare-{}\n", spec.service));
+    }
+    std::fs::write(bundle.join("hosts"), hosts).context("writing hosts")?;
 
     Ok(bundle)
 }
@@ -720,6 +723,7 @@ mod tests {
             netns_path: Path::new("/run/netns/roddare-web"),
             dns_server: "10.200.0.1",
             ip: "10.1.0.5",
+            ipv6: Some("fd00:1::5"),
             overlay_dir: Path::new("/var/lib/roddare/instances/web/overlay"),
             mounts: &[],
             cap_add: &[],

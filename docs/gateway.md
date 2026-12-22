@@ -111,4 +111,4 @@ acme:
 - 网关只有挂载 Volume 时才是 **Pinned Service**（ACME 账户与证书需要 `gateway-certs` Volume；不用 ACME、手动证书也放在 Volume 里时同样会固定）；换 Machine 需要在新 Machine 上创建 Volume 与 Service。只用 **Declared File** 且不挂 Volume 的网关不受此限制。
 - `dns_provider` 凭据可以来自 Secret（通过 `api_key_env` 和 `--env-secret`）、普通环境变量，或 Volume 文件（`api_key_file`）。
 - 路由 Web UI 以后再做。
-- 网关监听器默认双栈（IPv6 不可用时回退为仅 IPv4），UDP 上游按目标地址族选择 socket；集群内部 Instance 网络与 `<service>.roddare` 的 A 记录仍为 IPv4。
+- 网关监听器默认双栈（IPv6 不可用时回退为仅 IPv4），UDP 上游按目标地址族选择 socket；集群内部 Instance 网络与 `<service>.roddare` 也是双栈（A 和 AAAA，见 ADR 0013），没有 IPv6 LAN 地址的 Machine 降级为仅 IPv4。

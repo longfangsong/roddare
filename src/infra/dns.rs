@@ -1,25 +1,26 @@
-//! The in-Machine DNS responder: answers `*.roddare` A queries from the
-//! Coordinator's cluster mapping and forwards everything else to the Machine's
-//! own resolver (ADR 0005).
+//! The in-Machine DNS responder: answers `*.roddare` A and AAAA queries from
+//! the Coordinator's cluster mapping and forwards everything else to the
+//! Machine's own resolver (ADR 0005, ADR 0013).
 //!
-//! This is *mechanism*: it answers "what address does this Service name have on
-//! this Machine right now", never "should this Service exist" — the mapping
+//! This is *mechanism*: it answers "what addresses does this Service name have
+//! on this Machine right now", never "should this Service exist" — the mapping
 //! arrives from the Coordinator on the heartbeat. It runs as a task inside the
-//! Keeper and binds the bridge gateway (`10.<index>.0.1:53`), so one socket
-//! serves every Instance on the Machine through the default gateway the
-//! Instances already have. No separate daemon, no socket, no IPC.
+//! Keeper and binds the bridge gateways (`10.<index>.0.1:53` and
+//! `fd00:<index>::1:53`), so one socket per family serves every Instance on the
+//! Machine through the default gateway the Instances already have. No separate
+//! daemon, no socket, no IPC.
 //!
-//! Hand-rolled rather than pulling in a DNS library: the subset is small (A
-//! answers for one suffix, everything else relayed byte-for-byte), and a reply
-//! is a fixed 12-byte header + the question + at most one A record. Both UDP
-//! and TCP are served on port 53: a truncated upstream UDP reply is relayed
-//! with TC set, and the client's TCP retry is answered from the upstream over
-//! TCP (A lookups for the cluster never truncate).
+//! Hand-rolled rather than pulling in a DNS library: the subset is small (A and
+//! AAAA answers for one suffix, everything else relayed byte-for-byte), and a
+//! reply is a fixed 12-byte header + the question + at most two address
+//! records. Both UDP and TCP are served on port 53: a truncated upstream UDP
+//! reply is relayed with TC set, and the client's TCP retry is answered from
+//! the upstream over TCP (address lookups for the cluster never truncate).
 
 use anyhow::{Context, Result};
-use roddare_wire::dns::{self, CLASS_IN, TYPE_A, TYPE_ANY};
+use roddare_wire::dns::{self, CLASS_IN, TYPE_A, TYPE_AAAA, TYPE_ANY};
 use std::collections::BTreeMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -37,10 +38,19 @@ const RCODE_NOERROR: u8 = 0;
 const RCODE_NXDOMAIN: u8 = 3;
 const RCODE_REFUSED: u8 = 5;
 
-/// The live view of the cluster DNS mapping: Service name → Instance bridge IP.
-/// Written by the heartbeat task, read by the responder; a plain `RwLock`
-/// because the reader must answer synchronously inside a packet handler.
-pub type Entries = Arc<RwLock<BTreeMap<String, String>>>;
+/// One Service's cluster DNS addresses: IPv4 always, IPv6 on a dual-stack
+/// Machine (ADR 0013).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Entry {
+    pub ipv4: Ipv4Addr,
+    pub ipv6: Option<Ipv6Addr>,
+}
+
+/// The live view of the cluster DNS mapping: Service name → Instance bridge
+/// addresses. Written by the heartbeat task, read by the responder; a plain
+/// `RwLock` because the reader must answer synchronously inside a packet
+/// handler.
+pub type Entries = Arc<RwLock<BTreeMap<String, Entry>>>;
 
 /// Serve DNS on `bind:53` over UDP and TCP until the task is cancelled.
 ///
@@ -163,7 +173,7 @@ async fn answer_with(
 ) -> Option<Vec<u8>> {
     let (name, qtype, qclass, question_end) = dns::parse_question(query)?;
     if qclass != CLASS_IN {
-        return Some(build_reply(query, question_end, RCODE_REFUSED, None));
+        return Some(build_reply(query, question_end, RCODE_REFUSED, &[]));
     }
     let Some(service) = cluster_name(&name) else {
         return match transport {
@@ -177,21 +187,25 @@ async fn answer_with(
             }
         };
     };
-    if qtype != TYPE_A && qtype != TYPE_ANY {
-        // AAAA and the rest: a Service has only an A record. NOERROR with no
-        // answers (not NXDOMAIN) tells the client the name exists and makes a
-        // client that asked for AAAA fall back to A.
-        return Some(build_reply(query, question_end, RCODE_NOERROR, None));
-    }
-    let ip = entries
-        .read()
-        .unwrap()
-        .get(service)
-        .and_then(|s| s.parse::<Ipv4Addr>().ok());
-    Some(match ip {
-        Some(ip) => build_reply(query, question_end, RCODE_NOERROR, Some(ip)),
-        None => build_reply(query, question_end, RCODE_NXDOMAIN, None),
-    })
+    let entry = entries.read().unwrap().get(service).copied();
+    let Some(entry) = entry else {
+        return Some(build_reply(query, question_end, RCODE_NXDOMAIN, &[]));
+    };
+    let answers: Vec<AnswerRecord> = match qtype {
+        TYPE_A => vec![AnswerRecord::A(entry.ipv4)],
+        // An IPv4-only Service exists but has no AAAA: NOERROR with no answers
+        // tells the client the name exists and makes it fall back to A.
+        TYPE_AAAA => entry.ipv6.into_iter().map(AnswerRecord::Aaaa).collect(),
+        TYPE_ANY => {
+            let mut records = vec![AnswerRecord::A(entry.ipv4)];
+            if let Some(ipv6) = entry.ipv6 {
+                records.push(AnswerRecord::Aaaa(ipv6));
+            }
+            records
+        }
+        _ => Vec::new(),
+    };
+    Some(build_reply(query, question_end, RCODE_NOERROR, &answers))
 }
 
 /// The Service a name inside the cluster suffix names: `web.roddare` →
@@ -205,11 +219,16 @@ fn cluster_name(name: &str) -> Option<&str> {
     Some(service)
 }
 
-/// Build a reply that echoes the question and carries at most one A record.
-/// The answer name is a compression pointer to the question name at offset 12,
-/// which is where the echoed question always starts.
-fn build_reply(query: &[u8], question_end: usize, rcode: u8, answer: Option<Ipv4Addr>) -> Vec<u8> {
-    let mut out = Vec::with_capacity(question_end + 16);
+enum AnswerRecord {
+    A(Ipv4Addr),
+    Aaaa(Ipv6Addr),
+}
+
+/// Build a reply that echoes the question and carries the given address
+/// records. The answer name is a compression pointer to the question name at
+/// offset 12, which is where the echoed question always starts.
+fn build_reply(query: &[u8], question_end: usize, rcode: u8, answers: &[AnswerRecord]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(question_end + answers.len() * 28);
     out.push(query[0]);
     out.push(query[1]);
     // QR=1, AA=1 (we are authoritative for the cluster suffix), opcode and RD
@@ -218,17 +237,28 @@ fn build_reply(query: &[u8], question_end: usize, rcode: u8, answer: Option<Ipv4
     // RA=1: we do answer recursive queries, if only by forwarding.
     out.push(0x80 | (rcode & 0x0F));
     out.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT
-    out.extend_from_slice(&(answer.is_some() as u16).to_be_bytes()); // ANCOUNT
+    out.extend_from_slice(&(answers.len() as u16).to_be_bytes()); // ANCOUNT
     out.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT
     out.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT
     out.extend_from_slice(&query[12..question_end]);
-    if let Some(ip) = answer {
+    for answer in answers {
         out.extend_from_slice(&[0xC0, 0x0C]);
-        out.extend_from_slice(&TYPE_A.to_be_bytes());
-        out.extend_from_slice(&CLASS_IN.to_be_bytes());
-        out.extend_from_slice(&TTL_SECS.to_be_bytes());
-        out.extend_from_slice(&4u16.to_be_bytes());
-        out.extend_from_slice(&ip.octets());
+        match answer {
+            AnswerRecord::A(ip) => {
+                out.extend_from_slice(&TYPE_A.to_be_bytes());
+                out.extend_from_slice(&CLASS_IN.to_be_bytes());
+                out.extend_from_slice(&TTL_SECS.to_be_bytes());
+                out.extend_from_slice(&4u16.to_be_bytes());
+                out.extend_from_slice(&ip.octets());
+            }
+            AnswerRecord::Aaaa(ip) => {
+                out.extend_from_slice(&TYPE_AAAA.to_be_bytes());
+                out.extend_from_slice(&CLASS_IN.to_be_bytes());
+                out.extend_from_slice(&TTL_SECS.to_be_bytes());
+                out.extend_from_slice(&16u16.to_be_bytes());
+                out.extend_from_slice(&ip.octets());
+            }
+        }
     }
     out
 }
@@ -283,11 +313,19 @@ mod tests {
         dns::build_query(0x1234, name, qtype)
     }
 
-    fn entries(pairs: &[(&str, &str)]) -> Entries {
+    fn entries(pairs: &[(&str, &str, Option<&str>)]) -> Entries {
         Arc::new(RwLock::new(
             pairs
                 .iter()
-                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .map(|(k, v4, v6)| {
+                    (
+                        k.to_string(),
+                        Entry {
+                            ipv4: v4.parse().unwrap(),
+                            ipv6: v6.map(|s| s.parse().unwrap()),
+                        },
+                    )
+                })
                 .collect(),
         ))
     }
@@ -304,7 +342,7 @@ mod tests {
 
     #[test]
     fn a_query_for_a_known_service_gets_its_bridge_ip() {
-        let entries = entries(&[("web", "10.1.0.2")]);
+        let entries = entries(&[("web", "10.1.0.2", None)]);
         let q = query("web.roddare", TYPE_A);
         let reply = tokio::runtime::Runtime::new()
             .unwrap()
@@ -323,7 +361,7 @@ mod tests {
 
     #[test]
     fn an_unknown_service_is_nxdomain() {
-        let entries = entries(&[("web", "10.1.0.2")]);
+        let entries = entries(&[("web", "10.1.0.2", None)]);
         let q = query("api.roddare", TYPE_A);
         let reply = tokio::runtime::Runtime::new()
             .unwrap()
@@ -334,15 +372,45 @@ mod tests {
     }
 
     #[test]
-    fn aaaa_is_an_empty_noerror_so_clients_fall_back_to_a() {
-        let entries = entries(&[("web", "10.1.0.2")]);
-        let q = query("web.roddare", 28); // AAAA
+    fn aaaa_is_an_empty_noerror_when_the_service_has_no_ipv6() {
+        let entries = entries(&[("web", "10.1.0.2", None)]);
+        let q = query("web.roddare", TYPE_AAAA);
         let reply = tokio::runtime::Runtime::new()
             .unwrap()
             .block_on(answer(&q, &entries, "127.0.0.1".parse().unwrap()))
             .unwrap();
         assert_eq!(reply[3] & 0x0F, RCODE_NOERROR);
         assert_eq!(u16::from_be_bytes([reply[6], reply[7]]), 0);
+    }
+
+    #[test]
+    fn aaaa_returns_the_instance_ipv6_address_when_present() {
+        let entries = entries(&[("web", "10.1.0.2", Some("fd00:1::2"))]);
+        let q = query("web.roddare", TYPE_AAAA);
+        let reply = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(answer(&q, &entries, "127.0.0.1".parse().unwrap()))
+            .unwrap();
+        assert_eq!(reply[3] & 0x0F, RCODE_NOERROR);
+        assert_eq!(u16::from_be_bytes([reply[6], reply[7]]), 1);
+        // Pointer, AAAA type, IN, TTL, 16 bytes, the address.
+        assert_eq!(reply.len(), q.len() + 28);
+        assert_eq!(&reply[q.len()..q.len() + 2], &[0xC0, 0x0C]);
+        assert_eq!(&reply[q.len() + 2..q.len() + 4], &TYPE_AAAA.to_be_bytes());
+        let expected = "fd00:1::2".parse::<Ipv6Addr>().unwrap().octets();
+        assert_eq!(&reply[reply.len() - 16..], &expected);
+    }
+
+    #[test]
+    fn any_query_returns_both_families() {
+        let entries = entries(&[("web", "10.1.0.2", Some("fd00:1::2"))]);
+        let q = query("web.roddare", TYPE_ANY);
+        let reply = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(answer(&q, &entries, "127.0.0.1".parse().unwrap()))
+            .unwrap();
+        assert_eq!(u16::from_be_bytes([reply[6], reply[7]]), 2);
+        assert_eq!(reply.len(), q.len() + 16 + 28);
     }
 
     #[test]
@@ -366,7 +434,7 @@ mod tests {
 
     #[test]
     fn tcp_answers_cluster_queries_with_the_same_reply() {
-        let entries = entries(&[("web", "10.1.0.2")]);
+        let entries = entries(&[("web", "10.1.0.2", Some("fd00:1::2"))]);
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
@@ -407,7 +475,7 @@ mod tests {
                     &q,
                     q.len(),
                     RCODE_NOERROR,
-                    Some(Ipv4Addr::new(203, 0, 113, 7)),
+                    &[AnswerRecord::A(Ipv4Addr::new(203, 0, 113, 7))],
                 );
                 stream
                     .write_all(&(reply.len() as u16).to_be_bytes())

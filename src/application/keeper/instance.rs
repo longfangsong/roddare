@@ -94,7 +94,7 @@ impl Keeper {
                 self.machine, spec.name
             )
         })?;
-        let net = network::setup_instance(&spec.name, &self.state_dir, subnet_index)?;
+        let net = network::setup_instance(&spec.name, &self.state_dir, subnet_index, self.ipv6)?;
         let netns_path = PathBuf::from("/run/netns").join(&net.netns);
 
         // Each Volume the Service mounts is a directory on this Machine, made
@@ -111,8 +111,14 @@ impl Keeper {
         }
 
         eprintln!(
-            "roddare: creating Instance '{}' on {} ({})",
-            spec.name, self.machine, net.ip
+            "roddare: creating Instance '{}' on {} ({}{})",
+            spec.name,
+            self.machine,
+            net.ip,
+            net.ipv6
+                .as_deref()
+                .map(|ip| format!(", {ip}"))
+                .unwrap_or_default()
         );
         let instance_dir = self.state_dir.join("instances").join(&spec.name);
         let log_path = crate::infra::logs::rotate_instance_log(&self.state_dir, &spec.name)?;
@@ -129,6 +135,7 @@ impl Keeper {
             // the bridge gateway is a placeholder that resolves nothing.
             dns_server: &network::gateway_for(subnet_index),
             ip: &net.ip,
+            ipv6: net.ipv6.as_deref(),
             overlay_dir: &instance_dir.join("overlay"),
             mounts: &mounts,
             cap_add: &spec.cap_add,

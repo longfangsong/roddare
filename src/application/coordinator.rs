@@ -41,7 +41,7 @@ use roddare_sdk::{
     VolumeView, parse_declarations, render_declarations,
 };
 use std::collections::{BTreeMap, HashMap};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -131,20 +131,32 @@ impl CoordinatorAppService {
     }
 
     /// Whether a request from `ip` comes from inside the cluster: a Machine's
-    /// cluster subnet (`10.<index>.0.0/24`) or an already-joined Machine's LAN
-    /// address (ADR 0008). Everything else is outside and needs an Access key.
+    /// cluster subnet (`10.<index>.0.0/24` or `fd00:<index>::/64`) or an
+    /// already-joined Machine's LAN address (ADR 0008, ADR 0013). Everything
+    /// else is outside and needs an Access key.
     pub async fn is_in_cluster_source(&self, ip: IpAddr) -> bool {
         let desired = self.desired.lock().await;
         let observed = self.observed.lock().await;
-        if let IpAddr::V4(v4) = ip {
-            let octets = v4.octets();
-            if octets[0] == 10
-                && desired
+        match ip {
+            IpAddr::V4(v4) => {
+                let octets = v4.octets();
+                if octets[0] == 10
+                    && desired
+                        .machines
+                        .values()
+                        .any(|m| m.subnet_index == Some(octets[1]))
+                {
+                    return true;
+                }
+            }
+            IpAddr::V6(v6) => {
+                if desired
                     .machines
                     .values()
-                    .any(|m| m.subnet_index == Some(octets[1]))
-            {
-                return true;
+                    .any(|m| m.subnet_index.is_some_and(|index| in_ula_subnet(v6, index)))
+                {
+                    return true;
+                }
             }
         }
         observed.has_lan_ip(&ip.to_string())
@@ -169,12 +181,21 @@ impl CoordinatorAppService {
             .and_then(|m| m.subnet_index)
     }
 
-    /// This Machine's LAN address, once its Keeper has reported it.
+    /// This Machine's IPv4 LAN address, once its Keeper has reported it.
     pub async fn own_lan_ip(&self) -> Option<String> {
         self.observed
             .lock()
             .await
             .lan_ip_of(&self.own_machine)
+            .map(str::to_string)
+    }
+
+    /// This Machine's IPv6 LAN address, once its Keeper has reported it.
+    pub async fn own_lan_ipv6(&self) -> Option<String> {
+        self.observed
+            .lock()
+            .await
+            .lan_ipv6_of(&self.own_machine)
             .map(str::to_string)
     }
 
@@ -224,15 +245,17 @@ impl CoordinatorAppService {
         name: String,
         labels: BTreeMap<String, String>,
         lan_ip: Option<String>,
+        lan_ipv6: Option<String>,
     ) -> Result<()> {
         let mut desired = self.desired.lock().await;
         desired.join_machine(name.clone(), labels);
         domain::place_unassigned_services(&mut desired);
         self.save(&desired).await?;
         drop(desired);
-        if let Some(ip) = lan_ip {
-            self.observed.lock().await.record_lan_ip(name, ip);
-        }
+        self.observed
+            .lock()
+            .await
+            .record_lan_addresses(name, lan_ip, lan_ipv6);
         Ok(())
     }
 
@@ -246,6 +269,7 @@ impl CoordinatorAppService {
         labels: BTreeMap<String, String>,
         instances: Vec<InstanceReport>,
         lan_ip: Option<String>,
+        lan_ipv6: Option<String>,
     ) -> Result<Option<HeartbeatReply>> {
         let mut desired = self.desired.lock().await;
         if !desired.merge_detected_labels(&name, labels) {
@@ -259,16 +283,18 @@ impl CoordinatorAppService {
 
         let now = SystemTime::now();
         let mut observed = self.observed.lock().await;
-        observed.record_heartbeat(name.clone(), instances, lan_ip, now);
+        observed.record_heartbeat(name.clone(), instances, lan_ip, lan_ipv6, now);
         let mut dns_entries = domain::dns_entries(&desired, &observed);
         if let Some(index) = desired
             .machines
             .get(&self.own_machine)
             .and_then(|m| m.subnet_index)
         {
+            let own_has_ipv6 = observed.lan_ipv6_of(&self.own_machine).is_some();
             dns_entries.push(DnsEntry {
                 name: COORDINATOR_NAME.to_string(),
                 ip: format!("10.{index}.0.1"),
+                ipv6: own_has_ipv6.then(|| format!("fd00:{index}::1")),
             });
             dns_entries.sort_by(|a, b| a.name.cmp(&b.name));
         }
@@ -822,6 +848,7 @@ impl CoordinatorAppService {
                 services: desired.service_names_assigned_to(name),
                 subnet_index: desired.machines[name].subnet_index,
                 lan_ip: observed.lan_ip_of(name).map(str::to_string),
+                lan_ipv6: observed.lan_ipv6_of(name).map(str::to_string),
             })
             .collect()
     }
@@ -1020,7 +1047,8 @@ async fn join(
     if req.name.trim().is_empty() {
         return Err(ApiError::bad_request("machine name must not be empty"));
     }
-    c.join(req.name, req.labels, req.lan_ip).await?;
+    c.join(req.name, req.labels, req.lan_ip, req.lan_ipv6)
+        .await?;
     Ok(StatusCode::OK)
 }
 
@@ -1032,7 +1060,7 @@ async fn handle_heartbeat(
     Json(req): Json<HeartbeatRequest>,
 ) -> Result<Json<HeartbeatResponse>, ApiError> {
     let reply = match c
-        .handle_heartbeat(name, req.labels, req.instances, req.lan_ip)
+        .handle_heartbeat(name, req.labels, req.instances, req.lan_ip, req.lan_ipv6)
         .await?
     {
         Some(r) => r,
@@ -1588,6 +1616,12 @@ async fn revoke_key(
     }
 }
 
+/// Whether `ip` is in Machine `index`'s IPv6 ULA subnet `fd00:<index>::/64`.
+fn in_ula_subnet(ip: Ipv6Addr, index: u8) -> bool {
+    let segments = ip.segments();
+    segments[0] == 0xfd00 && segments[1] == u16::from(index)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1598,13 +1632,14 @@ mod tests {
             std::env::temp_dir().join(format!("roddare-coord-test-{}.json", std::process::id()));
         let desired = DesiredState::default();
         let app = CoordinatorAppService::new(path, desired, "m1".to_string());
-        app.join("m1".to_string(), BTreeMap::new(), None)
+        app.join("m1".to_string(), BTreeMap::new(), None, None)
             .await
             .unwrap();
         app.join(
             "m2".to_string(),
             BTreeMap::new(),
             Some("192.168.139.108".to_string()),
+            Some("2001:db8::10".to_string()),
         )
         .await
         .unwrap();
@@ -1614,6 +1649,18 @@ mod tests {
             app.is_in_cluster_source("192.168.139.108".parse().unwrap())
                 .await
         );
+        // IPv6 ULA subnets and reported IPv6 LAN addresses are in-cluster too.
+        assert!(app.is_in_cluster_source("fd00:1::5".parse().unwrap()).await);
+        assert!(
+            app.is_in_cluster_source("fd00:2::10".parse().unwrap())
+                .await
+        );
+        assert!(
+            app.is_in_cluster_source("2001:db8::10".parse().unwrap())
+                .await
+        );
+        assert!(!app.is_in_cluster_source("fd00:3::5".parse().unwrap()).await);
+        assert!(!app.is_in_cluster_source("fd00::10".parse().unwrap()).await);
         assert!(!app.is_in_cluster_source("127.0.0.1".parse().unwrap()).await);
         assert!(
             !app.is_in_cluster_source("192.168.139.50".parse().unwrap())
@@ -1631,7 +1678,7 @@ mod tests {
         ));
         let desired = DesiredState::default();
         let app = Arc::new(CoordinatorAppService::new(path, desired, "m1".to_string()));
-        app.join("m1".to_string(), BTreeMap::new(), None)
+        app.join("m1".to_string(), BTreeMap::new(), None, None)
             .await
             .unwrap();
         let spec = ServiceSpec {
@@ -1707,7 +1754,7 @@ mod tests {
             DesiredState::default(),
             "m1".to_string(),
         ));
-        app.join("m1".to_string(), BTreeMap::new(), None)
+        app.join("m1".to_string(), BTreeMap::new(), None, None)
             .await
             .unwrap();
         let spec = ServiceSpec {
@@ -1776,6 +1823,7 @@ mod tests {
             "m1".to_string(),
             BTreeMap::new(),
             Some("127.0.0.1".to_string()),
+            None,
         )
         .await
         .unwrap();
@@ -1892,11 +1940,17 @@ mod tests {
         ));
         let desired = DesiredState::default();
         let app = CoordinatorAppService::new(path, desired, "m1".to_string());
-        app.join("m1".to_string(), BTreeMap::new(), None)
+        app.join("m1".to_string(), BTreeMap::new(), None, None)
             .await
             .unwrap();
         let reply = app
-            .handle_heartbeat("m1".to_string(), BTreeMap::new(), Vec::new(), None)
+            .handle_heartbeat(
+                "m1".to_string(),
+                BTreeMap::new(),
+                Vec::new(),
+                None,
+                Some("fd00::1".to_string()),
+            )
             .await
             .unwrap()
             .unwrap();
@@ -1906,6 +1960,7 @@ mod tests {
             .find(|e| e.name == COORDINATOR_NAME)
             .expect("coordinator entry");
         assert_eq!(entry.ip, "10.1.0.1");
+        assert_eq!(entry.ipv6.as_deref(), Some("fd00:1::1"));
     }
 
     #[tokio::test]
@@ -1915,7 +1970,7 @@ mod tests {
             std::process::id()
         ));
         let app = CoordinatorAppService::new(path, DesiredState::default(), "m1".to_string());
-        app.join("m1".to_string(), BTreeMap::new(), None)
+        app.join("m1".to_string(), BTreeMap::new(), None, None)
             .await
             .unwrap();
 

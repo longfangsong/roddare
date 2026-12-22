@@ -46,11 +46,12 @@ Authorization: Bearer <access-key>
 {
   "name": "m2",
   "labels": { "os": "linux", "arch": "x86_64" },
-  "lan_ip": "192.168.139.108"
+  "lan_ip": "192.168.139.108",
+  "lan_ipv6": "fd12:3456::108"
 }
 ```
 
-成功返回 `200`，无响应体。`lan_ip` 可选；记录后该 Machine 的心跳被视为集群内请求。首次加入必须带 Access key。
+成功返回 `200`，无响应体。`lan_ip`（IPv4）和 `lan_ipv6`（可选，IPv6）记录后，该 Machine 的心跳被视为集群内请求。首次加入必须带 Access key。
 
 #### `POST /api/v1/machines/{name}/heartbeat`
 
@@ -58,9 +59,10 @@ Authorization: Bearer <access-key>
 {
   "labels": { "os": "linux", "arch": "x86_64" },
   "instances": [
-    { "service": "web", "phase": "running", "restart_count": 0, "last_exit_code": null, "ip": "10.1.0.2" }
+    { "service": "web", "phase": "running", "restart_count": 0, "last_exit_code": null, "ip": "10.1.0.2", "ipv6": "fd00:1::2" }
   ],
-  "lan_ip": "192.168.139.108"
+  "lan_ip": "192.168.139.108",
+  "lan_ipv6": "fd12:3456::108"
 }
 ```
 
@@ -69,9 +71,12 @@ Authorization: Bearer <access-key>
 ```json
 {
   "services": [ /* ServiceSpec[]，分配给本 Machine 的全部 Service */ ],
-  "dns_entries": [ { "name": "web", "ip": "10.1.0.2" }, { "name": "coordinator", "ip": "10.1.0.1" } ],
+  "dns_entries": [
+    { "name": "web", "ip": "10.1.0.2", "ipv6": "fd00:1::2" },
+    { "name": "coordinator", "ip": "10.1.0.1", "ipv6": "fd00:1::1" }
+  ],
   "subnet_index": 2,
-  "peers": [ { "subnet_index": 1, "lan_ip": "192.168.139.99" } ],
+  "peers": [ { "subnet_index": 1, "lan_ip": "192.168.139.99", "lan_ipv6": "fd12:3456::99" } ],
   "volumes": ["data"]
 }
 ```
@@ -97,7 +102,8 @@ Keeper 打开的长连接双向流：请求体和响应体都是按行分隔的 
     "stale": false,
     "services": ["web"],
     "subnet_index": 1,
-    "lan_ip": "192.168.139.99"
+    "lan_ip": "192.168.139.99",
+    "lan_ipv6": "fd12:3456::99"
   }
 ]
 ```

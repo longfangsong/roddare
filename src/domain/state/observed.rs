@@ -23,9 +23,11 @@ pub struct ObservedState {
 pub(super) struct MachineObservation {
     pub(super) last_heartbeat: Option<SystemTime>,
     pub(super) instances: HashMap<String, InstanceReport>,
-    /// The Machine's LAN address as reported by its Keeper. Peers route to
-    /// this address to reach the Machine's subnet (ADR 0006).
+    /// The Machine's IPv4 LAN address as reported by its Keeper. Peers route
+    /// to this address to reach the Machine's IPv4 subnet (ADR 0006).
     pub(super) lan_ip: Option<String>,
+    /// The Machine's IPv6 LAN address, when the Machine has one (ADR 0013).
+    pub(super) lan_ipv6: Option<String>,
 }
 
 impl ObservedState {
@@ -36,6 +38,7 @@ impl ObservedState {
         machine: String,
         instances: Vec<InstanceReport>,
         lan_ip: Option<String>,
+        lan_ipv6: Option<String>,
         now: SystemTime,
     ) {
         let observation = self.machines.entry(machine).or_default();
@@ -47,27 +50,46 @@ impl ObservedState {
         if lan_ip.is_some() {
             observation.lan_ip = lan_ip;
         }
+        if lan_ipv6.is_some() {
+            observation.lan_ipv6 = lan_ipv6;
+        }
     }
 
-    /// Record a Machine's LAN address at join time, before its first heartbeat.
-    pub fn record_lan_ip(&mut self, machine: String, lan_ip: String) {
-        self.machines.entry(machine).or_default().lan_ip = Some(lan_ip);
+    /// Record a Machine's LAN addresses at join time, before its first heartbeat.
+    pub fn record_lan_addresses(
+        &mut self,
+        machine: String,
+        lan_ip: Option<String>,
+        lan_ipv6: Option<String>,
+    ) {
+        let observation = self.machines.entry(machine).or_default();
+        if lan_ip.is_some() {
+            observation.lan_ip = lan_ip;
+        }
+        if lan_ipv6.is_some() {
+            observation.lan_ipv6 = lan_ipv6;
+        }
     }
 
-    /// Whether any joined Machine has reported this LAN address.
+    /// Whether any joined Machine has reported this LAN address (either family).
     pub fn has_lan_ip(&self, ip: &str) -> bool {
         self.machines
             .values()
-            .any(|o| o.lan_ip.as_deref() == Some(ip))
+            .any(|o| o.lan_ip.as_deref() == Some(ip) || o.lan_ipv6.as_deref() == Some(ip))
     }
 
     pub fn last_heartbeat(&self, machine: &str) -> Option<SystemTime> {
         self.machines.get(machine)?.last_heartbeat
     }
 
-    /// The LAN address one Machine's Keeper last reported.
+    /// The IPv4 LAN address one Machine's Keeper last reported.
     pub fn lan_ip_of(&self, machine: &str) -> Option<&str> {
         self.machines.get(machine)?.lan_ip.as_deref()
+    }
+
+    /// The IPv6 LAN address one Machine's Keeper last reported.
+    pub fn lan_ipv6_of(&self, machine: &str) -> Option<&str> {
+        self.machines.get(machine)?.lan_ipv6.as_deref()
     }
 
     /// The Instances one Machine's Keeper has reported, by Service name.

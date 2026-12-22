@@ -63,26 +63,34 @@ pub struct MachineRecord {
     pub subnet_index: Option<u8>,
 }
 
-/// One DNS entry: a Service name mapped to the address its Instance listens on.
+/// One DNS entry: a Service name mapped to the addresses its Instance listens
+/// on. Dual-stack: every Instance has an IPv4 bridge address, and a dual-stack
+/// Machine's Instance also has an IPv6 one (ADR 0013).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DnsEntry {
     /// The Service name (without the `.roddare` suffix).
     pub name: String,
-    /// The Instance's bridge IP as a dotted-quad string. Cluster-unique because
-    /// each Machine owns a disjoint /24 (ADR 0006), so this address routes from
-    /// any other Machine in the cluster.
+    /// The Instance's IPv4 bridge address as a dotted-quad string.
     pub ip: String,
+    /// The Instance's IPv6 bridge address, absent on an IPv4-only Machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipv6: Option<String>,
 }
 
-/// Another Machine a Keeper must be able to route to: which subnet, and the LAN
-/// address that subnet is reached through. Crosses the heartbeat boundary, so it
-/// serialises.
+/// Another Machine a Keeper must be able to route to: which subnets, and the LAN
+/// addresses those subnets are reached through. Crosses the heartbeat boundary,
+/// so it serialises.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoutingPeer {
-    /// The peer's subnet index; its Instances live on `10.<index>.0/24`.
+    /// The peer's subnet index; its Instances live on `10.<index>.0/24` and
+    /// `fd00:<index>::/64` (ADR 0006, ADR 0013).
     pub subnet_index: u8,
-    /// The peer's LAN address, the next hop for that subnet.
+    /// The peer's IPv4 LAN address, the next hop for its IPv4 subnet.
     pub lan_ip: String,
+    /// The peer's IPv6 LAN address, the next hop for its IPv6 subnet; absent
+    /// on an IPv4-only peer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lan_ipv6: Option<String>,
 }
 
 /// What an Instance is doing right now, as seen by its Keeper.
@@ -104,9 +112,12 @@ pub struct InstanceReport {
     pub restart_count: u32,
     #[serde(default)]
     pub last_exit_code: Option<i64>,
-    /// The Instance's bridge IP, reported once its network is wired up. This is
-    /// what DNS entries are built from (ADR 0006); `None` while the Instance is
-    /// still pulling or has no namespace yet.
+    /// The Instance's IPv4 bridge address, reported once its network is wired
+    /// up. This is what DNS entries are built from (ADR 0006); `None` while the
+    /// Instance is still pulling or has no namespace yet.
     #[serde(default)]
     pub ip: Option<String>,
+    /// The Instance's IPv6 bridge address; absent on an IPv4-only Machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipv6: Option<String>,
 }

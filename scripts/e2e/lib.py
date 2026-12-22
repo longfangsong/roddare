@@ -227,13 +227,16 @@ def start_process(cmd: List[str], log_name: str) -> subprocess.Popen:
 
 
 def instance_ip(service: str) -> str:
-    """The bridge address allocated to one running Service's Instance, or ""."""
+    """The IPv4 bridge address allocated to one running Service's Instance, or ""."""
     path = STATE_DIR / "network-allocations.json"
     try:
         data = json.loads(path.read_text())
     except (OSError, ValueError):
         return ""
-    return data.get(service) or ""
+    entry = data.get(service)
+    if isinstance(entry, dict):
+        return entry.get("ip") or ""
+    return entry or ""
 
 
 def volume_dir(name: str) -> Path:
