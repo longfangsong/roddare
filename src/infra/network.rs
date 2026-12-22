@@ -142,35 +142,54 @@ pub fn instance_ipv6(service: &str, state_dir: &Path) -> Option<String> {
 /// masqueraded depends on which peers exist, so [`ensure_nat`] owns that and the
 /// Keeper calls both.
 pub fn ensure_bridge(subnet_index: u8, ipv6: bool) -> Result<()> {
-    let gateway_ipv4 = gateway_ipv4_for(subnet_index);
-    let gateway_ipv6 = gateway_ipv6_for(subnet_index);
+    ensure_bridge_with_local_subnets(subnet_index, &[], ipv6)
+}
+
+/// Like [`ensure_bridge`], but also keeps the bridge gateways of other local
+/// subnets. Two Keepers on one host share the host's network namespace and
+/// bridge, so each must keep the other's gateway rather than flushing it away.
+pub fn ensure_bridge_with_local_subnets(
+    subnet_index: u8,
+    local_subnets: &[u8],
+    ipv6: bool,
+) -> Result<()> {
+    let indices = local_indices(subnet_index, local_subnets);
     if !device_exists(BRIDGE_NAME)? {
         run_ip(&["link", "add", BRIDGE_NAME, "type", "bridge"])?;
-        run_ip(&[
-            "addr",
-            "add",
-            &format!("{gateway_ipv4}/24"),
-            "dev",
-            BRIDGE_NAME,
-        ])?;
-        if ipv6 {
+        for &index in &indices {
             run_ip(&[
-                "-6",
                 "addr",
                 "add",
-                &format!("{gateway_ipv6}/64"),
+                &format!("{}/24", gateway_ipv4_for(index)),
                 "dev",
                 BRIDGE_NAME,
             ])?;
+            if ipv6 {
+                run_ip(&[
+                    "-6",
+                    "addr",
+                    "add",
+                    &format!("{}/64", gateway_ipv6_for(index)),
+                    "dev",
+                    BRIDGE_NAME,
+                ])?;
+            }
         }
     } else {
+        let gateway_ipv4 = gateway_ipv4_for(subnet_index);
         if !bridge_has_address(BRIDGE_NAME, &gateway_ipv4)? {
             // The bridge exists but on another subnet: this happens when a Machine
             // is re-indexed after its state was rebuilt. Flush rather than fail —
             // Instance addresses are re-derived from the allocation file anyway.
-            let _ = Command::new("ip")
-                .args(["addr", "flush", "dev", BRIDGE_NAME])
-                .status();
+            // Keep the address if it belongs to another local subnet on this host.
+            let keep_v4 = local_subnets.iter().any(|&index| {
+                bridge_has_address(BRIDGE_NAME, &gateway_ipv4_for(index)).unwrap_or(false)
+            });
+            if !keep_v4 {
+                let _ = Command::new("ip")
+                    .args(["addr", "flush", "dev", BRIDGE_NAME])
+                    .status();
+            }
             run_ip(&[
                 "addr",
                 "add",
@@ -179,11 +198,23 @@ pub fn ensure_bridge(subnet_index: u8, ipv6: bool) -> Result<()> {
                 BRIDGE_NAME,
             ])?;
         }
+        for &index in local_subnets {
+            let gateway = gateway_ipv4_for(index);
+            if !bridge_has_address(BRIDGE_NAME, &gateway)? {
+                run_ip(&["addr", "add", &format!("{gateway}/24"), "dev", BRIDGE_NAME])?;
+            }
+        }
         if ipv6 {
+            let gateway_ipv6 = gateway_ipv6_for(subnet_index);
             if !bridge_has_address(BRIDGE_NAME, &gateway_ipv6)? {
-                let _ = Command::new("ip")
-                    .args(["-6", "addr", "flush", "dev", BRIDGE_NAME, "scope", "global"])
-                    .status();
+                let keep_v6 = local_subnets.iter().any(|&index| {
+                    bridge_has_address(BRIDGE_NAME, &gateway_ipv6_for(index)).unwrap_or(false)
+                });
+                if !keep_v6 {
+                    let _ = Command::new("ip")
+                        .args(["-6", "addr", "flush", "dev", BRIDGE_NAME, "scope", "global"])
+                        .status();
+                }
                 run_ip(&[
                     "-6",
                     "addr",
@@ -192,6 +223,19 @@ pub fn ensure_bridge(subnet_index: u8, ipv6: bool) -> Result<()> {
                     "dev",
                     BRIDGE_NAME,
                 ])?;
+            }
+            for &index in local_subnets {
+                let gateway = gateway_ipv6_for(index);
+                if !bridge_has_address(BRIDGE_NAME, &gateway)? {
+                    run_ip(&[
+                        "-6",
+                        "addr",
+                        "add",
+                        &format!("{gateway}/64"),
+                        "dev",
+                        BRIDGE_NAME,
+                    ])?;
+                }
             }
         } else {
             // A degraded IPv4-only Machine must not keep a stale IPv6 gateway
@@ -249,47 +293,94 @@ pub fn ensure_nat(subnet_index: u8, peers: &[RoutingPeer], ipv6: bool) -> Result
     replace_chains(&[(CHAIN_POSTROUTING, nat_rules(subnet_index, peers, ipv6))])
 }
 
+/// Like [`ensure_nat`], but also masquerades the subnets of other local
+/// Machines sharing this host's network namespace.
+pub fn ensure_nat_with_local_subnets(
+    subnet_index: u8,
+    local_subnets: &[u8],
+    peers: &[RoutingPeer],
+    ipv6: bool,
+) -> Result<()> {
+    replace_chains(&[(
+        CHAIN_POSTROUTING,
+        nat_rules_with_local_subnets(subnet_index, local_subnets, peers, ipv6),
+    )])
+}
+
 /// The `postrouting` rules for one Machine: loopback-source masquerade plus the
 /// Instance subnet's outbound masquerade with peer subnets excluded. IPv6 gets
 /// the symmetric NAT66 rules when the Machine is dual-stack.
 fn nat_rules(subnet_index: u8, peers: &[RoutingPeer], ipv6: bool) -> Vec<String> {
-    let own_cidr_ipv4 = subnet_cidr_ipv4(subnet_index);
-    let peer_cidrs_ipv4: Vec<String> = peers
-        .iter()
-        .filter(|peer| peer.subnet_index != subnet_index)
-        .map(|peer| subnet_cidr_ipv4(peer.subnet_index))
-        .collect();
+    nat_rules_with_local_subnets(subnet_index, &[], peers, ipv6)
+}
+
+fn nat_rules_with_local_subnets(
+    subnet_index: u8,
+    local_subnets: &[u8],
+    peers: &[RoutingPeer],
+    ipv6: bool,
+) -> Vec<String> {
+    let locals = local_indices(subnet_index, local_subnets);
+    // Every cluster subnet is excluded from every local subnet's masquerade:
+    // traffic between Machines stays cluster-unique and goes over the LAN/bridge
+    // as-is. For the normal single-Machine-per-host case this is just the peers.
+    let mut all_subnets: Vec<u8> = peers.iter().map(|peer| peer.subnet_index).collect();
+    for &index in &locals {
+        if !all_subnets.contains(&index) {
+            all_subnets.push(index);
+        }
+    }
 
     let mut rules = vec!["ip saddr 127.0.0.0/8 ip daddr != 127.0.0.0/8 masquerade".to_string()];
-    // Traffic for a peer's subnet goes over the LAN as-is: it is already
-    // cluster-unique and masquerading it would hide the sender from the peer.
-    let not_peer_ipv4 = if peer_cidrs_ipv4.is_empty() {
-        String::new()
-    } else {
-        format!("ip daddr != {{ {} }} ", peer_cidrs_ipv4.join(", "))
-    };
-    rules.push(format!(
-        "ip saddr {own_cidr_ipv4} {not_peer_ipv4}masquerade"
-    ));
-
-    if ipv6 {
-        let own_cidr_ipv6 = subnet_cidr_ipv6(subnet_index);
-        let peer_cidrs_ipv6: Vec<String> = peers
+    for &index in &locals {
+        let cidrs: Vec<String> = all_subnets
             .iter()
-            .filter(|peer| peer.subnet_index != subnet_index)
-            .map(|peer| subnet_cidr_ipv6(peer.subnet_index))
+            .filter(|&&other| other != index)
+            .map(|&other| subnet_cidr_ipv4(other))
             .collect();
-        rules.push("ip6 saddr ::1 ip6 daddr != ::1 masquerade".to_string());
-        let not_peer_ipv6 = if peer_cidrs_ipv6.is_empty() {
+        let not_peer = if cidrs.is_empty() {
             String::new()
         } else {
-            format!("ip6 daddr != {{ {} }} ", peer_cidrs_ipv6.join(", "))
+            format!("ip daddr != {{ {} }} ", cidrs.join(", "))
         };
         rules.push(format!(
-            "ip6 saddr {own_cidr_ipv6} {not_peer_ipv6}masquerade"
+            "ip saddr {} {not_peer}masquerade",
+            subnet_cidr_ipv4(index)
         ));
     }
+
+    if ipv6 {
+        rules.push("ip6 saddr ::1 ip6 daddr != ::1 masquerade".to_string());
+        for &index in &locals {
+            let cidrs: Vec<String> = all_subnets
+                .iter()
+                .filter(|&&other| other != index)
+                .map(|&other| subnet_cidr_ipv6(other))
+                .collect();
+            let not_peer = if cidrs.is_empty() {
+                String::new()
+            } else {
+                format!("ip6 daddr != {{ {} }} ", cidrs.join(", "))
+            };
+            rules.push(format!(
+                "ip6 saddr {} {not_peer}masquerade",
+                subnet_cidr_ipv6(index)
+            ));
+        }
+    }
     rules
+}
+
+/// The distinct subnet indices made of this Machine's own index and any other
+/// local subnets (Keepers sharing this host).
+fn local_indices(subnet_index: u8, local_subnets: &[u8]) -> Vec<u8> {
+    let mut indices = vec![subnet_index];
+    for &index in local_subnets {
+        if !indices.contains(&index) {
+            indices.push(index);
+        }
+    }
+    indices
 }
 
 /// Route one peer Machine's subnet through its LAN address, replacing any stale
@@ -334,18 +425,43 @@ pub fn ensure_dns_reachable(subnet_index: u8, ipv6: bool) -> Result<()> {
     replace_chains(&[(CHAIN_INPUT, dns_reachability_rules(subnet_index, ipv6))])
 }
 
+/// Like [`ensure_dns_reachable`], but also allows the subnets of other local
+/// Machines sharing this host's network namespace.
+pub fn ensure_dns_reachable_with_local_subnets(
+    subnet_index: u8,
+    local_subnets: &[u8],
+    ipv6: bool,
+) -> Result<()> {
+    replace_chains(&[(
+        CHAIN_INPUT,
+        dns_reachability_rules_with_local_subnets(subnet_index, local_subnets, ipv6),
+    )])
+}
+
 /// The `input` rules allowing Instances to query the DNS responder on their
 /// bridge gateways.
 fn dns_reachability_rules(subnet_index: u8, ipv6: bool) -> Vec<String> {
-    let cidr_ipv4 = subnet_cidr_ipv4(subnet_index);
-    let mut rules = vec![
-        format!("ip saddr {cidr_ipv4} udp dport 53 accept"),
-        format!("ip saddr {cidr_ipv4} tcp dport 53 accept"),
-    ];
+    dns_reachability_rules_with_local_subnets(subnet_index, &[], ipv6)
+}
+
+fn dns_reachability_rules_with_local_subnets(
+    subnet_index: u8,
+    local_subnets: &[u8],
+    ipv6: bool,
+) -> Vec<String> {
+    let locals = local_indices(subnet_index, local_subnets);
+    let mut rules = Vec::new();
+    for &index in &locals {
+        let cidr_ipv4 = subnet_cidr_ipv4(index);
+        rules.push(format!("ip saddr {cidr_ipv4} udp dport 53 accept"));
+        rules.push(format!("ip saddr {cidr_ipv4} tcp dport 53 accept"));
+    }
     if ipv6 {
-        let cidr_ipv6 = subnet_cidr_ipv6(subnet_index);
-        rules.push(format!("ip6 saddr {cidr_ipv6} udp dport 53 accept"));
-        rules.push(format!("ip6 saddr {cidr_ipv6} tcp dport 53 accept"));
+        for &index in &locals {
+            let cidr_ipv6 = subnet_cidr_ipv6(index);
+            rules.push(format!("ip6 saddr {cidr_ipv6} udp dport 53 accept"));
+            rules.push(format!("ip6 saddr {cidr_ipv6} tcp dport 53 accept"));
+        }
     }
     rules
 }
@@ -1027,6 +1143,24 @@ mod tests {
     }
 
     #[test]
+    fn nat_rules_masquerade_every_local_subnet_and_exclude_cluster_subnets() {
+        let peer = RoutingPeer {
+            subnet_index: 2,
+            lan_ipv4: "192.168.1.11".into(),
+            lan_ipv6: Some("fe00::11".into()),
+        };
+        let rules = nat_rules_with_local_subnets(1, &[2], std::slice::from_ref(&peer), false);
+        assert_eq!(
+            rules,
+            vec![
+                "ip saddr 127.0.0.0/8 ip daddr != 127.0.0.0/8 masquerade",
+                "ip saddr 10.1.0.0/24 ip daddr != { 10.2.0.0/24 } masquerade",
+                "ip saddr 10.2.0.0/24 ip daddr != { 10.1.0.0/24 } masquerade",
+            ]
+        );
+    }
+
+    #[test]
     fn dns_reachability_rules_cover_both_families_when_dual_stack() {
         let dual = dns_reachability_rules(3, true);
         assert_eq!(
@@ -1039,6 +1173,16 @@ mod tests {
             ]
         );
         assert_eq!(dns_reachability_rules(3, false).len(), 2);
+        let shared = dns_reachability_rules_with_local_subnets(1, &[2], false);
+        assert_eq!(
+            shared,
+            vec![
+                "ip saddr 10.1.0.0/24 udp dport 53 accept",
+                "ip saddr 10.1.0.0/24 tcp dport 53 accept",
+                "ip saddr 10.2.0.0/24 udp dport 53 accept",
+                "ip saddr 10.2.0.0/24 tcp dport 53 accept",
+            ]
+        );
     }
 
     #[test]

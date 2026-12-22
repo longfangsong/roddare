@@ -15,6 +15,9 @@ use std::time::Instant;
 pub(super) struct Keeper {
     pub(super) machine: String,
     pub(super) state_dir: PathBuf,
+    /// This Machine's reported IPv4 LAN address, used to recognise peers on the
+    /// same host (the two-Machine e2e cluster).
+    pub(super) lan_ipv4: String,
     /// Whether this Machine has an IPv6 LAN address (ADR 0013). An IPv4-only
     /// Machine degrades cleanly: no IPv6 bridge address, routes, ports or AAAA.
     pub(super) ipv6: bool,

@@ -215,6 +215,7 @@ pub async fn run(cfg: Config) -> Result<()> {
     let keeper = Keeper {
         machine: cfg.machine.clone(),
         state_dir: cfg.state_dir.clone(),
+        lan_ipv4: lan_ipv4.clone(),
         ipv6: lan_ipv6.is_some(),
     };
     // The bridge cannot come up before the first heartbeat: the Coordinator is
