@@ -469,8 +469,10 @@ fn service_status_follows_desired_and_observed() {
             phase: InstancePhase::Running,
             restart_count: 2,
             last_exit_code: None,
-            ip: None,
+            ipv4: None,
+            ipv6: None,
         }],
+        None,
         None,
         SystemTime::now(),
     );
@@ -496,13 +498,13 @@ fn machine_stale_follows_the_heartbeat_age() {
     // Never heard from: stale.
     assert!(observed.machine_is_stale("m1", now));
 
-    observed.record_heartbeat("m1".into(), vec![], None, now);
+    observed.record_heartbeat("m1".into(), vec![], None, None, now);
     assert!(!observed.machine_is_stale("m1", now));
     assert_eq!(observed.heartbeat_age_secs("m1", now), Some(0));
 
     // Older than the threshold: stale.
     let old = now - Duration::from_secs(11);
-    observed.record_heartbeat("m1".into(), vec![], None, old);
+    observed.record_heartbeat("m1".into(), vec![], None, None, old);
     assert!(observed.machine_is_stale("m1", now));
     assert_eq!(observed.heartbeat_age_secs("m1", now), Some(11));
 }
@@ -527,9 +529,11 @@ fn dns_entries_use_the_instance_bridge_ip_not_the_machine_lan_ip() {
             phase: InstancePhase::Running,
             restart_count: 0,
             last_exit_code: None,
-            ip: Some("10.1.0.2".into()),
+            ipv4: Some("10.1.0.2".into()),
+            ipv6: Some("fd00:1::2".into()),
         }],
         Some("192.168.1.10".into()),
+        Some("fd00::10".into()),
         now,
     );
     // m2's instance is not running yet.
@@ -540,9 +544,11 @@ fn dns_entries_use_the_instance_bridge_ip_not_the_machine_lan_ip() {
             phase: InstancePhase::Pulling,
             restart_count: 0,
             last_exit_code: None,
-            ip: Some("10.2.0.2".into()),
+            ipv4: Some("10.2.0.2".into()),
+            ipv6: Some("fd00:2::2".into()),
         }],
         Some("192.168.1.11".into()),
+        Some("fd00::11".into()),
         now,
     );
 
@@ -550,7 +556,8 @@ fn dns_entries_use_the_instance_bridge_ip_not_the_machine_lan_ip() {
     // Only api is running; web is still pulling.
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].name, "api");
-    assert_eq!(entries[0].ip, "10.1.0.2");
+    assert_eq!(entries[0].ipv4, "10.1.0.2");
+    assert_eq!(entries[0].ipv6.as_deref(), Some("fd00:1::2"));
 
     // Now m2's instance starts running.
     observed.record_heartbeat(
@@ -560,18 +567,22 @@ fn dns_entries_use_the_instance_bridge_ip_not_the_machine_lan_ip() {
             phase: InstancePhase::Running,
             restart_count: 0,
             last_exit_code: None,
-            ip: Some("10.2.0.2".into()),
+            ipv4: Some("10.2.0.2".into()),
+            ipv6: Some("fd00:2::2".into()),
         }],
         Some("192.168.1.11".into()),
+        Some("fd00::11".into()),
         now,
     );
     let entries = dns_entries(&state, &observed);
     assert_eq!(entries.len(), 2);
     // Sorted by name.
     assert_eq!(entries[0].name, "api");
-    assert_eq!(entries[0].ip, "10.1.0.2");
+    assert_eq!(entries[0].ipv4, "10.1.0.2");
+    assert_eq!(entries[0].ipv6.as_deref(), Some("fd00:1::2"));
     assert_eq!(entries[1].name, "web");
-    assert_eq!(entries[1].ip, "10.2.0.2");
+    assert_eq!(entries[1].ipv4, "10.2.0.2");
+    assert_eq!(entries[1].ipv6.as_deref(), Some("fd00:2::2"));
 }
 
 #[test]
@@ -590,9 +601,11 @@ fn dns_entries_skip_running_instances_with_no_bridge_ip_yet() {
             phase: InstancePhase::Running,
             restart_count: 0,
             last_exit_code: None,
-            ip: None,
+            ipv4: None,
+            ipv6: None,
         }],
         Some("192.168.1.10".into()),
+        None,
         SystemTime::now(),
     );
     assert!(dns_entries(&state, &observed).is_empty());
@@ -628,15 +641,28 @@ fn routing_peers_list_every_other_machine_that_has_reported_an_ip() {
     let mut observed = ObservedState::default();
     let now = SystemTime::now();
     // m3 has joined but not heartbeated: no LAN IP, so nobody can route to it.
-    observed.record_heartbeat("m1".into(), vec![], Some("192.168.1.10".into()), now);
-    observed.record_heartbeat("m2".into(), vec![], Some("192.168.1.11".into()), now);
+    observed.record_heartbeat(
+        "m1".into(),
+        vec![],
+        Some("192.168.1.10".into()),
+        Some("fd00::10".into()),
+        now,
+    );
+    observed.record_heartbeat(
+        "m2".into(),
+        vec![],
+        Some("192.168.1.11".into()),
+        Some("fd00::11".into()),
+        now,
+    );
 
     // From m1's point of view: m2 is a peer, m3 is not yet reachable.
     assert_eq!(
         routing_peers(&desired, &observed, "m1"),
         vec![RoutingPeer {
             subnet_index: 2,
-            lan_ip: "192.168.1.11".into(),
+            lan_ipv4: "192.168.1.11".into(),
+            lan_ipv6: Some("fd00::11".into()),
         }]
     );
     // Sorted by subnet index regardless of join order.
@@ -645,11 +671,13 @@ fn routing_peers_list_every_other_machine_that_has_reported_an_ip() {
         vec![
             RoutingPeer {
                 subnet_index: 1,
-                lan_ip: "192.168.1.10".into(),
+                lan_ipv4: "192.168.1.10".into(),
+                lan_ipv6: Some("fd00::10".into()),
             },
             RoutingPeer {
                 subnet_index: 2,
-                lan_ip: "192.168.1.11".into(),
+                lan_ipv4: "192.168.1.11".into(),
+                lan_ipv6: Some("fd00::11".into()),
             },
         ]
     );

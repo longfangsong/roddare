@@ -167,7 +167,8 @@ pub fn routing_peers(
             }
             Some(RoutingPeer {
                 subnet_index: m.subnet_index?,
-                lan_ip: observed.lan_ip_of(&m.name)?.to_string(),
+                lan_ipv4: observed.lan_ipv4_of(&m.name)?.to_string(),
+                lan_ipv6: observed.lan_ipv6_of(&m.name).map(str::to_string),
             })
         })
         .collect();
@@ -196,7 +197,8 @@ pub fn dns_entries(desired: &DesiredState, observed: &ObservedState) -> Vec<DnsE
             }
             Some(DnsEntry {
                 name: svc.spec.name.clone(),
-                ip: report.ip.clone()?,
+                ipv4: report.ipv4.clone()?,
+                ipv6: report.ipv6.clone(),
             })
         })
         .collect();

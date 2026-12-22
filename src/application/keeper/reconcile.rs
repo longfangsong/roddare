@@ -5,7 +5,7 @@
 use super::SharedKeeperState;
 use crate::domain::reconcile::{self, Decision};
 use crate::domain::restart::{RestartAction, RestartTracker};
-use crate::domain::{InstancePhase, InstanceReport, MachinePort, ServiceSpec};
+use crate::domain::{InstancePhase, InstanceReport, ServiceSpec};
 use crate::infra::{container, network};
 use anyhow::{Context, Result};
 use std::collections::{BTreeMap, HashMap};
@@ -15,6 +15,9 @@ use std::time::Instant;
 pub(super) struct Keeper {
     pub(super) machine: String,
     pub(super) state_dir: PathBuf,
+    /// Whether this Machine has an IPv6 LAN address (ADR 0013). An IPv4-only
+    /// Machine degrades cleanly: no IPv6 bridge address, routes, ports or AAAA.
+    pub(super) ipv6: bool,
 }
 
 impl Keeper {
@@ -24,7 +27,7 @@ impl Keeper {
         &self,
         shared: &SharedKeeperState,
         trackers: &mut HashMap<String, RestartTracker>,
-        applied_ports: &mut Option<BTreeMap<String, (String, Vec<MachinePort>)>>,
+        applied_ports: &mut Option<BTreeMap<String, network::PortForward>>,
     ) -> Result<()> {
         let assigned = shared.lock().await.assigned.clone();
 
@@ -150,14 +153,17 @@ impl Keeper {
     fn apply_machine_ports(
         &self,
         assigned: &[ServiceSpec],
-        applied: &mut Option<BTreeMap<String, (String, Vec<MachinePort>)>>,
+        applied: &mut Option<BTreeMap<String, network::PortForward>>,
     ) -> Result<()> {
-        let desired: BTreeMap<String, (String, Vec<MachinePort>)> = assigned
+        let desired: BTreeMap<String, network::PortForward> = assigned
             .iter()
             .filter(|spec| !spec.ports.is_empty())
             .filter_map(|spec| {
-                let ip = network::instance_ip(&spec.name, &self.state_dir)?;
-                Some((spec.name.clone(), (ip, spec.ports.clone())))
+                let allocation = network::instance_addresses(&spec.name, &self.state_dir)?;
+                Some((
+                    spec.name.clone(),
+                    (allocation.ipv4, allocation.ipv6, spec.ports.clone()),
+                ))
             })
             .collect();
         if applied.as_ref() == Some(&desired) {
@@ -167,7 +173,7 @@ impl Keeper {
         // closed in the same commit that opens the new one.
         network::apply_machine_ports(&desired)
             .with_context(|| format!("forwarding the Machine ports on {}", self.machine))?;
-        let count: usize = desired.values().map(|(_, ports)| ports.len()).sum();
+        let count: usize = desired.values().map(|(_, _, ports)| ports.len()).sum();
         if count > 0 {
             eprintln!(
                 "roddare: {} Machine port(s) forwarded on {}",
@@ -290,7 +296,11 @@ impl Keeper {
         restart_count: u32,
         last_exit_code: Option<i64>,
     ) {
-        let ip = network::instance_ip(service, &self.state_dir);
+        let allocation = network::instance_addresses(service, &self.state_dir);
+        let (ipv4, ipv6) = match allocation {
+            Some(a) => (Some(a.ipv4), a.ipv6),
+            None => (None, None),
+        };
         let mut s = shared.lock().await;
         // The last exit code stays visible while the restarted Instance runs,
         // so `service show` can still explain why it restarted.
@@ -303,7 +313,8 @@ impl Keeper {
                 phase,
                 restart_count,
                 last_exit_code,
-                ip,
+                ipv4,
+                ipv6,
             },
         );
     }

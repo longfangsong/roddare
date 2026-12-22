@@ -81,7 +81,7 @@ A key-value fact about a **Machine** that **Placement constraints** can select o
 _Avoid_: Tag, attribute
 
 **LAN address**:
-A **Machine**'s address on the operator's network, as reported by its **Keeper**; peers route to a **Machine**'s subnet through it. Distinct from the **Machine**'s bridge address and from its **Instances**' bridge IPs.
+A **Machine**'s address on the operator's network, as reported by its **Keeper**. A **Machine** has an IPv4 LAN address and an IPv6 LAN address, either absent when the network does not give it; peers route to a **Machine**'s IPv4 and IPv6 subnets through the matching one. Neither is ever a loopback or link-local address. Distinct from the **Machine**'s bridge address and from its **Instances**' bridge IPs.
 _Avoid_: Host IP, node IP, external IP
 
 **Drain**:

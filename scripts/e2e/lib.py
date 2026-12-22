@@ -226,14 +226,17 @@ def start_process(cmd: List[str], log_name: str) -> subprocess.Popen:
     return proc
 
 
-def instance_ip(service: str) -> str:
-    """The bridge address allocated to one running Service's Instance, or ""."""
+def instance_ipv4(service: str) -> str:
+    """The IPv4 bridge address allocated to one running Service's Instance, or ""."""
     path = STATE_DIR / "network-allocations.json"
     try:
         data = json.loads(path.read_text())
     except (OSError, ValueError):
         return ""
-    return data.get(service) or ""
+    entry = data.get(service)
+    if isinstance(entry, dict):
+        return entry.get("ipv4") or ""
+    return entry or ""
 
 
 def volume_dir(name: str) -> Path:
@@ -251,7 +254,7 @@ def add_hosts(entries: Dict[str, str]) -> Callable[[], None]:
     """
     path = Path("/etc/hosts")
     original = path.read_text()
-    lines = [f"{ip} {name}" for name, ip in entries.items()]
+    lines = [f"{ipv4} {name}" for name, ipv4 in entries.items()]
     path.write_text(original.rstrip() + "\n# roddare e2e gateway\n" + "\n".join(lines) + "\n")
 
     def restore() -> None:

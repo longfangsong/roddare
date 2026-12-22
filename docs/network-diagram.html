@@ -58,7 +58,7 @@
 <body>
 
 <h1>roddare 网络方案</h1>
-<p class="sub">每台 Machine 一个 /24 子网 + bridge + netns，Keeper 进程内 DNS 应答器；路由与 NAT 例外经心跳下发（ADR 0005 · ADR 0006）<br>Machine 端口：Service 声明的端口开在它所在的 Machine 上，DNAT 进 Instance（PRD 0002 · ADR 0007）<br>管理 API：内部固定监听所在 Machine 的 bridge gateway <span class="mono">:7777</span>（保留名 <span class="mono">coordinator.roddare</span>）；外部走 <span class="mono">--listen</span>，默认需 Access key，TLS 可选（PRD 0003 · ADR 0008）</p>
+<p class="sub">双栈（ADR 0013）：每台 Machine 一个 IPv4 /24 + 一个 IPv6 ULA /64 子网 + bridge + netns，Keeper 进程内 DNS 应答器回答 A + AAAA；两族路由、NAT66 与 NAT 例外经心跳下发（ADR 0005 · ADR 0006）<br>Machine 端口：Service 声明的端口开在它所在的 Machine 上，IPv4/IPv6 都 DNAT 进 Instance（PRD 0002 · ADR 0007）<br>管理 API：内部固定监听所在 Machine 的两族 bridge gateway <span class="mono">:7777</span>（保留名 <span class="mono">coordinator.roddare</span>）；外部走 <span class="mono">--listen</span>（默认 <span class="mono">127.0.0.1:7777</span>，<span class="mono">--listen [::]:7777</span> 双栈），默认需 Access key，TLS 可选（PRD 0003 · ADR 0008）</p>
 
 <svg viewBox="0 0 1440 752" role="img" aria-label="roddare 网络示意图">
   <defs>
@@ -75,43 +75,43 @@
 
   <!-- ================= LAN band ================= -->
   <rect x="30" y="24" width="1380" height="58" rx="10" fill="#f1f5f9" stroke="#cbd5e1"/>
-  <text x="52" y="47" font-size="15" font-weight="700" fill="#0f172a">LAN 192.168.139.0/24</text>
+  <text x="52" y="47" font-size="15" font-weight="700" fill="#0f172a">LAN 192.168.139.0/24 · IPv6 fd12:3456::/64</text>
   <text x="52" y="68" font-size="11.5" fill="#475569">
-    <tspan class="mono">default via 192.168.139.1</tspan>（出网走 MASQUERADE）· 上游 DNS <tspan class="mono">0.250.250.200</tspan>（读自宿主机 /etc/resolv.conf）· 两台 Machine 在同一网段
+    <tspan class="mono">default via 192.168.139.1</tspan>（出网走 MASQUERADE / NAT66）· 上游 DNS <tspan class="mono">0.250.250.200</tspan>（读自宿主机 /etc/resolv.conf）· 两台 Machine 在同一 LAN，LAN IPv6 地址由操作员提供且保持稳定
   </text>
 
   <!-- LAN links -->
   <line x1="300" y1="82" x2="300" y2="110" stroke="#475569" stroke-width="2" marker-end="url(#ah)"/>
-  <text x="308" y="101" font-size="11" fill="#475569" class="mono">eth0 192.168.139.99</text>
+  <text x="308" y="101" font-size="10.5" fill="#475569" class="mono">eth0 192.168.139.99 · fd12:3456::99</text>
   <line x1="1110" y1="82" x2="1110" y2="110" stroke="#475569" stroke-width="2" marker-end="url(#ah)"/>
-  <text x="1118" y="101" font-size="11" fill="#475569" class="mono">eth0 192.168.139.108</text>
+  <text x="1118" y="101" font-size="10.5" fill="#475569" class="mono">eth0 192.168.139.108 · fd12:3456::108</text>
 
   <!-- ================= Machine m1 ================= -->
   <rect x="30" y="110" width="570" height="620" rx="14" fill="#ffffff" stroke="#94a3b8" stroke-width="1.5"/>
-  <text x="50" y="140" font-size="16" font-weight="700">Machine m1 · <tspan class="mono" font-size="14" font-weight="600">192.168.139.99</tspan></text>
-  <text x="50" y="162" font-size="12" fill="#0f766e" class="mono">subnet_index = 1 → 10.1.0.0/24</text>
+  <text x="50" y="140" font-size="16" font-weight="700">Machine m1 · <tspan class="mono" font-size="13" font-weight="600">192.168.139.99 · fd12:3456::99</tspan></text>
+  <text x="50" y="162" font-size="12" fill="#0f766e" class="mono">subnet_index = 1 → 10.1.0.0/24 · fd00:1::/64</text>
 
   <!-- Coordinator -->
   <rect x="50" y="180" width="530" height="86" rx="10" fill="#f0f9ff" stroke="#7dd3fc" stroke-width="1.5"/>
-  <text x="66" y="203" font-size="14" font-weight="700" fill="#0369a1">Coordinator · 外部 <tspan class="mono" font-size="12">--listen :7777</tspan> · 内部 <tspan class="mono" font-size="12">10.1.0.1:7777</tspan></text>
+  <text x="66" y="203" font-size="13.5" font-weight="700" fill="#0369a1">Coordinator · 外部 <tspan class="mono" font-size="11.5">--listen :7777</tspan> · 内部 <tspan class="mono" font-size="11.5">10.1.0.1:7777 / [fd00:1::1]:7777</tspan></text>
   <text x="66" y="224" font-size="11.5" fill="#334155">desired-state.json（期望状态，原子写）· placement</text>
-  <text x="66" y="243" font-size="11.5" fill="#334155">心跳应答：<tspan class="mono" font-size="11">services · dns_entries（含 coordinator）· subnet_index · peers</tspan></text>
+  <text x="66" y="243" font-size="11.5" fill="#334155">心跳应答：<tspan class="mono" font-size="11">services · dns_entries（A+AAAA，含 coordinator）· subnet_index · peers</tspan></text>
   <text x="66" y="259" font-size="11" fill="#64748b">从不主动连 Keeper（ADR 0001）</text>
 
   <!-- Keeper m1 -->
   <rect x="50" y="286" width="530" height="118" rx="10" fill="#eef2ff" stroke="#a5b4fc" stroke-width="1.5"/>
   <text x="66" y="308" font-size="14" font-weight="700" fill="#4338ca">Keeper</text>
-  <text x="66" y="328" font-size="11.5" fill="#334155">心跳任务：上报实例状态 + 实例 bridge IP；收下集群映射与 peer 列表</text>
+  <text x="66" y="328" font-size="11.5" fill="#334155">心跳任务：上报实例状态 + 实例 bridge 地址（IPv4/IPv6）；收下集群映射与 peer 列表</text>
   <text x="66" y="346" font-size="11.5" fill="#334155">reconcile：对齐 assigned 与 state dir 存根，驱动 runc 增/删/重启</text>
   <rect x="64" y="354" width="300" height="40" rx="8" fill="#fdf2f8" stroke="#f9a8d4" stroke-width="1.5"/>
   <text x="78" y="371" font-size="12" font-weight="700" fill="#be185d">DNS 应答器</text>
-  <text x="78" y="386" font-size="11" fill="#9d174d" class="mono">10.1.0.1:53 · UDP · TTL 5s</text>
+  <text x="78" y="386" font-size="10.5" fill="#9d174d" class="mono">10.1.0.1:53 · [fd00:1::1]:53 · A+AAAA · TTL 5s</text>
 
   <!-- bridge m1 -->
   <rect x="50" y="416" width="530" height="66" rx="8" fill="#ecfdf5" stroke="#6ee7b7" stroke-width="1.5"/>
-  <text x="66" y="438" font-size="13" font-weight="700" fill="#047857">bridge roddare0 · <tspan class="mono" font-size="12">10.1.0.1/24</tspan></text>
-  <text x="66" y="456" font-size="11" fill="#065f46" class="mono">ip_forward=1 · rp_filter=2（loose）· INPUT udp/tcp 53 ACCEPT</text>
-  <text x="66" y="472" font-size="11" fill="#065f46" class="mono">NAT: -s 10.1.0.0/24 MASQUERADE，-d 10.2.0.0/24 ACCEPT（不 NAT）</text>
+  <text x="66" y="438" font-size="12.5" font-weight="700" fill="#047857">bridge roddare0 · <tspan class="mono" font-size="11.5">10.1.0.1/24 · fd00:1::1/64</tspan></text>
+  <text x="66" y="456" font-size="10.5" fill="#065f46" class="mono">ip_forward=1 · ipv6 forwarding=1 · accept_ra=2 · rp_filter=2 · INPUT 53 ACCEPT (v4+v6)</text>
+  <text x="66" y="472" font-size="10.5" fill="#065f46" class="mono">NAT: 10.1.0.0/24 与 fd00:1::/64 MASQUERADE；peer 子网排除（v4 + NAT66）</text>
 
   <!-- veth m1 -->
   <line x1="260" y1="482" x2="260" y2="522" stroke="#475569" stroke-width="2" marker-end="url(#ah)"/>
@@ -120,7 +120,7 @@
   <!-- container web -->
   <rect x="110" y="522" width="300" height="110" rx="8" fill="#fff7ed" stroke="#fdba74" stroke-width="1.5"/>
   <text x="126" y="543" font-size="12.5" font-weight="700" fill="#b45309">netns <tspan class="mono" font-size="11.5">roddare-web</tspan></text>
-  <text x="126" y="562" font-size="11" fill="#7c2d12" class="mono">eth0 10.1.0.2/24 · gw 10.1.0.1</text>
+  <text x="126" y="562" font-size="10.5" fill="#7c2d12" class="mono">eth0 10.1.0.2/24 · fd00:1::2/64 · gw 10.1.0.1 / fd00:1::1</text>
   <text x="126" y="579" font-size="11" fill="#7c2d12" class="mono">resolv.conf: nameserver 10.1.0.1</text>
   <text x="126" y="596" font-size="11" fill="#7c2d12" class="mono">            search roddare</text>
   <text x="126" y="615" font-size="11" fill="#7c2d12">Service <tspan font-weight="600">web</tspan> · 监听 <tspan class="mono">:8080</tspan></text>
@@ -130,36 +130,36 @@
 
   <!-- routes m1 -->
   <rect x="50" y="652" width="530" height="66" rx="8" fill="#f1f5f9" stroke="#cbd5e1"/>
-  <text x="66" y="674" font-size="12" font-weight="700" fill="#334155">ip route（宿主机）</text>
-  <text x="66" y="692" font-size="11" fill="#334155" class="mono">10.1.0.0/24 dev roddare0 proto kernel scope link src 10.1.0.1</text>
-  <text x="66" y="708" font-size="11" fill="#334155" class="mono">10.2.0.0/24 via 192.168.139.108 dev eth0</text>
+  <text x="66" y="674" font-size="12" font-weight="700" fill="#334155">ip route / ip -6 route（宿主机）</text>
+  <text x="66" y="692" font-size="10" fill="#334155" class="mono">10.1.0.0/24 dev roddare0 src 10.1.0.1 · fd00:1::/64 dev roddare0 src fd00:1::1</text>
+  <text x="66" y="708" font-size="10.5" fill="#334155" class="mono">10.2.0.0/24 via 192.168.139.108 · fd00:2::/64 via fd12:3456::108 dev eth0</text>
 
   <!-- ================= Machine m2 ================= -->
   <rect x="840" y="110" width="570" height="620" rx="14" fill="#ffffff" stroke="#94a3b8" stroke-width="1.5"/>
-  <text x="860" y="140" font-size="16" font-weight="700">Machine m2 · <tspan class="mono" font-size="14" font-weight="600">192.168.139.108</tspan></text>
-  <text x="860" y="162" font-size="12" fill="#0f766e" class="mono">subnet_index = 2 → 10.2.0.0/24</text>
+  <text x="860" y="140" font-size="16" font-weight="700">Machine m2 · <tspan class="mono" font-size="13" font-weight="600">192.168.139.108 · fd12:3456::108</tspan></text>
+  <text x="860" y="162" font-size="12" fill="#0f766e" class="mono">subnet_index = 2 → 10.2.0.0/24 · fd00:2::/64</text>
 
   <!-- note box m2 (symmetry) -->
   <rect x="860" y="180" width="530" height="86" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-dasharray="6 4"/>
   <text x="876" y="204" font-size="12.5" font-weight="600" fill="#475569">Coordinator 在 m1，m2 只跑 Keeper</text>
   <text x="876" y="224" font-size="11.5" fill="#64748b">join → 拿到 subnet_index=2；此后每 3s 心跳一次</text>
-  <text x="876" y="243" font-size="11.5" fill="#64748b">心跳应答里的 peers = <tspan class="mono" font-size="11">[{1, 192.168.139.99}]</tspan></text>
+  <text x="876" y="243" font-size="11" fill="#64748b">心跳应答里的 peers = <tspan class="mono" font-size="10.5">[{1, 192.168.139.99, fd12:3456::99}]</tspan></text>
   <text x="876" y="259" font-size="11" fill="#64748b">→ Keeper 据此装路由与 NAT 例外</text>
 
   <!-- Keeper m2 -->
   <rect x="860" y="286" width="530" height="118" rx="10" fill="#eef2ff" stroke="#a5b4fc" stroke-width="1.5"/>
   <text x="876" y="308" font-size="14" font-weight="700" fill="#4338ca">Keeper</text>
-  <text x="876" y="328" font-size="11.5" fill="#334155">心跳任务：上报实例状态 + 实例 bridge IP；收下集群映射与 peer 列表</text>
+  <text x="876" y="328" font-size="11.5" fill="#334155">心跳任务：上报实例状态 + 实例 bridge 地址（IPv4/IPv6）；收下集群映射与 peer 列表</text>
   <text x="876" y="346" font-size="11.5" fill="#334155">reconcile：对齐 assigned 与 state dir 存根，驱动 runc 增/删/重启</text>
   <rect x="874" y="354" width="300" height="40" rx="8" fill="#fdf2f8" stroke="#f9a8d4" stroke-width="1.5"/>
   <text x="888" y="371" font-size="12" font-weight="700" fill="#be185d">DNS 应答器</text>
-  <text x="888" y="386" font-size="11" fill="#9d174d" class="mono">10.2.0.1:53 · UDP · TTL 5s</text>
+  <text x="888" y="386" font-size="10.5" fill="#9d174d" class="mono">10.2.0.1:53 · [fd00:2::1]:53 · A+AAAA · TTL 5s</text>
 
   <!-- bridge m2 -->
   <rect x="860" y="416" width="530" height="66" rx="8" fill="#ecfdf5" stroke="#6ee7b7" stroke-width="1.5"/>
-  <text x="876" y="438" font-size="13" font-weight="700" fill="#047857">bridge roddare0 · <tspan class="mono" font-size="12">10.2.0.1/24</tspan></text>
-  <text x="876" y="456" font-size="11" fill="#065f46" class="mono">ip_forward=1 · rp_filter=2（loose）· INPUT udp/tcp 53 ACCEPT</text>
-  <text x="876" y="472" font-size="11" fill="#065f46" class="mono">NAT: -s 10.2.0.0/24 MASQUERADE，-d 10.1.0.0/24 ACCEPT（不 NAT）</text>
+  <text x="876" y="438" font-size="12.5" font-weight="700" fill="#047857">bridge roddare0 · <tspan class="mono" font-size="11.5">10.2.0.1/24 · fd00:2::1/64</tspan></text>
+  <text x="876" y="456" font-size="10.5" fill="#065f46" class="mono">ip_forward=1 · ipv6 forwarding=1 · accept_ra=2 · rp_filter=2 · INPUT 53 ACCEPT (v4+v6)</text>
+  <text x="876" y="472" font-size="10.5" fill="#065f46" class="mono">NAT: 10.2.0.0/24 与 fd00:2::/64 MASQUERADE；peer 子网排除（v4 + NAT66）</text>
 
   <!-- veths m2 -->
   <line x1="997" y1="482" x2="997" y2="522" stroke="#475569" stroke-width="2" marker-end="url(#ah)"/>
@@ -170,7 +170,7 @@
   <!-- container client -->
   <rect x="875" y="522" width="245" height="110" rx="8" fill="#fff7ed" stroke="#fdba74" stroke-width="1.5"/>
   <text x="891" y="543" font-size="12.5" font-weight="700" fill="#b45309">netns <tspan class="mono" font-size="11.5">roddare-client</tspan></text>
-  <text x="891" y="562" font-size="11" fill="#7c2d12" class="mono">eth0 10.2.0.2/24 · gw 10.2.0.1</text>
+  <text x="891" y="562" font-size="10" fill="#7c2d12" class="mono">eth0 10.2.0.2/24 · fd00:2::2/64 · gw 10.2.0.1 / fd00:2::1</text>
   <text x="891" y="579" font-size="11" fill="#7c2d12" class="mono">resolv.conf → 10.2.0.1</text>
   <text x="891" y="596" font-size="11" fill="#7c2d12" class="mono">            search roddare</text>
   <text x="891" y="615" font-size="11" fill="#7c2d12">Service <tspan font-weight="600">client</tspan></text>
@@ -178,7 +178,7 @@
   <!-- container api -->
   <rect x="1135" y="522" width="245" height="110" rx="8" fill="#fff7ed" stroke="#fdba74" stroke-width="1.5"/>
   <text x="1151" y="543" font-size="12.5" font-weight="700" fill="#b45309">netns <tspan class="mono" font-size="11.5">roddare-api</tspan></text>
-  <text x="1151" y="562" font-size="11" fill="#7c2d12" class="mono">eth0 10.2.0.3/24 · gw 10.2.0.1</text>
+  <text x="1151" y="562" font-size="10" fill="#7c2d12" class="mono">eth0 10.2.0.3/24 · fd00:2::3/64 · gw 10.2.0.1 / fd00:2::1</text>
   <text x="1151" y="579" font-size="11" fill="#7c2d12" class="mono">resolv.conf → 10.2.0.1</text>
   <text x="1151" y="596" font-size="11" fill="#7c2d12" class="mono">            search roddare</text>
   <text x="1151" y="615" font-size="11" fill="#7c2d12">Service <tspan font-weight="600">api</tspan> · 监听 <tspan class="mono">:9090</tspan></text>
@@ -188,15 +188,15 @@
 
   <!-- routes m2 -->
   <rect x="860" y="652" width="530" height="66" rx="8" fill="#f1f5f9" stroke="#cbd5e1"/>
-  <text x="876" y="674" font-size="12" font-weight="700" fill="#334155">ip route（宿主机）</text>
-  <text x="876" y="692" font-size="11" fill="#334155" class="mono">10.2.0.0/24 dev roddare0 proto kernel scope link src 10.2.0.1</text>
-  <text x="876" y="708" font-size="11" fill="#334155" class="mono">10.1.0.0/24 via 192.168.139.99 dev eth0</text>
+  <text x="876" y="674" font-size="12" font-weight="700" fill="#334155">ip route / ip -6 route（宿主机）</text>
+  <text x="876" y="692" font-size="10" fill="#334155" class="mono">10.2.0.0/24 dev roddare0 src 10.2.0.1 · fd00:2::/64 dev roddare0 src fd00:2::1</text>
+  <text x="876" y="708" font-size="10.5" fill="#334155" class="mono">10.1.0.0/24 via 192.168.139.99 · fd00:1::/64 via fd12:3456::99 dev eth0</text>
 
   <!-- ================= Inter-machine arrows ================= -->
   <!-- heartbeat request -->
   <path d="M 858 306 C 790 306, 730 232, 588 220" fill="none" stroke="#475569" stroke-width="2" marker-end="url(#ah)"/>
   <text x="608" y="288" font-size="11" fill="#334155">① 心跳 <tspan class="mono" font-size="10.5">POST …/heartbeat</tspan></text>
-  <text x="608" y="303" font-size="10.5" fill="#64748b">（实例状态 + bridge IP）</text>
+  <text x="608" y="303" font-size="10.5" fill="#64748b">（实例状态 + bridge IPv4/IPv6 地址）</text>
 
   <!-- heartbeat response -->
   <path d="M 588 246 C 720 252, 790 340, 852 344" fill="none" stroke="#0d9488" stroke-width="2" stroke-dasharray="7 4" marker-end="url(#ahg)"/>
@@ -204,21 +204,22 @@
   <text x="608" y="360" font-size="10.5" fill="#64748b"><tspan class="mono">subnet_index · peers</tspan></text>
 
   <!-- data plane -->
-  <line x1="606" y1="576" x2="834" y2="576" stroke="#475569" stroke-width="2.5" marker-start="url(#ah)" marker-end="url(#ah)"/>
-  <text x="606" y="562" font-size="11" font-weight="600" fill="#334155">③ 数据面 <tspan class="mono" font-size="10.5">TCP 10.2.0.3 → 10.1.0.2:8080</tspan></text>
-  <text x="606" y="598" font-size="10.5" fill="#64748b">经 LAN 直路由：无代理、无隧道、不加密</text>
+  <line x1="606" y1="584" x2="834" y2="584" stroke="#475569" stroke-width="2.5" marker-start="url(#ah)" marker-end="url(#ah)"/>
+  <text x="606" y="558" font-size="11" font-weight="600" fill="#334155">③ 数据面 <tspan class="mono" font-size="10">TCP 10.2.0.3 → 10.1.0.2:8080</tspan></text>
+  <text x="606" y="573" font-size="10.5" fill="#334155" class="mono">或 TCP [fd00:2::3] → [fd00:1::2]:8080</text>
+  <text x="606" y="600" font-size="10.5" fill="#64748b">经 LAN 直路由：无代理、无隧道、不加密</text>
 </svg>
 
 <div class="panels">
   <div class="card">
     <h2>一次按名字的请求：m2 的容器 → m1 的 web:8080</h2>
     <ol>
-      <li><b>解析名字。</b>容器 <code>resolv.conf</code> 指向 <code>10.2.0.1</code>（bridge 网关）并带 <code>search roddare</code>，所以 <code>web</code> 和 <code>web.roddare</code> 都会把 UDP 查询发到本机网关的 53 端口。</li>
-      <li><b>Keeper 内应答。</b>m2 的应答器在心跳下发的 <code>dns_entries</code> 里查到 <code>web → 10.1.0.2</code>，回 A 记录（TTL 5s）。AAAA 回空 NOERROR（让客户端回退到 A），未知名字回 NXDOMAIN，非 <code>.roddare</code> 名字原样转发给上游。</li>
-      <li><b>查路由。</b>容器把 TCP 发到 <code>10.1.0.2:8080</code>，经 veth 到 <code>roddare0</code>，宿主机路由表命中 <code>10.1.0.0/24 via 192.168.139.99 dev eth0</code>（由心跳 peer 列表安装）。</li>
-      <li><b>出 m2 不 NAT。</b>postrouting 链的 MASQUERADE 规则自己排除 peer 子网（<code>ip saddr 10.2.0.0/24 ip daddr != 10.1.0.0/24 masquerade</code>），源地址保持 <code>10.2.0.3</code>——所以 m1 上能直接路由回来。</li>
-      <li><b>m1 交付。</b>包经 <code>roddare0</code> 交给 <code>web</code> 的 netns（<code>10.1.0.2</code>）。回程走 m1 的 <code>10.2.0.0/24 via 192.168.139.108</code>；<code>rp_filter=2</code>（loose）保证这种非对称路径的回包不被丢。</li>
-      <li><b>每 3s 自愈。</b>心跳全量重发：实例 bridge IP 重建 DNS 映射；peer 列表重算路由与 NAT 例外，只有变化时才动 nftables。</li>
+      <li><b>解析名字。</b>容器 <code>resolv.conf</code> 指向 <code>10.2.0.1</code>（IPv4 bridge 网关）并带 <code>search roddare</code>，所以 <code>web</code> 和 <code>web.roddare</code> 都会把 UDP 查询发到本机网关的 53 端口；IPv6 网关 <code>fd00:2::1:53</code> 上也监听同一应答器。</li>
+      <li><b>Keeper 内应答。</b>m2 的应答器在心跳下发的 <code>dns_entries</code> 里查到 <code>web → 10.1.0.2 / fd00:1::2</code>，按查询类型回 A 或 AAAA（TTL 5s）；<code>ANY</code> 回两条。IPv4-only Machine 上的 Service 只回 A，AAAA 回空 NOERROR（让客户端回退到 A）；未知名字回 NXDOMAIN，非 <code>.roddare</code> 名字原样转发给上游。</li>
+      <li><b>查路由。</b>容器把 TCP 发到 <code>10.1.0.2:8080</code>（或 <code>[fd00:1::2]:8080</code>），经 veth 到 <code>roddare0</code>，宿主机路由表命中 <code>10.1.0.0/24 via 192.168.139.99</code> / <code>fd00:1::/64 via fd12:3456::99 dev eth0</code>（由心跳 peer 列表安装）。</li>
+      <li><b>出 m2 不 NAT。</b>postrouting 链的 MASQUERADE / NAT66 规则自己排除 peer 子网（<code>ip saddr 10.2.0.0/24 ip daddr != 10.1.0.0/24 masquerade</code>、<code>ip6 saddr fd00:2::/64 ip6 daddr != fd00:1::/64 masquerade</code>），源地址保持 <code>10.2.0.3</code> / <code>fd00:2::3</code>——所以 m1 上能直接路由回来。</li>
+      <li><b>m1 交付。</b>包经 <code>roddare0</code> 交给 <code>web</code> 的 netns（<code>10.1.0.2</code> / <code>fd00:1::2</code>）。回程走 m1 的 <code>10.2.0.0/24 via 192.168.139.108</code> / <code>fd00:2::/64 via fd12:3456::108</code>；IPv4 的 <code>rp_filter=2</code>（loose）保证这种非对称路径的回包不被丢（IPv6 无 rp_filter）。</li>
+      <li><b>每 3s 自愈。</b>心跳全量重发：实例 bridge IPv4/IPv6 地址重建 DNS 映射；peer 列表重算两族路由与 NAT 例外，只有变化时才动 nftables。</li>
     </ol>
     <p class="note">Coordinator 或 Keeper 挂掉时：容器继续跑；Keeper 活着就用最后一次映射继续应答（实例比 Coordinator 活得久，ADR 0003）。</p>
   </div>
@@ -228,14 +229,14 @@
     <table>
       <thead><tr><th>对象</th><th>地址</th><th>说明</th></tr></thead>
       <tbody>
-        <tr><td>m1 eth0</td><td class="m">192.168.139.99</td><td>LAN；Coordinator 外部监听默认 <code>127.0.0.1:7777</code>，可 <code>--listen 0.0.0.0:7777</code></td></tr>
-        <tr><td>m2 eth0</td><td class="m">192.168.139.108</td><td>LAN</td></tr>
-        <tr><td>m1 roddare0</td><td class="m">10.1.0.1/24</td><td>网关 + DNS 应答器 + Coordinator 内部监听 <code>:7777</code></td></tr>
-        <tr><td>coordinator.roddare</td><td class="m">10.1.0.1:7777</td><td>保留名，指向 Coordinator 所在 Machine 的 bridge gateway（无 Machine 端口、无 Access key）</td></tr>
-        <tr><td>m2 roddare0</td><td class="m">10.2.0.1/24</td><td>网关 + DNS 应答器</td></tr>
-        <tr><td>web</td><td class="m">10.1.0.2/24</td><td>m1 上的实例</td></tr>
-        <tr><td>client</td><td class="m">10.2.0.2/24</td><td>m2 上的实例</td></tr>
-        <tr><td>api</td><td class="m">10.2.0.3/24</td><td>m2 上的实例</td></tr>
+        <tr><td>m1 eth0</td><td class="m">192.168.139.99<br>fd12:3456::99</td><td>LAN（IPv4 + IPv6，操作员提供稳定地址）；Coordinator 外部监听默认 <code>127.0.0.1:7777</code>，可 <code>--listen 0.0.0.0:7777</code> 或 <code>--listen [::]:7777</code></td></tr>
+        <tr><td>m2 eth0</td><td class="m">192.168.139.108<br>fd12:3456::108</td><td>LAN（IPv4 + IPv6）</td></tr>
+        <tr><td>m1 roddare0</td><td class="m">10.1.0.1/24<br>fd00:1::1/64</td><td>两族网关 + DNS 应答器（A+AAAA）+ Coordinator 内部监听 <code>:7777</code></td></tr>
+        <tr><td>coordinator.roddare</td><td class="m">10.1.0.1:7777<br>[fd00:1::1]:7777</td><td>保留名，指向 Coordinator 所在 Machine 的两族 bridge gateway（无 Machine 端口、无 Access key）</td></tr>
+        <tr><td>m2 roddare0</td><td class="m">10.2.0.1/24<br>fd00:2::1/64</td><td>两族网关 + DNS 应答器（A+AAAA）</td></tr>
+        <tr><td>web</td><td class="m">10.1.0.2/24<br>fd00:1::2/64</td><td>m1 上的实例</td></tr>
+        <tr><td>client</td><td class="m">10.2.0.2/24<br>fd00:2::2/64</td><td>m2 上的实例</td></tr>
+        <tr><td>api</td><td class="m">10.2.0.3/24<br>fd00:2::3/64</td><td>m2 上的实例</td></tr>
         <tr><td>上游 DNS</td><td class="m">0.250.250.200</td><td>宿主机 resolv.conf 的 nameserver</td></tr>
       </tbody>
     </table>
@@ -250,12 +251,12 @@
       <span><span class="solid"></span>心跳 / 数据面</span>
       <span><span class="dash"></span>DNS 查询</span>
     </div>
-    <p class="note">地址空间约定：每机 <code>10.&lt;subnet_index&gt;.0/24</code>，index 1–254 由 Coordinator 在 join 时分配并持久化，重连保持；容器地址因此集群唯一、可直接路由。</p>
+    <p class="note">地址空间约定：每机 <code>10.&lt;subnet_index&gt;.0/24</code> 与 <code>fd00:&lt;subnet_index&gt;::/64</code>，index 1–254 由 Coordinator 在 join 时分配并持久化，重连保持；容器地址因此集群唯一、两族都可直接路由。Machine 的 LAN IPv6 地址由操作员保证稳定（ULA 优先、全局单播兜底），roddare 只在启动时探测，不配置宿主地址；缺 IPv6 的 Machine 降级为 IPv4-only。</p>
   </div>
 </div>
 
 <h2 class="sec">Machine 端口：外部流量怎么进到 Service 里</h2>
-<p class="secsub">客户端连 Machine 的 LAN 地址 + Service 自己声明的端口号；Keeper 在 Machine 上装 DNAT，把目的地址换成 Instance 的 bridge IP（PRD 0002 · ADR 0007）</p>
+<p class="secsub">客户端连 Machine 的 LAN IPv4/IPv6 地址 + Service 自己声明的端口号；Keeper 在 Machine 上为两族装 DNAT，把目的地址换成 Instance 的对应 bridge 地址（PRD 0002 · ADR 0007 · ADR 0013）</p>
 
 <svg viewBox="0 0 1440 520" role="img" aria-label="Machine 端口 DNAT 路径示意图">
   <defs>
@@ -273,44 +274,46 @@
   <!-- outside client -->
   <rect x="24" y="150" width="270" height="116" rx="10" fill="#f1f5f9" stroke="#94a3b8" stroke-width="1.5"/>
   <text x="40" y="176" font-size="13.5" font-weight="700" fill="#0f172a">LAN 上的客户端</text>
-  <text x="40" y="198" font-size="11.5" fill="#334155" class="mono">192.168.139.50:54321</text>
+  <text x="40" y="198" font-size="10.5" fill="#334155" class="mono">192.168.139.50:54321 · [fd12:3456::50]:54321</text>
   <text x="40" y="218" font-size="11.5" fill="#334155">笔记本 / 另一台机器 / 任何</text>
   <text x="40" y="234" font-size="11.5" fill="#334155">不是 roddare 的设备</text>
-  <text x="40" y="254" font-size="11.5" fill="#0f172a">连 <tspan class="mono">192.168.139.99:8080</tspan></text>
+  <text x="40" y="254" font-size="11" fill="#0f172a">连 <tspan class="mono">192.168.139.99:8080</tspan> / <tspan class="mono">[fd12:3456::99]:8080</tspan></text>
 
   <!-- Machine box -->
   <rect x="360" y="30" width="1056" height="410" rx="14" fill="#ffffff" stroke="#94a3b8" stroke-width="1.5"/>
-  <text x="380" y="58" font-size="15.5" font-weight="700">Machine m1 · <tspan class="mono" font-size="13.5" font-weight="600">192.168.139.99</tspan>（跑 web 的那台）</text>
-  <text x="380" y="80" font-size="11.5" fill="#0f766e" class="mono">eth0 192.168.139.99 · 这条连接的目的地址就是它</text>
+  <text x="380" y="58" font-size="15.5" font-weight="700">Machine m1 · <tspan class="mono" font-size="12.5" font-weight="600">192.168.139.99 · fd12:3456::99</tspan>（跑 web 的那台）</text>
+  <text x="380" y="80" font-size="11.5" fill="#0f766e" class="mono">eth0 192.168.139.99 · fd12:3456::99 · 这条连接的目的地址就是它</text>
 
   <!-- nat table -->
-  <rect x="380" y="94" width="1016" height="122" rx="10" fill="#ecfdf5" stroke="#6ee7b7" stroke-width="1.5"/>
+  <rect x="380" y="94" width="1016" height="150" rx="10" fill="#ecfdf5" stroke="#6ee7b7" stroke-width="1.5"/>
   <text x="396" y="117" font-size="13" font-weight="700" fill="#047857">nftables <tspan class="mono" font-size="11.5">table inet roddare</tspan>（Keeper 装，注释 <tspan class="mono" font-size="11.5">roddare-web-tcp-8080</tspan>）</text>
-  <text x="396" y="140" font-size="11.5" fill="#065f46" class="mono">prerouting  meta nfproto ipv4 fib daddr type local tcp dport 8080 dnat to 10.1.0.2:8080</text>
-  <text x="396" y="158" font-size="11.5" fill="#065f46" class="mono">output      meta nfproto ipv4 fib daddr type local tcp dport 8080 dnat to 10.1.0.2:8080</text>
-  <text x="396" y="176" font-size="11.5" fill="#065f46" class="mono">output      ip daddr 127.0.0.1 tcp dport 3430 dnat to 10.1.0.2:3430   ← 只绑 loopback 的端口</text>
-  <text x="396" y="194" font-size="11.5" fill="#065f46" class="mono">postrouting ip saddr 127.0.0.0/8 ip daddr != 127.0.0.0/8 masquerade（配合 route_localnet=1）</text>
-  <text x="396" y="210" font-size="10.5" fill="#64748b">前两条在 Instance 有地址时才有；删 Service / 迁走时被删掉</text>
+  <text x="396" y="138" font-size="10.5" fill="#065f46" class="mono">prerouting  meta nfproto ipv4 fib daddr type local tcp dport 8080 dnat to 10.1.0.2:8080</text>
+  <text x="396" y="154" font-size="10.5" fill="#065f46" class="mono">prerouting  meta nfproto ipv6 fib daddr type local tcp dport 8080 dnat to [fd00:1::2]:8080</text>
+  <text x="396" y="170" font-size="10.5" fill="#065f46" class="mono">output      meta nfproto ipv4/ipv6 fib daddr type local tcp dport 8080 → dnat 到对应实例地址</text>
+  <text x="396" y="186" font-size="10.5" fill="#065f46" class="mono">output      ip daddr 127.0.0.1 tcp dport 3430 dnat to 10.1.0.2:3430   ← 只绑 loopback 的端口</text>
+  <text x="396" y="202" font-size="10.5" fill="#065f46" class="mono">output      ip6 daddr ::1 tcp dport 3430 dnat to [fd00:1::2]:3430</text>
+  <text x="396" y="218" font-size="10.5" fill="#065f46" class="mono">postrouting ip saddr 127.0.0.0/8 ip daddr != 127.0.0.0/8 masquerade（配合 route_localnet=1）· ip6 saddr ::1 ip6 daddr != ::1 masquerade</text>
+  <text x="396" y="234" font-size="10.5" fill="#64748b">规则在 Instance 有对应地址时才有；删 Service / 迁走时被删掉</text>
 
   <!-- bridge -->
   <rect x="380" y="252" width="560" height="60" rx="8" fill="#ecfdf5" stroke="#6ee7b7" stroke-width="1.5"/>
-  <text x="396" y="275" font-size="12.5" font-weight="700" fill="#047857">bridge roddare0 · <tspan class="mono" font-size="11.5">10.1.0.1/24</tspan></text>
-  <text x="396" y="295" font-size="11" fill="#065f46">10.1.0.2 是直连网段：不用路由查找，直接经 bridge 进 netns</text>
+  <text x="396" y="275" font-size="12.5" font-weight="700" fill="#047857">bridge roddare0 · <tspan class="mono" font-size="11.5">10.1.0.1/24 · fd00:1::1/64</tspan></text>
+  <text x="396" y="295" font-size="11" fill="#065f46">10.1.0.2 / fd00:1::2 是直连网段：不用路由查找，直接经 bridge 进 netns</text>
 
   <!-- netns -->
   <rect x="380" y="340" width="560" height="86" rx="8" fill="#fff7ed" stroke="#fdba74" stroke-width="1.5"/>
   <text x="396" y="363" font-size="12.5" font-weight="700" fill="#b45309">netns <tspan class="mono" font-size="11.5">roddare-web</tspan></text>
-  <text x="396" y="382" font-size="11" fill="#7c2d12" class="mono">eth0 10.1.0.2/24 · gw 10.1.0.1</text>
+  <text x="396" y="382" font-size="10.5" fill="#7c2d12" class="mono">eth0 10.1.0.2/24 · fd00:1::2/64 · gw 10.1.0.1 / fd00:1::1</text>
   <text x="396" y="400" font-size="11" fill="#7c2d12">进程在听 <tspan class="mono">:8080</tspan> —— 端口号和 Machine 端口是同一个数字</text>
   <text x="396" y="417" font-size="10.5" fill="#7c2d12">对它来说只是一次普通的入站连接，不知道有人在前面做 DNAT</text>
 
   <!-- local process (loopback bind) -->
   <rect x="960" y="330" width="436" height="106" rx="10" fill="#f1f5f9" stroke="#94a3b8" stroke-width="1.5"/>
   <text x="976" y="354" font-size="12.5" font-weight="700" fill="#0f172a">本机进程（例如 <tspan class="mono" font-size="11.5">ssh -L 3430:127.0.0.1:3430</tspan> 的隧道）</text>
-  <text x="976" y="376" font-size="11.5" fill="#334155">连 <tspan class="mono">127.0.0.1:3430</tspan>，只走 OUTPUT 那条规则</text>
-  <text x="976" y="396" font-size="11.5" fill="#334155">LAN 上的流量到不了它：目的地址不是 127.0.0.1，</text>
+  <text x="976" y="376" font-size="11.5" fill="#334155">连 <tspan class="mono">127.0.0.1:3430</tspan> / <tspan class="mono">[::1]:3430</tspan>，只走 OUTPUT 那条规则</text>
+  <text x="976" y="396" font-size="11.5" fill="#334155">LAN 上的流量到不了它：目的地址不是 127.0.0.1 / ::1，</text>
   <text x="976" y="412" font-size="11.5" fill="#334155">PREROUTING 里也没有这个端口的规则</text>
-  <text x="976" y="430" font-size="10.5" fill="#64748b">声明为 <tspan class="mono">--port 127.0.0.1:3430</tspan> 的 Machine 端口</text>
+  <text x="976" y="430" font-size="10.5" fill="#64748b">声明为 <tspan class="mono">--port 127.0.0.1:3430</tspan> 或 <tspan class="mono">--port [::1]:3430</tspan>（同一 Loopback 绑定）</text>
 
   <!-- arrows -->
   <!-- 1 client -> machine -->
@@ -319,7 +322,7 @@
 
   <!-- 2 prerouting -> bridge -->
   <line x1="660" y1="216" x2="660" y2="248" stroke="#475569" stroke-width="2.5" marker-end="url(#ah2)"/>
-  <text x="672" y="238" font-size="11" fill="#334155">② DNAT：目的 10.1.0.2:8080</text>
+  <text x="672" y="238" font-size="11" fill="#334155">② DNAT：目的 10.1.0.2:8080 / [fd00:1::2]:8080</text>
 
   <!-- 3 bridge -> netns -->
   <line x1="660" y1="312" x2="660" y2="336" stroke="#475569" stroke-width="2.5" marker-end="url(#ah2)"/>
@@ -328,12 +331,12 @@
   <!-- 4 return path -->
   <path d="M 660 426 L 660 472 C 660 480, 654 484, 646 484 L 200 484 C 168 484, 160 474, 160 452 L 160 272"
         fill="none" stroke="#0d9488" stroke-width="2" stroke-dasharray="7 4" marker-end="url(#ah2g)"/>
-  <text x="200" y="504" font-size="11" fill="#0f766e">④ 回包：conntrack 把源地址换回 192.168.139.99:8080 —— 客户端全程只认识这个地址</text>
+  <text x="200" y="504" font-size="11" fill="#0f766e">④ 回包：conntrack 把源地址换回 192.168.139.99:8080 / [fd12:3456::99]:8080 —— 客户端全程只认识这个地址</text>
 
   <!-- 5 local process -> OUTPUT rule -->
   <line x1="1200" y1="324" x2="1200" y2="222" stroke="#b45309" stroke-width="2" marker-end="url(#ah2o)"/>
-  <text x="1000" y="272" font-size="10.5" fill="#b45309">⑤ 本机进程连 127.0.0.1:3430</text>
-  <text x="1000" y="288" font-size="10.5" fill="#b45309">只走 OUTPUT 链 DNAT</text>
+  <text x="1000" y="272" font-size="10.5" fill="#b45309">⑤ 本机进程连 127.0.0.1:3430 / [::1]:3430</text>
+  <text x="1000" y="288" font-size="10.5" fill="#b45309">只走 OUTPUT 链 DNAT（两族都开）</text>
   <text x="1000" y="304" font-size="10.5" fill="#64748b">（LAN 的包不经过 OUTPUT）</text>
 </svg>
 
@@ -341,12 +344,12 @@
   <div class="card">
     <h2>一次从 LAN 到 web:8080 的请求</h2>
     <ol>
-      <li><b>客户端只知道 Machine 地址和端口号。</b><code>192.168.139.99:8080</code>——端口号就是 <code>web</code> 自己监听的 <code>8080</code>，没有两个数字要记。</li>
-      <li><b>包进 Machine，先过 <code>nat</code> 的 PREROUTING。</b>规则匹配 <code>-m addrtype --dst-type LOCAL</code>（目的是本机某个地址）和 <code>--dport 8080</code>，DNAT 把目的地址改成 <code>10.1.0.2:8080</code>。只匹配 LOCAL 是必要的：否则任何经过这台 Machine、目的端口恰好是 8080 的包都会被劫走。</li>
-      <li><b>改完目的地址再查路由。</b><code>10.1.0.2</code> 在 <code>roddare0</code> 的直连网段里，包经 veth 进 <code>web</code> 的 netns；进程看到的是一次普通的入站连接。</li>
-      <li><b>回包靠 conntrack 认出来。</b>源地址 <code>10.1.0.2</code> 被换回 <code>192.168.139.99:8080</code>；POSTROUTING 那条 <code>-s 10.1.0.0/24 MASQUERADE</code> 即使也命中，SNAT 到的就是同一个地址，客户端无感。</li>
-      <li><b>本机进程走的是 OUTPUT 那条。</b>自己连自己的 LAN 地址（或 <code>127.0.0.1</code>）不经过 PREROUTING，所以要另有一条 OUTPUT 规则；否则 Machine 自己反而不通。</li>
-      <li><b>只绑 loopback 的端口只装 OUTPUT 一条</b>（<code>-d 127.0.0.1</code>），所以 LAN 打不进来。回包的目的地址是 <code>127.0.0.1</code>，所以 bridge 上开了 <code>route_localnet=1</code>，并且把 <code>127/8</code> 源地址 MASQUERADE 成网关地址，netns 才不会把包当 martian 丢掉。</li>
+      <li><b>客户端只知道 Machine 地址和端口号。</b><code>192.168.139.99:8080</code> 或 <code>[fd12:3456::99]:8080</code>——端口号就是 <code>web</code> 自己监听的 <code>8080</code>，没有两个数字要记。</li>
+      <li><b>包进 Machine，先过 <code>nat</code> 的 PREROUTING。</b>两族规则都匹配 <code>fib daddr type local</code>（目的是本机某个地址）和 <code>dport 8080</code>，DNAT 把 IPv4 目的地址改成 <code>10.1.0.2:8080</code>、IPv6 改成 <code>[fd00:1::2]:8080</code>。只匹配 LOCAL 是必要的：否则任何经过这台 Machine、目的端口恰好是 8080 的包都会被劫走。</li>
+      <li><b>改完目的地址再查路由。</b><code>10.1.0.2</code> / <code>fd00:1::2</code> 在 <code>roddare0</code> 的直连网段里，包经 veth 进 <code>web</code> 的 netns；进程看到的是一次普通的入站连接。</li>
+      <li><b>回包靠 conntrack 认出来。</b>源地址 <code>10.1.0.2</code> / <code>fd00:1::2</code> 被换回 <code>192.168.139.99:8080</code> / <code>[fd12:3456::99]:8080</code>；POSTROUTING 的 MASQUERADE / NAT66 即使也命中，SNAT 到的就是同一个地址，客户端无感。</li>
+      <li><b>本机进程走的是 OUTPUT 那条。</b>自己连自己的 LAN 地址（或 <code>127.0.0.1</code> / <code>::1</code>）不经过 PREROUTING，所以要另有一条 OUTPUT 规则；否则 Machine 自己反而不通。</li>
+      <li><b>只绑 loopback 的端口只装 OUTPUT 规则</b>（<code>ip daddr 127.0.0.1</code> 与 <code>ip6 daddr ::1</code>），所以 LAN 打不进来。回包的目的地址是 <code>127.0.0.1</code> / <code>::1</code>，所以 bridge 上开了 IPv4 <code>route_localnet=1</code>，并把 <code>127/8</code> 与 <code>::1</code> 源地址 MASQUERADE 成网关地址，netns 才不会把包当 martian 丢掉。</li>
       <li><b>端口跟着 Instance 的存在走。</b>Instance 还没有地址（正在拉镜像）或已被删除，就没有规则 → 客户端拿到 connection refused；Instance 退出/重启时规则还在，指向没有监听者的 netns → 也是 refused，起来就好。</li>
       <li><b>每台 Machine 自己编号。</b>同样的 8080 可以在 m2 上给另一个 Service 用；只有同一台 Machine 上两个 Service 抢同一个 (端口, 协议) 才算冲突，后来的那个等待并显示原因。</li>
     </ol>
@@ -360,17 +363,17 @@
       <tbody>
         <tr>
           <td class="m">--port 8080</td>
-          <td>PREROUTING + OUTPUT（<code>addrtype LOCAL</code>）</td>
-          <td>LAN 上的设备、其他 Machine、本机（LAN 地址和 <code>127.0.0.1</code>）</td>
+          <td>PREROUTING + OUTPUT（<code>fib daddr type local</code>，v4+v6）</td>
+          <td>LAN 上的设备、其他 Machine、本机（两族 LAN 地址和 <code>127.0.0.1</code> / <code>::1</code>）</td>
         </tr>
         <tr>
-          <td class="m">--port 127.0.0.1:3430</td>
-          <td>只有 OUTPUT（<code>-d 127.0.0.1</code>）</td>
+          <td class="m">--port 127.0.0.1:3430<br>或 --port [::1]:3430</td>
+          <td>只有 OUTPUT（<code>127.0.0.1</code> + <code>::1</code>）</td>
           <td>只有这台 Machine 自己（含 SSH 隧道）</td>
         </tr>
         <tr>
           <td class="m">--port 3425/udp</td>
-          <td>同上，<code>-p udp</code></td>
+          <td>同上，<code>udp</code>（v4+v6）</td>
           <td>同 TCP；同一端口号上 TCP 与 UDP 互不冲突</td>
         </tr>
       </tbody>
@@ -381,7 +384,7 @@
       <span><span class="solid"></span>请求路径</span>
       <span><span class="dash"></span>回包（conntrack 反变换）</span>
     </div>
-    <p class="note">DNAT 的目的地址就是 Instance 的 bridge IP（<code>10.&lt;index&gt;.0.x</code>），所以「哪台 Machine 在跑这个 Service」由集群的 placement 决定，端口随之一起搬：Service 迁到另一台 Machine，旧 Machine 的规则被删、新 Machine 装上同样的规则，客户端要换的是地址，不是端口号。</p>
+    <p class="note">DNAT 的目的地址就是 Instance 的 bridge 地址（<code>10.&lt;index&gt;.0.x</code> / <code>fd00:&lt;index&gt;::x</code>），所以「哪台 Machine 在跑这个 Service」由集群的 placement 决定，端口随之一起搬：Service 迁到另一台 Machine，旧 Machine 的规则被删、新 Machine 装上同样的规则，客户端要换的是地址，不是端口号。</p>
     <p class="note">roddare 只转发，不代理：端口后面是 Service 自己，还是一个 nginx Service 转发到其他 Service，是 operator 的配置——两种都用同一个 <code>--port</code> 声明。</p>
   </div>
 </div>
@@ -403,14 +406,14 @@
   <!-- external client -->
   <rect x="24" y="40" width="280" height="96" rx="10" fill="#f1f5f9" stroke="#94a3b8" stroke-width="1.5"/>
   <text x="40" y="64" font-size="13" font-weight="700" fill="#0f172a">集群外客户端（CLI / 脚本 / 网页）</text>
-  <text x="40" y="84" font-size="11.5" fill="#334155" class="mono">--listen（默认 127.0.0.1:7777）</text>
+  <text x="40" y="84" font-size="10.5" fill="#334155" class="mono">--listen（默认 127.0.0.1:7777，[::]:7777 双栈）</text>
   <text x="40" y="102" font-size="11.5" fill="#334155">Authorization: Bearer &lt;Access key&gt;</text>
   <text x="40" y="120" font-size="11" fill="#64748b">可选 TLS（--tls-cert / --tls-key）</text>
 
   <!-- m2 container -->
   <rect x="24" y="220" width="280" height="96" rx="10" fill="#fff7ed" stroke="#fdba74" stroke-width="1.5"/>
   <text x="40" y="244" font-size="13" font-weight="700" fill="#b45309">m2 上的 Container Service</text>
-  <text x="40" y="264" font-size="11.5" fill="#7c2d12" class="mono">eth0 10.2.0.2 · gw 10.2.0.1</text>
+  <text x="40" y="264" font-size="10.5" fill="#7c2d12" class="mono">eth0 10.2.0.2 / fd00:2::2 · gw 10.2.0.1 / fd00:2::1</text>
   <text x="40" y="282" font-size="11.5" fill="#7c2d12" class="mono">GET http://coordinator.roddare:7777</text>
   <text x="40" y="300" font-size="11" fill="#64748b">源 IP 在 cluster 子网内 → 不需要 Access key</text>
 
@@ -420,16 +423,16 @@
   <rect x="450" y="124" width="460" height="62" rx="8" fill="#ffffff" stroke="#7dd3fc"/>
   <text x="466" y="146" font-size="12.5" font-weight="700" fill="#0369a1">外部监听：--listen</text>
   <text x="466" y="164" font-size="11" fill="#334155">默认 127.0.0.1:7777 · 可选 TLS · 要求 Access key</text>
-  <text x="466" y="179" font-size="10.5" fill="#64748b">--listen 0.0.0.0:7777 时绑 loopback + LAN，不占 bridge gateway</text>
+  <text x="466" y="179" font-size="10.5" fill="#64748b">--listen 0.0.0.0:7777 / [::]:7777 时绑双族 loopback + 双族 LAN 地址，不占 bridge gateway</text>
   <rect x="450" y="204" width="460" height="74" rx="8" fill="#ecfdf5" stroke="#6ee7b7"/>
-  <text x="466" y="226" font-size="12.5" font-weight="700" fill="#047857">内部监听：10.1.0.1:7777（始终明文 HTTP）</text>
-  <text x="466" y="246" font-size="11" fill="#065f46">源 IP ∈ 10.&lt;idx&gt;.0.0/24 或已加入 Machine 的 LAN IP → 集群内，免 key</text>
+  <text x="466" y="226" font-size="12" font-weight="700" fill="#047857">内部监听：10.1.0.1:7777 / [fd00:1::1]:7777（始终明文 HTTP）</text>
+  <text x="466" y="246" font-size="10.5" fill="#065f46">源地址 ∈ 10.&lt;idx&gt;.0.0/24、fd00:&lt;idx&gt;::/64 或已加入 Machine 的 LAN IPv4/IPv6 → 集群内，免 key</text>
   <text x="466" y="264" font-size="11" fill="#065f46">Access keys 存 Desired state（SHA-256）；key create/ls/revoke 立即生效</text>
 
   <!-- DNS answer -->
   <rect x="960" y="220" width="430" height="96" rx="10" fill="#fdf2f8" stroke="#f9a8d4" stroke-width="1.5"/>
   <text x="976" y="244" font-size="13" font-weight="700" fill="#be185d">每台 Machine 的 DNS 应答器</text>
-  <text x="976" y="264" font-size="11.5" fill="#9d174d" class="mono">coordinator.roddare → 10.1.0.1</text>
+  <text x="976" y="264" font-size="11.5" fill="#9d174d" class="mono">coordinator.roddare → 10.1.0.1 / fd00:1::1（A + AAAA）</text>
   <text x="976" y="282" font-size="11.5" fill="#9d174d">由 heartbeat 的 dns_entries 全量下发，TTL 5s</text>
   <text x="976" y="300" font-size="11" fill="#64748b">Coordinator 换到另一台 Machine 后，名字自动跟随</text>
 
@@ -446,10 +449,10 @@
   <div class="card">
     <h2>为什么内部走 bridge gateway</h2>
     <ol>
-      <li><b>名字可跟随。</b>Coordinator 所在 Machine 的 subnet index 决定 <code>10.&lt;idx&gt;.0.1</code>，每次心跳放进 <code>dns_entries</code>；Coordinator 重建到另一台后，各 Machine 的应答器在 TTL 内换到新地址。</li>
-      <li><b>跨 Machine 直接路由且源 IP 保留。</b>目标是 cluster 子网内的地址，ADR 0006 的静态路由把包送到 Coordinator 所在 Machine，且 NAT 例外不改写源 IP——所以能按源 IP 判断"集群内"。</li>
+      <li><b>名字可跟随。</b>Coordinator 所在 Machine 的 subnet index 决定 <code>10.&lt;idx&gt;.0.1</code> 与 <code>fd00:&lt;idx&gt;::1</code>，每次心跳放进 <code>dns_entries</code>（A + AAAA）；Coordinator 重建到另一台后，各 Machine 的应答器在 TTL 内换到新地址。</li>
+      <li><b>跨 Machine 直接路由且源地址保留。</b>目标是 cluster 两族子网内的地址，ADR 0006 的静态路由把包送到 Coordinator 所在 Machine，且 NAT / NAT66 例外不改写源地址——所以能按源地址判断"集群内"。</li>
       <li><b>不需要 Machine 端口。</b>内部监听绑在 bridge gateway 上，外部 <code>--listen</code> 怎么设都不影响它。</li>
-      <li><b>Keeper 也是集群内。</b>首次 join 带 Access key；之后心跳源 IP 是已加入 Machine 的 LAN 地址，免 key（LAN IP 变了会用 key 重试）。</li>
+      <li><b>Keeper 也是集群内。</b>首次 join 带 Access key；之后心跳源地址是已加入 Machine 的 LAN 地址（IPv4 或 IPv6），免 key（LAN 地址变了会用 key 重试）。</li>
       <li><b>Access key 只保护外部入口。</b>loopback 与 LAN 都算集群外，所以本机 CLI 也要 key；Service 里的 SDK 默认 <code>Client::in_cluster()</code> 不需要。</li>
     </ol>
     <p class="note">PRD 0003 的实现把 HTTP 接口契约放在 <code>docs/api.md</code>；Rust SDK 在 <code>crates/roddare-sdk</code>，Coordinator 与 CLI 共用同一套 wire 类型。</p>
@@ -460,11 +463,11 @@
     <table>
       <thead><tr><th>入口</th><th>地址</th><th>凭据</th></tr></thead>
       <tbody>
-        <tr><td>集群内 Service</td><td class="m">coordinator.roddare:7777</td><td>无（源 IP 在 cluster 子网）</td></tr>
+        <tr><td>集群内 Service</td><td class="m">coordinator.roddare:7777<br>[fd00:&lt;idx&gt;::1]:7777</td><td>无（源地址在 cluster 子网）</td></tr>
         <tr><td>Keeper join</td><td class="m">--listen 地址</td><td>Access key</td></tr>
-        <tr><td>Keeper heartbeat</td><td class="m">--listen 地址</td><td>无（已加入 Machine 的 LAN IP）</td></tr>
+        <tr><td>Keeper heartbeat</td><td class="m">--listen 地址</td><td>无（已加入 Machine 的 LAN 地址）</td></tr>
         <tr><td>本机 CLI</td><td class="m">127.0.0.1:7777</td><td>Access key（loopback 算集群外）</td></tr>
-        <tr><td>LAN 上的 CLI/脚本</td><td class="m">--listen（如 0.0.0.0:7777）</td><td>Access key；TLS 可选</td></tr>
+        <tr><td>LAN 上的 CLI/脚本</td><td class="m">--listen（如 0.0.0.0:7777 或 [::]:7777）</td><td>Access key；TLS 可选</td></tr>
       </tbody>
     </table>
     <div class="legend">

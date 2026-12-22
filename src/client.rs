@@ -328,7 +328,7 @@ pub async fn list_machines(client: &Client, json: bool) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&views)?);
         return Ok(());
     }
-    let header = ["NAME", "ADDRESS", "LABELS", "LAST HEARTBEAT"];
+    let header = ["NAME", "IPV4", "IPV6", "LABELS", "LAST HEARTBEAT"];
     let rows: Vec<Vec<String>> = views
         .iter()
         .map(|m| {
@@ -346,10 +346,12 @@ pub async fn list_machines(client: &Client, json: bool) -> Result<()> {
                     None => "-".into(),
                 }
             };
-            // The LAN address is what an operator points clients at (a Machine
-            // port lives there), so show it instead of the internal subnet.
-            let address = m.lan_ip.clone().unwrap_or_else(|| "-".to_string());
-            vec![m.name.clone(), address, labels, heartbeat]
+            // The LAN addresses are what an operator points clients at (a
+            // Machine port lives there), so show them instead of the internal
+            // subnet.
+            let ipv4 = m.lan_ipv4.clone().unwrap_or_else(|| "-".to_string());
+            let ipv6 = m.lan_ipv6.clone().unwrap_or_else(|| "-".to_string());
+            vec![m.name.clone(), ipv4, ipv6, labels, heartbeat]
         })
         .collect();
     print_table(&header, &rows);
