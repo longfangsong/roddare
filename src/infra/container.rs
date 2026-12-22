@@ -108,8 +108,12 @@ pub struct ContainerSpec<'a> {
 #[allow(dead_code)]
 pub fn create_and_start(spec: &ContainerSpec<'_>) -> Result<()> {
     let bundle = prepare_bundle(spec)?;
-
-    let config = generate_spec(spec, &bundle.join("resolv.conf"), &bundle.join("hosts"));
+    let config = generate_spec(
+        spec,
+        &bundle.join("resolv.conf"),
+        &bundle.join("hosts"),
+        &host_devices(),
+    );
     std::fs::write(
         bundle.join("config.json"),
         serde_json::to_string_pretty(&config)?,
@@ -132,7 +136,12 @@ pub fn create_and_start_logged(
     exit_code_path: &Path,
 ) -> Result<()> {
     let bundle = prepare_bundle(spec)?;
-    let config = generate_spec(spec, &bundle.join("resolv.conf"), &bundle.join("hosts"));
+    let config = generate_spec(
+        spec,
+        &bundle.join("resolv.conf"),
+        &bundle.join("hosts"),
+        &host_devices(),
+    );
     std::fs::write(
         bundle.join("config.json"),
         serde_json::to_string_pretty(&config)?,
@@ -576,9 +585,30 @@ const DEVICES: [(&str, u64, u64); 7] = [
     ("/dev/tty", 5, 0),
 ];
 
+/// The nodes of [`DEVICES`] this Machine actually has. One it lacks is left out
+/// of the spec entirely: bind-mounting a path that does not exist fails the
+/// whole container start, so a Machine whose kernel was built without
+/// `CONFIG_TUN` would otherwise run no Instance at all.
+fn host_devices() -> Vec<(&'static str, u64, u64)> {
+    DEVICES
+        .iter()
+        .copied()
+        .filter(|(path, _, _)| Path::new(path).exists())
+        .collect()
+}
+
 /// Generate a minimal OCI runtime spec. Compliance bar: runc 1.x accepts it
 /// (verified on the target Machines), not full spec conformance.
-fn generate_spec(spec: &ContainerSpec<'_>, resolv_conf: &Path, hosts: &Path) -> serde_json::Value {
+///
+/// `devices` is the subset of [`DEVICES`] the Machine has (see
+/// [`host_devices`]); it drives the bind mounts, the `linux.devices` nodes and
+/// the device cgroup allow rules, so the three cannot drift apart.
+fn generate_spec(
+    spec: &ContainerSpec<'_>,
+    resolv_conf: &Path,
+    hosts: &Path,
+    devices: &[(&str, u64, u64)],
+) -> serde_json::Value {
     let args: Vec<String> = match spec.args {
         Some(args) => args.to_vec(),
         // Neither the Service nor the image declares a command: a placeholder
@@ -591,7 +621,7 @@ fn generate_spec(spec: &ContainerSpec<'_>, resolv_conf: &Path, hosts: &Path) -> 
         ],
     };
     let env: Vec<String> = spec.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
-    let devices: Vec<serde_json::Value> = DEVICES
+    let device_nodes: Vec<serde_json::Value> = devices
         .iter()
         .map(|(path, major, minor)| {
             serde_json::json!({
@@ -601,7 +631,7 @@ fn generate_spec(spec: &ContainerSpec<'_>, resolv_conf: &Path, hosts: &Path) -> 
         })
         .collect();
     let mut device_rules = vec![serde_json::json!({"allow": false, "access": "rwm"})];
-    for (_, major, minor) in DEVICES {
+    for (_, major, minor) in devices {
         device_rules.push(serde_json::json!({
             "allow": true, "type": "c", "major": major, "minor": minor, "access": "rwm"
         }));
@@ -635,7 +665,7 @@ fn generate_spec(spec: &ContainerSpec<'_>, resolv_conf: &Path, hosts: &Path) -> 
     // The standard device nodes the host already has: an empty /dev tmpfs
     // breaks every image that redirects to /dev/null or reads /dev/urandom, and
     // a tun device needs /dev/net/tun to exist.
-    for (path, _, _) in DEVICES {
+    for (path, _, _) in devices {
         mounts.push(serde_json::json!({
             "destination": path, "type": "bind", "source": path,
             "options": ["rbind", "rprivate", "rw", "nosuid", "noexec"]
@@ -689,7 +719,7 @@ fn generate_spec(spec: &ContainerSpec<'_>, resolv_conf: &Path, hosts: &Path) -> 
                 {"type": "uts"},
                 {"type": "mount"}
             ],
-            "devices": devices,
+            "devices": device_nodes,
             // The device cgroup denies everything by default, and the nodes
             // above are not added to its allowlist automatically: each one
             // needs its own allow rule or opening it fails with EPERM.
@@ -770,6 +800,7 @@ mod tests {
             &s,
             Path::new("/run/roddare/bundles/web/resolv.conf"),
             Path::new("/run/roddare/bundles/web/hosts"),
+            &DEVICES,
         );
 
         let namespaces = config["linux"]["namespaces"].as_array().unwrap();
@@ -805,6 +836,7 @@ mod tests {
             &s,
             Path::new("/run/roddare/bundles/web/resolv.conf"),
             Path::new("/run/roddare/bundles/web/hosts"),
+            &DEVICES,
         );
         let capabilities = &config["process"]["capabilities"];
         for set in ["bounding", "effective", "inheritable", "permitted"] {
@@ -835,6 +867,7 @@ mod tests {
             &s,
             Path::new("/run/roddare/bundles/web/resolv.conf"),
             Path::new("/run/roddare/bundles/web/hosts"),
+            &DEVICES,
         );
         let capabilities = &config["process"]["capabilities"];
         for set in ["bounding", "effective", "inheritable", "permitted"] {
@@ -862,6 +895,7 @@ mod tests {
             &s,
             Path::new("/run/roddare/bundles/web/resolv.conf"),
             Path::new("/run/roddare/bundles/web/hosts"),
+            &DEVICES,
         );
         // The rootfs is an overlay: the container may write to its own layer.
         assert_eq!(config["root"]["readonly"], false);
@@ -941,6 +975,43 @@ mod tests {
     }
 
     #[test]
+    fn spec_leaves_out_a_device_node_the_machine_lacks() {
+        let env: [(String, String); 0] = [];
+        let s = spec(None, &env);
+        let without_tun: Vec<(&str, u64, u64)> = DEVICES
+            .iter()
+            .copied()
+            .filter(|(path, _, _)| *path != "/dev/net/tun")
+            .collect();
+        let config = generate_spec(
+            &s,
+            Path::new("/run/roddare/bundles/web/resolv.conf"),
+            Path::new("/run/roddare/bundles/web/hosts"),
+            &without_tun,
+        );
+        // A bind mount of a path the Machine does not have fails the whole
+        // container start, so a node the host lacks is absent everywhere.
+        let mounts = config["mounts"].as_array().unwrap();
+        assert!(!mounts.iter().any(|m| m["destination"] == "/dev/net/tun"));
+        assert!(
+            !config["linux"]["devices"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d["path"] == "/dev/net/tun")
+        );
+        assert!(
+            !config["linux"]["resources"]["devices"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["allow"] == true && r["major"] == 10 && r["minor"] == 200)
+        );
+        // The rest of the standard nodes are still there.
+        assert!(mounts.iter().any(|m| m["destination"] == "/dev/null"));
+    }
+
+    #[test]
     fn spec_mounts_the_declared_volumes_at_their_paths() {
         let env: [(String, String); 0] = [];
         let mounts = [BindMount {
@@ -956,6 +1027,7 @@ mod tests {
             &s,
             Path::new("/run/roddare/bundles/web/resolv.conf"),
             Path::new("/run/roddare/bundles/web/hosts"),
+            &DEVICES,
         );
         let mounts = config["mounts"].as_array().unwrap();
         let volume = mounts
@@ -990,6 +1062,7 @@ mod tests {
             &s,
             Path::new("/run/roddare/bundles/web/resolv.conf"),
             Path::new("/run/roddare/bundles/web/hosts"),
+            &DEVICES,
         );
         let mounts = config["mounts"].as_array().unwrap();
         let file = mounts
@@ -1013,7 +1086,12 @@ mod tests {
         // read it as a crash and restart-loop); the placeholder sleeps.
         let env: [(String, String); 0] = [];
         let s = spec(None, &env);
-        let config = generate_spec(&s, Path::new("/x/resolv.conf"), Path::new("/x/hosts"));
+        let config = generate_spec(
+            &s,
+            Path::new("/x/resolv.conf"),
+            Path::new("/x/hosts"),
+            &DEVICES,
+        );
         let args = config["process"]["args"].as_array().unwrap();
         assert!(
             args.iter()
