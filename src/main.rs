@@ -569,9 +569,9 @@ async fn main() -> Result<()> {
                 println!(
                     "bridge {} up ({}{})",
                     infra::network::BRIDGE_NAME,
-                    infra::network::gateway_for(subnet_index),
+                    infra::network::gateway_ipv4_for(subnet_index),
                     if ipv6 {
-                        format!(", {}", infra::network::gateway6_for(subnet_index))
+                        format!(", {}", infra::network::gateway_ipv6_for(subnet_index))
                     } else {
                         String::new()
                     }
@@ -672,11 +672,11 @@ async fn cmd_init(
             let mut bound_v6 = false;
             loop {
                 if !bound_v4
-                    && let Some(ip) = coord.own_lan_ip().await
-                    && let Ok(ip) = ip.parse::<std::net::Ipv4Addr>()
-                    && ip != std::net::Ipv4Addr::LOCALHOST
+                    && let Some(ipv4) = coord.own_lan_ipv4().await
+                    && let Ok(ipv4) = ipv4.parse::<std::net::Ipv4Addr>()
+                    && ipv4 != std::net::Ipv4Addr::LOCALHOST
                 {
-                    let addr = SocketAddr::new(std::net::IpAddr::V4(ip), port);
+                    let addr = SocketAddr::new(std::net::IpAddr::V4(ipv4), port);
                     if let Ok(listener) = tokio::net::TcpListener::bind(addr).await {
                         eprintln!("roddare: external LAN listener on http://{addr}");
                         spawn_external_listener(router.clone(), listener, tls_clone.clone());
@@ -684,10 +684,10 @@ async fn cmd_init(
                     }
                 }
                 if !bound_v6
-                    && let Some(ip) = coord.own_lan_ipv6().await
-                    && let Ok(ip) = ip.parse::<std::net::Ipv6Addr>()
+                    && let Some(ipv6) = coord.own_lan_ipv6().await
+                    && let Ok(ipv6) = ipv6.parse::<std::net::Ipv6Addr>()
                 {
-                    let addr = SocketAddr::new(std::net::IpAddr::V6(ip), port);
+                    let addr = SocketAddr::new(std::net::IpAddr::V6(ipv6), port);
                     if let Ok(listener) = tokio::net::TcpListener::bind(addr).await {
                         eprintln!("roddare: external LAN listener on http://{addr}");
                         spawn_external_listener(router.clone(), listener, tls_clone.clone());
@@ -730,7 +730,7 @@ async fn cmd_init(
                     if !bound_v6 && coord.own_lan_ipv6().await.is_some() {
                         let addr: SocketAddr = format!(
                             "[{}]:{COORDINATOR_PORT}",
-                            infra::network::gateway6_for(index)
+                            infra::network::gateway_ipv6_for(index)
                         )
                         .parse()
                         .expect("IPv6 bridge gateway address");
@@ -783,10 +783,10 @@ async fn cmd_init(
 }
 
 /// Format an IP for a URL authority: IPv6 addresses need brackets.
-fn url_host(ip: std::net::IpAddr) -> String {
-    match ip {
-        std::net::IpAddr::V4(ip) => ip.to_string(),
-        std::net::IpAddr::V6(ip) => format!("[{ip}]"),
+fn url_host(addr: std::net::IpAddr) -> String {
+    match addr {
+        std::net::IpAddr::V4(ipv4) => ipv4.to_string(),
+        std::net::IpAddr::V6(ipv6) => format!("[{ipv6}]"),
     }
 }
 

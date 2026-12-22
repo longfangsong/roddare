@@ -52,43 +52,43 @@ const CHAIN_INPUT: (&str, &str) = ("input", "type filter hook input priority 0; 
 
 /// The cluster-wide subnet space: Machine `index` owns `10.<index>.0/24`
 /// (ADR 0006). Index 0 is unused so no subnet reads as a network address.
-pub const SUBNET_BASE: &str = "10";
+pub const SUBNET_IPV4_BASE: &str = "10";
 
 /// The cluster-wide IPv6 ULA subnet space: Machine `index` owns
 /// `fd00:<index>::/64` (ADR 0013), mirroring the IPv4 per-Machine /24.
-pub const SUBNET6_BASE: &str = "fd00";
+pub const SUBNET_IPV6_BASE: &str = "fd00";
 
 /// The bridge subnet prefix for one Machine, without the prefix length:
 /// index 1 → `10.1.0`, index 2 → `10.2.0`.
-pub fn subnet_prefix(index: u8) -> String {
-    format!("{SUBNET_BASE}.{index}.0")
+pub fn subnet_prefix_ipv4(index: u8) -> String {
+    format!("{SUBNET_IPV4_BASE}.{index}.0")
 }
 
 /// The bridge's own IPv4 address on a Machine's subnet; Instances default-route here.
-pub fn gateway_for(index: u8) -> String {
-    format!("{}.1", subnet_prefix(index))
+pub fn gateway_ipv4_for(index: u8) -> String {
+    format!("{}.1", subnet_prefix_ipv4(index))
 }
 
 /// The full IPv4 CIDR of one Machine's subnet, for routes and NAT rules: the
 /// network address (`10.7.0.0`), not the prefix with the host octet dropped.
-pub fn subnet_cidr(index: u8) -> String {
-    format!("{}.0/24", subnet_prefix(index))
+pub fn subnet_cidr_ipv4(index: u8) -> String {
+    format!("{}.0/24", subnet_prefix_ipv4(index))
 }
 
 /// The bridge's own IPv6 address on a Machine's ULA subnet.
-pub fn gateway6_for(index: u8) -> String {
-    format!("{SUBNET6_BASE}:{index}::1")
+pub fn gateway_ipv6_for(index: u8) -> String {
+    format!("{SUBNET_IPV6_BASE}:{index}::1")
 }
 
 /// The full IPv6 CIDR of one Machine's subnet, for routes and NAT rules.
-pub fn subnet_cidr6(index: u8) -> String {
-    format!("{SUBNET6_BASE}:{index}::/64")
+pub fn subnet_cidr_ipv6(index: u8) -> String {
+    format!("{SUBNET_IPV6_BASE}:{index}::/64")
 }
 
 /// An Instance's IPv6 address on this Machine's subnet, using the same host
 /// number as its IPv4 address so the two allocations cannot drift apart.
 pub fn instance_ipv6_for(index: u8, host: &str) -> String {
-    format!("{SUBNET6_BASE}:{index}::{host}")
+    format!("{SUBNET_IPV6_BASE}:{index}::{host}")
 }
 
 /// Where IP allocations are persisted, so a Keeper restart reuses addresses
@@ -100,7 +100,7 @@ const ALLOCATIONS_FILE: &str = "network-allocations.json";
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct InstanceNetwork {
     /// IPv4 address assigned to this Instance, e.g. `10.1.0.3`.
-    pub ip: String,
+    pub ipv4: String,
     /// IPv6 address assigned to this Instance, absent on an IPv4-only Machine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ipv6: Option<String>,
@@ -111,7 +111,7 @@ pub struct InstanceNetwork {
 /// One Service's persisted bridge allocation, both families (ADR 0013).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct InstanceAllocation {
-    pub ip: String,
+    pub ipv4: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ipv6: Option<String>,
 }
@@ -125,8 +125,8 @@ pub fn instance_addresses(service: &str, state_dir: &Path) -> Option<InstanceAll
 
 /// The IPv4 bridge address allocated to one Service, if wired up.
 #[allow(dead_code)]
-pub fn instance_ip(service: &str, state_dir: &Path) -> Option<String> {
-    instance_addresses(service, state_dir).map(|a| a.ip)
+pub fn instance_ipv4(service: &str, state_dir: &Path) -> Option<String> {
+    instance_addresses(service, state_dir).map(|a| a.ipv4)
 }
 
 /// The IPv6 bridge address allocated to one Service, if it has one.
@@ -142,33 +142,45 @@ pub fn instance_ipv6(service: &str, state_dir: &Path) -> Option<String> {
 /// masqueraded depends on which peers exist, so [`ensure_nat`] owns that and the
 /// Keeper calls both.
 pub fn ensure_bridge(subnet_index: u8, ipv6: bool) -> Result<()> {
-    let gateway = gateway_for(subnet_index);
-    let gateway6 = gateway6_for(subnet_index);
+    let gateway_ipv4 = gateway_ipv4_for(subnet_index);
+    let gateway_ipv6 = gateway_ipv6_for(subnet_index);
     if !device_exists(BRIDGE_NAME)? {
         run_ip(&["link", "add", BRIDGE_NAME, "type", "bridge"])?;
-        run_ip(&["addr", "add", &format!("{gateway}/24"), "dev", BRIDGE_NAME])?;
+        run_ip(&[
+            "addr",
+            "add",
+            &format!("{gateway_ipv4}/24"),
+            "dev",
+            BRIDGE_NAME,
+        ])?;
         if ipv6 {
             run_ip(&[
                 "-6",
                 "addr",
                 "add",
-                &format!("{gateway6}/64"),
+                &format!("{gateway_ipv6}/64"),
                 "dev",
                 BRIDGE_NAME,
             ])?;
         }
     } else {
-        if !bridge_has_address(BRIDGE_NAME, &gateway)? {
+        if !bridge_has_address(BRIDGE_NAME, &gateway_ipv4)? {
             // The bridge exists but on another subnet: this happens when a Machine
             // is re-indexed after its state was rebuilt. Flush rather than fail —
             // Instance addresses are re-derived from the allocation file anyway.
             let _ = Command::new("ip")
                 .args(["addr", "flush", "dev", BRIDGE_NAME])
                 .status();
-            run_ip(&["addr", "add", &format!("{gateway}/24"), "dev", BRIDGE_NAME])?;
+            run_ip(&[
+                "addr",
+                "add",
+                &format!("{gateway_ipv4}/24"),
+                "dev",
+                BRIDGE_NAME,
+            ])?;
         }
         if ipv6 {
-            if !bridge_has_address(BRIDGE_NAME, &gateway6)? {
+            if !bridge_has_address(BRIDGE_NAME, &gateway_ipv6)? {
                 let _ = Command::new("ip")
                     .args(["-6", "addr", "flush", "dev", BRIDGE_NAME, "scope", "global"])
                     .status();
@@ -176,13 +188,13 @@ pub fn ensure_bridge(subnet_index: u8, ipv6: bool) -> Result<()> {
                     "-6",
                     "addr",
                     "add",
-                    &format!("{gateway6}/64"),
+                    &format!("{gateway_ipv6}/64"),
                     "dev",
                     BRIDGE_NAME,
                 ])?;
             }
         } else {
-            // A degraded IPv4-only Machine must not keep a stale ULA gateway
+            // A degraded IPv4-only Machine must not keep a stale ULA gateway_ipv4
             // from an earlier run on the same bridge.
             let _ = Command::new("ip")
                 .args(["-6", "addr", "flush", "dev", BRIDGE_NAME, "scope", "global"])
@@ -226,7 +238,7 @@ pub fn ensure_bridge(subnet_index: u8, ipv6: bool) -> Result<()> {
 /// Also masquerades traffic the Machine itself sends to an Instance with a
 /// loopback source — the packet leaves with `127.0.0.1` as its source, which an
 /// Instance would drop as a martian arriving on its `eth0`; masquerading it to
-/// the bridge gateway is what Docker does for `-p 127.0.0.1:…`. Harmless when
+/// the bridge gateway_ipv4 is what Docker does for `-p 127.0.0.1:…`. Harmless when
 /// no Machine port exists.
 ///
 /// The whole chain is replaced in one transaction, so repeated calls (every
@@ -241,37 +253,41 @@ pub fn ensure_nat(subnet_index: u8, peers: &[RoutingPeer], ipv6: bool) -> Result
 /// Instance subnet's outbound masquerade with peer subnets excluded. IPv6 gets
 /// the symmetric NAT66 rules when the Machine is dual-stack.
 fn nat_rules(subnet_index: u8, peers: &[RoutingPeer], ipv6: bool) -> Vec<String> {
-    let own_cidr = subnet_cidr(subnet_index);
-    let peer_cidrs: Vec<String> = peers
+    let own_cidr_ipv4 = subnet_cidr_ipv4(subnet_index);
+    let peer_cidrs_ipv4: Vec<String> = peers
         .iter()
         .filter(|peer| peer.subnet_index != subnet_index)
-        .map(|peer| subnet_cidr(peer.subnet_index))
+        .map(|peer| subnet_cidr_ipv4(peer.subnet_index))
         .collect();
 
     let mut rules = vec!["ip saddr 127.0.0.0/8 ip daddr != 127.0.0.0/8 masquerade".to_string()];
     // Traffic for a peer's subnet goes over the LAN as-is: it is already
     // cluster-unique and masquerading it would hide the sender from the peer.
-    let not_peer = if peer_cidrs.is_empty() {
+    let not_peer_ipv4 = if peer_cidrs_ipv4.is_empty() {
         String::new()
     } else {
-        format!("ip daddr != {{ {} }} ", peer_cidrs.join(", "))
+        format!("ip daddr != {{ {} }} ", peer_cidrs_ipv4.join(", "))
     };
-    rules.push(format!("ip saddr {own_cidr} {not_peer}masquerade"));
+    rules.push(format!(
+        "ip saddr {own_cidr_ipv4} {not_peer_ipv4}masquerade"
+    ));
 
     if ipv6 {
-        let own_cidr6 = subnet_cidr6(subnet_index);
-        let peer_cidrs6: Vec<String> = peers
+        let own_cidr_ipv6 = subnet_cidr_ipv6(subnet_index);
+        let peer_cidrs_ipv6: Vec<String> = peers
             .iter()
             .filter(|peer| peer.subnet_index != subnet_index)
-            .map(|peer| subnet_cidr6(peer.subnet_index))
+            .map(|peer| subnet_cidr_ipv6(peer.subnet_index))
             .collect();
         rules.push("ip6 saddr ::1 ip6 daddr != ::1 masquerade".to_string());
-        let not_peer6 = if peer_cidrs6.is_empty() {
+        let not_peer_ipv6 = if peer_cidrs_ipv6.is_empty() {
             String::new()
         } else {
-            format!("ip6 daddr != {{ {} }} ", peer_cidrs6.join(", "))
+            format!("ip6 daddr != {{ {} }} ", peer_cidrs_ipv6.join(", "))
         };
-        rules.push(format!("ip6 saddr {own_cidr6} {not_peer6}masquerade"));
+        rules.push(format!(
+            "ip6 saddr {own_cidr_ipv6} {not_peer_ipv6}masquerade"
+        ));
     }
     rules
 }
@@ -280,27 +296,27 @@ fn nat_rules(subnet_index: u8, peers: &[RoutingPeer], ipv6: bool) -> Vec<String>
 /// route (a peer whose LAN IP changed via DHCP keeps working once this runs).
 /// Idempotent: an already-correct route is left alone.
 pub fn ensure_route(peer: &crate::domain::RoutingPeer, ipv6: bool) -> Result<()> {
-    let dest = subnet_cidr(peer.subnet_index);
+    let dest = subnet_cidr_ipv4(peer.subnet_index);
     if let Ok(out) = Command::new("ip").args(["route", "get", &dest]).output() {
         let text = String::from_utf8_lossy(&out.stdout);
-        if text.contains(&format!("via {}", peer.lan_ip)) {
+        if text.contains(&format!("via {}", peer.lan_ipv4)) {
             // IPv4 is already correct; fall through to check IPv6 below.
         } else {
             let _ = Command::new("ip").args(["route", "del", &dest]).status();
-            run_ip(&["route", "add", &dest, "via", &peer.lan_ip])?;
+            run_ip(&["route", "add", &dest, "via", &peer.lan_ipv4])?;
         }
     } else {
-        run_ip(&["route", "add", &dest, "via", &peer.lan_ip])?;
+        run_ip(&["route", "add", &dest, "via", &peer.lan_ipv4])?;
     }
     if ipv6 {
-        let dest6 = subnet_cidr6(peer.subnet_index);
+        let dest_ipv6 = subnet_cidr_ipv6(peer.subnet_index);
         if let Some(lan_ipv6) = &peer.lan_ipv6 {
             // `replace` is idempotent and also fixes a stale next hop.
-            run_ip(&["-6", "route", "replace", &dest6, "via", lan_ipv6])?;
+            run_ip(&["-6", "route", "replace", &dest_ipv6, "via", lan_ipv6])?;
         } else {
             // The peer degraded to IPv4-only: drop any stale IPv6 route.
             let _ = Command::new("ip")
-                .args(["-6", "route", "del", &dest6])
+                .args(["-6", "route", "del", &dest_ipv6])
                 .status();
         }
     }
@@ -308,7 +324,7 @@ pub fn ensure_route(peer: &crate::domain::RoutingPeer, ipv6: bool) -> Result<()>
 }
 
 /// Let Instances query the in-Machine DNS responder, which listens on the bridge
-/// gateway's port 53: a container's query arrives on the host's INPUT hook, so a
+/// gateway_ipv4's port 53: a container's query arrives on the host's INPUT hook, so a
 /// host firewall with a DROP policy would otherwise swallow it.
 ///
 /// A host firewall of its own (a DROP policy in another table) still wins: an
@@ -321,15 +337,15 @@ pub fn ensure_dns_reachable(subnet_index: u8, ipv6: bool) -> Result<()> {
 /// The `input` rules allowing Instances to query the DNS responder on their
 /// bridge gateways.
 fn dns_reachability_rules(subnet_index: u8, ipv6: bool) -> Vec<String> {
-    let cidr = subnet_cidr(subnet_index);
+    let cidr_ipv4 = subnet_cidr_ipv4(subnet_index);
     let mut rules = vec![
-        format!("ip saddr {cidr} udp dport 53 accept"),
-        format!("ip saddr {cidr} tcp dport 53 accept"),
+        format!("ip saddr {cidr_ipv4} udp dport 53 accept"),
+        format!("ip saddr {cidr_ipv4} tcp dport 53 accept"),
     ];
     if ipv6 {
-        let cidr6 = subnet_cidr6(subnet_index);
-        rules.push(format!("ip6 saddr {cidr6} udp dport 53 accept"));
-        rules.push(format!("ip6 saddr {cidr6} tcp dport 53 accept"));
+        let cidr_ipv6 = subnet_cidr_ipv6(subnet_index);
+        rules.push(format!("ip6 saddr {cidr_ipv6} udp dport 53 accept"));
+        rules.push(format!("ip6 saddr {cidr_ipv6} tcp dport 53 accept"));
     }
     rules
 }
@@ -352,10 +368,10 @@ pub type PortForward = (String, Option<String>, Vec<MachinePort>);
 pub fn apply_machine_ports(desired: &BTreeMap<String, PortForward>) -> Result<()> {
     let mut prerouting = Vec::new();
     let mut output = Vec::new();
-    for (service, (instance_ip, instance_ipv6, ports)) in desired {
+    for (service, (instance_ipv4, instance_ipv6, ports)) in desired {
         for port in ports {
             let (lan, local) =
-                machine_port_rules(service, instance_ip, instance_ipv6.as_deref(), port);
+                machine_port_rules(service, instance_ipv4, instance_ipv6.as_deref(), port);
             prerouting.extend(lan);
             output.extend(local);
         }
@@ -375,28 +391,29 @@ pub fn apply_machine_ports(desired: &BTreeMap<String, PortForward>) -> Result<()
 /// in `nft list table inet roddare`.
 fn machine_port_rules(
     service: &str,
-    instance_ip: &str,
+    instance_ipv4: &str,
     instance_ipv6: Option<&str>,
     port: &MachinePort,
 ) -> (Vec<String>, Vec<String>) {
     let protocol = port.protocol.as_str();
     let number = port.port;
     let tag = format!("roddare-{service}-{protocol}-{number}");
-    let to_instance = format!("dnat to {instance_ip}:{number} comment \"{tag}\"");
-    let to_instance6 = instance_ipv6.map(|ip| format!("dnat to [{ip}]:{number} comment \"{tag}\""));
+    let to_instance_ipv4 = format!("dnat to {instance_ipv4}:{number} comment \"{tag}\"");
+    let to_instance_ipv6 =
+        instance_ipv6.map(|ipv6| format!("dnat to [{ipv6}]:{number} comment \"{tag}\""));
 
     let mut prerouting = Vec::new();
     let mut output = Vec::new();
     match port.bind {
         PortBind::Any => {
             let rule = format!(
-                "meta nfproto ipv4 fib daddr type local {protocol} dport {number} {to_instance}"
+                "meta nfproto ipv4 fib daddr type local {protocol} dport {number} {to_instance_ipv4}"
             );
             prerouting.push(rule.clone());
             output.push(rule);
-            if let Some(to_instance6) = &to_instance6 {
+            if let Some(to_instance_ipv6) = &to_instance_ipv6 {
                 let rule = format!(
-                    "meta nfproto ipv6 fib daddr type local {protocol} dport {number} {to_instance6}"
+                    "meta nfproto ipv6 fib daddr type local {protocol} dport {number} {to_instance_ipv6}"
                 );
                 prerouting.push(rule.clone());
                 output.push(rule);
@@ -407,11 +424,11 @@ fn machine_port_rules(
         // and is left alone.
         PortBind::Loopback => {
             output.push(format!(
-                "ip daddr 127.0.0.1 {protocol} dport {number} {to_instance}"
+                "ip daddr 127.0.0.1 {protocol} dport {number} {to_instance_ipv4}"
             ));
-            if let Some(to_instance6) = &to_instance6 {
+            if let Some(to_instance_ipv6) = &to_instance_ipv6 {
                 output.push(format!(
-                    "ip6 daddr ::1 {protocol} dport {number} {to_instance6}"
+                    "ip6 daddr ::1 {protocol} dport {number} {to_instance_ipv6}"
                 ));
             }
         }
@@ -435,25 +452,25 @@ pub fn setup_instance(
     // Reuse an allocation for this Service if one exists (Keeper restart with
     // the Instance still assigned): the addresses must stay stable so callers'
     // DNS entries do not flap.
-    let (ip, ipv6_addr) = match allocations.get(service) {
+    let (ipv4, ipv6_address) = match allocations.get(service) {
         Some(existing) => {
-            let ipv6_addr = if ipv6 {
+            let ipv6_address = if ipv6 {
                 existing.ipv6.clone().or_else(|| {
-                    host_octet(&existing.ip).map(|host| instance_ipv6_for(subnet_index, host))
+                    host_octet(&existing.ipv4).map(|host| instance_ipv6_for(subnet_index, host))
                 })
             } else {
                 None
             };
-            (existing.ip.clone(), ipv6_addr)
+            (existing.ipv4.clone(), ipv6_address)
         }
         None => {
-            let ip = next_free_ip(&allocations, subnet_index)?;
-            let ipv6_addr = if ipv6 {
-                host_octet(&ip).map(|host| instance_ipv6_for(subnet_index, host))
+            let ipv4 = next_free_ipv4(&allocations, subnet_index)?;
+            let ipv6_address = if ipv6 {
+                host_octet(&ipv4).map(|host| instance_ipv6_for(subnet_index, host))
             } else {
                 None
             };
-            (ip, ipv6_addr)
+            (ipv4, ipv6_address)
         }
     };
 
@@ -507,11 +524,11 @@ pub fn setup_instance(
         "ip",
         "addr",
         "add",
-        &format!("{ip}/24"),
+        &format!("{ipv4}/24"),
         "dev",
         "eth0",
     ])?;
-    if let Some(ipv6_addr) = &ipv6_addr {
+    if let Some(ipv6_address) = &ipv6_address {
         run_ip(&[
             "netns",
             "exec",
@@ -520,7 +537,7 @@ pub fn setup_instance(
             "-6",
             "addr",
             "add",
-            &format!("{ipv6_addr}/64"),
+            &format!("{ipv6_address}/64"),
             "dev",
             "eth0",
         ])?;
@@ -535,9 +552,9 @@ pub fn setup_instance(
         "add",
         "default",
         "via",
-        &gateway_for(subnet_index),
+        &gateway_ipv4_for(subnet_index),
     ])?;
-    if ipv6_addr.is_some() {
+    if ipv6_address.is_some() {
         run_ip(&[
             "netns",
             "exec",
@@ -548,22 +565,22 @@ pub fn setup_instance(
             "add",
             "default",
             "via",
-            &gateway6_for(subnet_index),
+            &gateway_ipv6_for(subnet_index),
         ])?;
     }
 
     allocations.insert(
         service.to_string(),
         InstanceAllocation {
-            ip: ip.clone(),
-            ipv6: ipv6_addr.clone(),
+            ipv4: ipv4.clone(),
+            ipv6: ipv6_address.clone(),
         },
     );
     save_allocations(state_dir, &allocations)?;
 
     Ok(InstanceNetwork {
-        ip,
-        ipv6: ipv6_addr,
+        ipv4,
+        ipv6: ipv6_address,
         netns,
     })
 }
@@ -615,31 +632,31 @@ fn ifname_tag(service: &str) -> String {
 
 /// The host part of an IPv4 bridge address, e.g. `10.1.0.2` → `"2"`. Used to
 /// derive the matching IPv6 host part so both families stay in step.
-fn host_octet(ip: &str) -> Option<&str> {
-    ip.rsplit('.').next().filter(|host| !host.is_empty())
+fn host_octet(ipv4: &str) -> Option<&str> {
+    ipv4.rsplit('.').next().filter(|host| !host.is_empty())
 }
 
 /// The next address on this Machine's subnet that is not already allocated and
-/// not the gateway. Scans from `.2` upward; at cluster scale (tens of Instances
+/// not the gateway_ipv4. Scans from `.2` upward; at cluster scale (tens of Instances
 /// per Machine) a linear scan is instant.
-fn next_free_ip(
+fn next_free_ipv4(
     allocations: &BTreeMap<String, InstanceAllocation>,
     subnet_index: u8,
 ) -> Result<String> {
-    let prefix = subnet_prefix(subnet_index);
-    let gateway = gateway_for(subnet_index);
+    let prefix = subnet_prefix_ipv4(subnet_index);
+    let gateway_ipv4 = gateway_ipv4_for(subnet_index);
     let taken: std::collections::HashSet<&str> =
-        allocations.values().map(|a| a.ip.as_str()).collect();
+        allocations.values().map(|a| a.ipv4.as_str()).collect();
     for host in 2..=254u8 {
         let candidate = format!("{prefix}.{host}");
-        if candidate == gateway || taken.contains(candidate.as_str()) {
+        if candidate == gateway_ipv4 || taken.contains(candidate.as_str()) {
             continue;
         }
         return Ok(candidate);
     }
     bail!(
         "no free addresses left in {}/24",
-        subnet_prefix(subnet_index)
+        subnet_prefix_ipv4(subnet_index)
     )
 }
 
@@ -676,12 +693,12 @@ fn save_allocations(
 
 /// Whether a device already carries this address, so `ensure_bridge` can tell an
 /// existing-but-wrong subnet from a correct one without parsing much.
-fn bridge_has_address(name: &str, cidr: &str) -> Result<bool> {
+fn bridge_has_address(name: &str, cidr_ipv4: &str) -> Result<bool> {
     let out = Command::new("ip")
         .args(["addr", "show", "dev", name])
         .output()
         .context("reading device addresses")?;
-    Ok(String::from_utf8_lossy(&out.stdout).contains(cidr))
+    Ok(String::from_utf8_lossy(&out.stdout).contains(cidr_ipv4))
 }
 
 /// Whether a network namespace with this name exists.
@@ -778,12 +795,12 @@ mod tests {
         // `prerouting` catches clients on the LAN; a connection the Machine
         // itself makes never reaches it, so `output` is needed too. Both
         // families are forwarded, each DNATing to the matching Instance address.
-        let expected_v4 = "meta nfproto ipv4 fib daddr type local tcp dport 3425 \
+        let expected_ipv4 = "meta nfproto ipv4 fib daddr type local tcp dport 3425 \
              dnat to 10.1.0.2:3425 comment \"roddare-web-tcp-3425\"";
-        let expected_v6 = "meta nfproto ipv6 fib daddr type local tcp dport 3425 \
+        let expected_ipv6 = "meta nfproto ipv6 fib daddr type local tcp dport 3425 \
              dnat to [fd00:1::2]:3425 comment \"roddare-web-tcp-3425\"";
-        assert_eq!(lan, vec![expected_v4, expected_v6]);
-        assert_eq!(local, vec![expected_v4, expected_v6]);
+        assert_eq!(lan, vec![expected_ipv4, expected_ipv6]);
+        assert_eq!(local, vec![expected_ipv4, expected_ipv6]);
     }
 
     #[test]
@@ -841,15 +858,15 @@ mod tests {
     fn subnet_math_gives_each_machine_its_own_slice() {
         // ADR 0006: index N owns 10.N.0/24 and the bridge is .1. Index 0 is
         // never handed out, so no subnet reads as a network address.
-        assert_eq!(subnet_prefix(1), "10.1.0");
-        assert_eq!(subnet_prefix(254), "10.254.0");
-        assert_eq!(gateway_for(1), "10.1.0.1");
-        assert_eq!(gateway_for(42), "10.42.0.1");
-        assert_eq!(subnet_cidr(7), "10.7.0.0/24");
-        // ADR 0013: index N owns fd00:N::/64 with gateway ::1.
-        assert_eq!(gateway6_for(1), "fd00:1::1");
-        assert_eq!(gateway6_for(42), "fd00:42::1");
-        assert_eq!(subnet_cidr6(7), "fd00:7::/64");
+        assert_eq!(subnet_prefix_ipv4(1), "10.1.0");
+        assert_eq!(subnet_prefix_ipv4(254), "10.254.0");
+        assert_eq!(gateway_ipv4_for(1), "10.1.0.1");
+        assert_eq!(gateway_ipv4_for(42), "10.42.0.1");
+        assert_eq!(subnet_cidr_ipv4(7), "10.7.0.0/24");
+        // ADR 0013: index N owns fd00:N::/64 with gateway_ipv4 ::1.
+        assert_eq!(gateway_ipv6_for(1), "fd00:1::1");
+        assert_eq!(gateway_ipv6_for(42), "fd00:42::1");
+        assert_eq!(subnet_cidr_ipv6(7), "fd00:7::/64");
         assert_eq!(instance_ipv6_for(3, "5"), "fd00:3::5");
     }
 
@@ -860,27 +877,27 @@ mod tests {
         allocations.insert(
             "web".into(),
             InstanceAllocation {
-                ip: "10.3.0.2".into(),
+                ipv4: "10.3.0.2".into(),
                 ipv6: None,
             },
         );
-        assert_eq!(next_free_ip(&allocations, 3).unwrap(), "10.3.0.3");
+        assert_eq!(next_free_ipv4(&allocations, 3).unwrap(), "10.3.0.3");
 
         allocations.insert(
             "api".into(),
             InstanceAllocation {
-                ip: "10.3.0.3".into(),
+                ipv4: "10.3.0.3".into(),
                 ipv6: None,
             },
         );
-        assert_eq!(next_free_ip(&allocations, 3).unwrap(), "10.3.0.4");
+        assert_eq!(next_free_ipv4(&allocations, 3).unwrap(), "10.3.0.4");
     }
 
     #[test]
     fn next_free_ip_never_returns_the_gateway() {
         // Even with nothing allocated, .1 is the bridge itself.
         let allocations = BTreeMap::new();
-        assert_eq!(next_free_ip(&allocations, 1).unwrap(), "10.1.0.2");
+        assert_eq!(next_free_ipv4(&allocations, 1).unwrap(), "10.1.0.2");
     }
 
     #[test]
@@ -891,11 +908,11 @@ mod tests {
         allocations.insert(
             "web".into(),
             InstanceAllocation {
-                ip: "10.1.0.2".into(),
+                ipv4: "10.1.0.2".into(),
                 ipv6: None,
             },
         );
-        assert_eq!(next_free_ip(&allocations, 2).unwrap(), "10.2.0.2");
+        assert_eq!(next_free_ipv4(&allocations, 2).unwrap(), "10.2.0.2");
     }
 
     #[test]
@@ -905,12 +922,12 @@ mod tests {
             allocations.insert(
                 format!("svc{host}"),
                 InstanceAllocation {
-                    ip: format!("10.9.0.{host}"),
+                    ipv4: format!("10.9.0.{host}"),
                     ipv6: None,
                 },
             );
         }
-        assert!(next_free_ip(&allocations, 9).is_err());
+        assert!(next_free_ipv4(&allocations, 9).is_err());
     }
 
     #[test]
@@ -922,7 +939,7 @@ mod tests {
         allocations.insert(
             "web".to_string(),
             InstanceAllocation {
-                ip: "10.200.0.2".to_string(),
+                ipv4: "10.200.0.2".to_string(),
                 ipv6: Some("fd00:200::2".to_string()),
             },
         );
@@ -943,18 +960,18 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("roddare-net-ip-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
 
-        assert_eq!(instance_ip("web", &dir), None);
+        assert_eq!(instance_ipv4("web", &dir), None);
         assert_eq!(instance_ipv6("web", &dir), None);
         let mut allocations = BTreeMap::new();
         allocations.insert(
             "web".to_string(),
             InstanceAllocation {
-                ip: "10.4.0.2".to_string(),
+                ipv4: "10.4.0.2".to_string(),
                 ipv6: Some("fd00:4::2".to_string()),
             },
         );
         save_allocations(&dir, &allocations).unwrap();
-        assert_eq!(instance_ip("web", &dir).as_deref(), Some("10.4.0.2"));
+        assert_eq!(instance_ipv4("web", &dir).as_deref(), Some("10.4.0.2"));
         assert_eq!(instance_ipv6("web", &dir).as_deref(), Some("fd00:4::2"));
 
         std::fs::remove_dir_all(&dir).unwrap();
@@ -964,7 +981,7 @@ mod tests {
     fn nat_rules_masquerade_both_families_and_exclude_peer_subnets() {
         let peer = RoutingPeer {
             subnet_index: 2,
-            lan_ip: "192.168.1.11".into(),
+            lan_ipv4: "192.168.1.11".into(),
             lan_ipv6: Some("fd00::11".into()),
         };
         let dual = nat_rules(1, std::slice::from_ref(&peer), true);

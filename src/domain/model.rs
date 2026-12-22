@@ -71,7 +71,7 @@ pub struct DnsEntry {
     /// The Service name (without the `.roddare` suffix).
     pub name: String,
     /// The Instance's IPv4 bridge address as a dotted-quad string.
-    pub ip: String,
+    pub ipv4: String,
     /// The Instance's IPv6 bridge address, absent on an IPv4-only Machine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ipv6: Option<String>,
@@ -86,7 +86,7 @@ pub struct RoutingPeer {
     /// `fd00:<index>::/64` (ADR 0006, ADR 0013).
     pub subnet_index: u8,
     /// The peer's IPv4 LAN address, the next hop for its IPv4 subnet.
-    pub lan_ip: String,
+    pub lan_ipv4: String,
     /// The peer's IPv6 LAN address, the next hop for its IPv6 subnet; absent
     /// on an IPv4-only peer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -116,7 +116,7 @@ pub struct InstanceReport {
     /// up. This is what DNS entries are built from (ADR 0006); `None` while the
     /// Instance is still pulling or has no namespace yet.
     #[serde(default)]
-    pub ip: Option<String>,
+    pub ipv4: Option<String>,
     /// The Instance's IPv6 bridge address; absent on an IPv4-only Machine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ipv6: Option<String>,

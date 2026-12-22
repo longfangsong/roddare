@@ -61,12 +61,12 @@ def main() -> None:
     lib.roddare("service", "run", "web2", "--image", "httpd:alpine")
     lib.wait_service_state("web1", "running", 90)
     lib.wait_service_state("web2", "running", 90)
-    lib.retry(30, "web1 has a network address", lambda: lib.instance_ip("web1"))
-    lib.retry(30, "web2 has a network address", lambda: lib.instance_ip("web2"))
+    lib.retry(30, "web1 has a network address", lambda: lib.instance_ipv4("web1"))
+    lib.retry(30, "web2 has a network address", lambda: lib.instance_ipv4("web2"))
 
     hosts = {
-        "web1.roddare": lib.instance_ip("web1"),
-        "web2.roddare": lib.instance_ip("web2"),
+        "web1.roddare": lib.instance_ipv4("web1"),
+        "web2.roddare": lib.instance_ipv4("web2"),
         "udpecho.roddare": "127.0.0.1",
     }
     ipv6 = lib.ipv6_available()

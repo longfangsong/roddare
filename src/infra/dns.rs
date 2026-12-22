@@ -244,19 +244,19 @@ fn build_reply(query: &[u8], question_end: usize, rcode: u8, answers: &[AnswerRe
     for answer in answers {
         out.extend_from_slice(&[0xC0, 0x0C]);
         match answer {
-            AnswerRecord::A(ip) => {
+            AnswerRecord::A(ipv4) => {
                 out.extend_from_slice(&TYPE_A.to_be_bytes());
                 out.extend_from_slice(&CLASS_IN.to_be_bytes());
                 out.extend_from_slice(&TTL_SECS.to_be_bytes());
                 out.extend_from_slice(&4u16.to_be_bytes());
-                out.extend_from_slice(&ip.octets());
+                out.extend_from_slice(&ipv4.octets());
             }
-            AnswerRecord::Aaaa(ip) => {
+            AnswerRecord::Aaaa(ipv6) => {
                 out.extend_from_slice(&TYPE_AAAA.to_be_bytes());
                 out.extend_from_slice(&CLASS_IN.to_be_bytes());
                 out.extend_from_slice(&TTL_SECS.to_be_bytes());
                 out.extend_from_slice(&16u16.to_be_bytes());
-                out.extend_from_slice(&ip.octets());
+                out.extend_from_slice(&ipv6.octets());
             }
         }
     }
@@ -341,7 +341,7 @@ mod tests {
     }
 
     #[test]
-    fn a_query_for_a_known_service_gets_its_bridge_ip() {
+    fn a_query_for_a_known_service_gets_its_bridge_ipv4() {
         let entries = entries(&[("web", "10.1.0.2", None)]);
         let q = query("web.roddare", TYPE_A);
         let reply = tokio::runtime::Runtime::new()

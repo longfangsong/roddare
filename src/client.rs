@@ -349,7 +349,7 @@ pub async fn list_machines(client: &Client, json: bool) -> Result<()> {
             // The LAN addresses are what an operator points clients at (a
             // Machine port lives there), so show them instead of the internal
             // subnet.
-            let ipv4 = m.lan_ip.clone().unwrap_or_else(|| "-".to_string());
+            let ipv4 = m.lan_ipv4.clone().unwrap_or_else(|| "-".to_string());
             let ipv6 = m.lan_ipv6.clone().unwrap_or_else(|| "-".to_string());
             vec![m.name.clone(), ipv4, ipv6, labels, heartbeat]
         })

@@ -378,7 +378,7 @@ pub struct MachineView {
     pub subnet_index: Option<u8>,
     /// The Machine's IPv4 LAN address as last reported by its Keeper; absent
     /// until the first heartbeat carries it.
-    pub lan_ip: Option<String>,
+    pub lan_ipv4: Option<String>,
     /// The Machine's IPv6 LAN address as last reported by its Keeper; absent
     /// on an IPv4-only Machine.
     #[serde(default, skip_serializing_if = "Option::is_none")]

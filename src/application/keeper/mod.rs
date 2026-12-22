@@ -121,7 +121,7 @@ pub async fn run(cfg: Config) -> Result<()> {
     // stable non-temporary addresses and prefers a ULA. Both are detected once
     // at startup: the operator guarantees stable LAN addresses, and drift
     // handling is backlog.
-    let lan_ip = detect_lan_ip().await.unwrap_or_else(|| {
+    let lan_ipv4 = detect_lan_ipv4().await.unwrap_or_else(|| {
         eprintln!(
             "roddare: WARNING: could not detect LAN address; peers cannot route to this Machine"
         );
@@ -129,14 +129,14 @@ pub async fn run(cfg: Config) -> Result<()> {
     });
     let lan_ipv6 = detect_lan_ipv6();
 
-    join(&http, &cfg, &detected, &lan_ip, lan_ipv6.as_deref()).await?;
+    join(&http, &cfg, &detected, &lan_ipv4, lan_ipv6.as_deref()).await?;
 
     eprintln!(
-        "roddare: Keeper for Machine '{}' joined {} (labels: {}, lan_ip: {}, lan_ipv6: {})",
+        "roddare: Keeper for Machine '{}' joined {} (labels: {}, lan_ipv4: {}, lan_ipv6: {})",
         cfg.machine,
         cfg.coordinator,
         format_labels(&detected),
-        lan_ip,
+        lan_ipv4,
         lan_ipv6.as_deref().unwrap_or("-")
     );
 
@@ -160,7 +160,7 @@ pub async fn run(cfg: Config) -> Result<()> {
         };
         let detected = detected.clone();
         let shared = shared.clone();
-        let lan_ip = lan_ip.clone();
+        let lan_ipv4 = lan_ipv4.clone();
         let lan_ipv6 = lan_ipv6.clone();
         let dns_entries = dns_entries.clone();
         tokio::spawn(async move {
@@ -170,7 +170,7 @@ pub async fn run(cfg: Config) -> Result<()> {
                     &cfg,
                     &detected,
                     &shared,
-                    &lan_ip,
+                    &lan_ipv4,
                     lan_ipv6.as_deref(),
                     &dns_entries,
                 )
@@ -257,13 +257,13 @@ pub async fn run(cfg: Config) -> Result<()> {
             let index = shared.lock().await.network.as_ref().map(|n| n.subnet_index);
             if let Some(index) = index {
                 let mut binds: Vec<IpAddr> = vec![
-                    network::gateway_for(index)
+                    network::gateway_ipv4_for(index)
                         .parse()
                         .context("bridge gateway address is not an IP")?,
                 ];
                 if keeper.ipv6 {
                     binds.push(
-                        network::gateway6_for(index)
+                        network::gateway_ipv6_for(index)
                             .parse()
                             .context("IPv6 bridge gateway address is not an IP")?,
                     );
@@ -312,7 +312,7 @@ fn detect_arch() -> String {
 
 /// Detect this Machine's IPv4 LAN address by connecting a UDP socket to a
 /// non-routable address. No packet is sent; the OS picks the source interface.
-async fn detect_lan_ip() -> Option<String> {
+async fn detect_lan_ipv4() -> Option<String> {
     let socket = tokio::net::UdpSocket::bind("0.0.0.0:0").await.ok()?;
     socket.connect("8.8.8.8:80").await.ok()?;
     let addr = socket.local_addr().ok()?;
@@ -369,16 +369,16 @@ fn pick_ipv6_lan_address(
             let Some(local) = addr.get("local").and_then(|v| v.as_str()) else {
                 continue;
             };
-            let Ok(ip) = local.parse::<Ipv6Addr>() else {
+            let Ok(ipv6) = local.parse::<Ipv6Addr>() else {
                 continue;
             };
-            if ip.is_loopback() || ip.is_unicast_link_local() {
+            if ipv6.is_loopback() || ipv6.is_unicast_link_local() {
                 continue;
             }
-            let is_ula = (ip.segments()[0] & 0xfe00) == 0xfc00;
-            let is_global = (ip.segments()[0] & 0xe000) == 0x2000;
+            let is_ula = (ipv6.segments()[0] & 0xfe00) == 0xfc00;
+            let is_global = (ipv6.segments()[0] & 0xe000) == 0x2000;
             if is_ula || is_global {
-                candidates.push((is_ula, name.to_string(), ip));
+                candidates.push((is_ula, name.to_string(), ipv6));
             }
         }
     }
@@ -394,7 +394,7 @@ fn pick_ipv6_lan_address(
     }
     // ULA first (operator-provided and independent of ISP prefixes), then global.
     candidates.sort_by_key(|(is_ula, _, _)| !*is_ula);
-    candidates.first().map(|(_, _, ip)| ip.to_string())
+    candidates.first().map(|(_, _, ipv6)| ipv6.to_string())
 }
 
 /// The interface the kernel would use for an outbound IPv6 route, falling back

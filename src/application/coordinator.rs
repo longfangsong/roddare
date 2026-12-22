@@ -134,10 +134,10 @@ impl CoordinatorAppService {
     /// cluster subnet (`10.<index>.0.0/24` or `fd00:<index>::/64`) or an
     /// already-joined Machine's LAN address (ADR 0008, ADR 0013). Everything
     /// else is outside and needs an Access key.
-    pub async fn is_in_cluster_source(&self, ip: IpAddr) -> bool {
+    pub async fn is_in_cluster_source(&self, addr: IpAddr) -> bool {
         let desired = self.desired.lock().await;
         let observed = self.observed.lock().await;
-        match ip {
+        match addr {
             IpAddr::V4(v4) => {
                 let octets = v4.octets();
                 if octets[0] == 10
@@ -159,7 +159,7 @@ impl CoordinatorAppService {
                 }
             }
         }
-        observed.has_lan_ip(&ip.to_string())
+        observed.has_lan_address(&addr.to_string())
     }
 
     /// Whether `secret` matches a stored Access key.
@@ -182,11 +182,11 @@ impl CoordinatorAppService {
     }
 
     /// This Machine's IPv4 LAN address, once its Keeper has reported it.
-    pub async fn own_lan_ip(&self) -> Option<String> {
+    pub async fn own_lan_ipv4(&self) -> Option<String> {
         self.observed
             .lock()
             .await
-            .lan_ip_of(&self.own_machine)
+            .lan_ipv4_of(&self.own_machine)
             .map(str::to_string)
     }
 
@@ -244,7 +244,7 @@ impl CoordinatorAppService {
         &self,
         name: String,
         labels: BTreeMap<String, String>,
-        lan_ip: Option<String>,
+        lan_ipv4: Option<String>,
         lan_ipv6: Option<String>,
     ) -> Result<()> {
         let mut desired = self.desired.lock().await;
@@ -255,7 +255,7 @@ impl CoordinatorAppService {
         self.observed
             .lock()
             .await
-            .record_lan_addresses(name, lan_ip, lan_ipv6);
+            .record_lan_addresses(name, lan_ipv4, lan_ipv6);
         Ok(())
     }
 
@@ -268,7 +268,7 @@ impl CoordinatorAppService {
         name: String,
         labels: BTreeMap<String, String>,
         instances: Vec<InstanceReport>,
-        lan_ip: Option<String>,
+        lan_ipv4: Option<String>,
         lan_ipv6: Option<String>,
     ) -> Result<Option<HeartbeatReply>> {
         let mut desired = self.desired.lock().await;
@@ -283,7 +283,7 @@ impl CoordinatorAppService {
 
         let now = SystemTime::now();
         let mut observed = self.observed.lock().await;
-        observed.record_heartbeat(name.clone(), instances, lan_ip, lan_ipv6, now);
+        observed.record_heartbeat(name.clone(), instances, lan_ipv4, lan_ipv6, now);
         let mut dns_entries = domain::dns_entries(&desired, &observed);
         if let Some(index) = desired
             .machines
@@ -293,7 +293,7 @@ impl CoordinatorAppService {
             let own_has_ipv6 = observed.lan_ipv6_of(&self.own_machine).is_some();
             dns_entries.push(DnsEntry {
                 name: COORDINATOR_NAME.to_string(),
-                ip: format!("10.{index}.0.1"),
+                ipv4: format!("10.{index}.0.1"),
                 ipv6: own_has_ipv6.then(|| format!("fd00:{index}::1")),
             });
             dns_entries.sort_by(|a, b| a.name.cmp(&b.name));
@@ -847,7 +847,7 @@ impl CoordinatorAppService {
                 stale: observed.machine_is_stale(name, now),
                 services: desired.service_names_assigned_to(name),
                 subnet_index: desired.machines[name].subnet_index,
-                lan_ip: observed.lan_ip_of(name).map(str::to_string),
+                lan_ipv4: observed.lan_ipv4_of(name).map(str::to_string),
                 lan_ipv6: observed.lan_ipv6_of(name).map(str::to_string),
             })
             .collect()
@@ -1047,7 +1047,7 @@ async fn join(
     if req.name.trim().is_empty() {
         return Err(ApiError::bad_request("machine name must not be empty"));
     }
-    c.join(req.name, req.labels, req.lan_ip, req.lan_ipv6)
+    c.join(req.name, req.labels, req.lan_ipv4, req.lan_ipv6)
         .await?;
     Ok(StatusCode::OK)
 }
@@ -1060,7 +1060,7 @@ async fn handle_heartbeat(
     Json(req): Json<HeartbeatRequest>,
 ) -> Result<Json<HeartbeatResponse>, ApiError> {
     let reply = match c
-        .handle_heartbeat(name, req.labels, req.instances, req.lan_ip, req.lan_ipv6)
+        .handle_heartbeat(name, req.labels, req.instances, req.lan_ipv4, req.lan_ipv6)
         .await?
     {
         Some(r) => r,
@@ -1617,8 +1617,8 @@ async fn revoke_key(
 }
 
 /// Whether `ip` is in Machine `index`'s IPv6 ULA subnet `fd00:<index>::/64`.
-fn in_ula_subnet(ip: Ipv6Addr, index: u8) -> bool {
-    let segments = ip.segments();
+fn in_ula_subnet(addr: Ipv6Addr, index: u8) -> bool {
+    let segments = addr.segments();
     segments[0] == 0xfd00 && segments[1] == u16::from(index)
 }
 
@@ -1959,7 +1959,7 @@ mod tests {
             .iter()
             .find(|e| e.name == COORDINATOR_NAME)
             .expect("coordinator entry");
-        assert_eq!(entry.ip, "10.1.0.1");
+        assert_eq!(entry.ipv4, "10.1.0.1");
         assert_eq!(entry.ipv6.as_deref(), Some("fd00:1::1"));
     }
 

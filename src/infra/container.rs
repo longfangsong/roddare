@@ -86,7 +86,7 @@ pub struct ContainerSpec<'a> {
     pub dns_server: &'a str,
     /// The Instance's IPv4 bridge address, written into its `/etc/hosts` next
     /// to its hostname.
-    pub ip: &'a str,
+    pub ipv4: &'a str,
     /// The Instance's IPv6 bridge address, also written into `/etc/hosts`;
     /// absent on an IPv4-only Machine.
     pub ipv6: Option<&'a str>,
@@ -532,7 +532,7 @@ fn prepare_bundle(spec: &ContainerSpec<'_>) -> Result<PathBuf> {
 
     let mut hosts = format!(
         "127.0.0.1 localhost\n::1 localhost\n{} roddare-{}\n",
-        spec.ip, spec.service
+        spec.ipv4, spec.service
     );
     if let Some(ipv6) = spec.ipv6 {
         hosts.push_str(&format!("{ipv6} roddare-{}\n", spec.service));
@@ -722,7 +722,7 @@ mod tests {
             cwd: "/config",
             netns_path: Path::new("/run/netns/roddare-web"),
             dns_server: "10.200.0.1",
-            ip: "10.1.0.5",
+            ipv4: "10.1.0.5",
             ipv6: Some("fd00:1::5"),
             overlay_dir: Path::new("/var/lib/roddare/instances/web/overlay"),
             mounts: &[],

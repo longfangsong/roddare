@@ -114,10 +114,10 @@ impl Keeper {
             "roddare: creating Instance '{}' on {} ({}{})",
             spec.name,
             self.machine,
-            net.ip,
+            net.ipv4,
             net.ipv6
                 .as_deref()
-                .map(|ip| format!(", {ip}"))
+                .map(|ipv6| format!(", {ipv6}"))
                 .unwrap_or_default()
         );
         let instance_dir = self.state_dir.join("instances").join(&spec.name);
@@ -133,8 +133,8 @@ impl Keeper {
             netns_path: &netns_path,
             // The in-Machine DNS proxy replaces this once it exists; until then
             // the bridge gateway is a placeholder that resolves nothing.
-            dns_server: &network::gateway_for(subnet_index),
-            ip: &net.ip,
+            dns_server: &network::gateway_ipv4_for(subnet_index),
+            ipv4: &net.ipv4,
             ipv6: net.ipv6.as_deref(),
             overlay_dir: &instance_dir.join("overlay"),
             mounts: &mounts,

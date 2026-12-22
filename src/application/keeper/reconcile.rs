@@ -162,7 +162,7 @@ impl Keeper {
                 let allocation = network::instance_addresses(&spec.name, &self.state_dir)?;
                 Some((
                     spec.name.clone(),
-                    (allocation.ip, allocation.ipv6, spec.ports.clone()),
+                    (allocation.ipv4, allocation.ipv6, spec.ports.clone()),
                 ))
             })
             .collect();
@@ -297,8 +297,8 @@ impl Keeper {
         last_exit_code: Option<i64>,
     ) {
         let allocation = network::instance_addresses(service, &self.state_dir);
-        let (ip, ipv6) = match allocation {
-            Some(a) => (Some(a.ip), a.ipv6),
+        let (ipv4, ipv6) = match allocation {
+            Some(a) => (Some(a.ipv4), a.ipv6),
             None => (None, None),
         };
         let mut s = shared.lock().await;
@@ -313,7 +313,7 @@ impl Keeper {
                 phase,
                 restart_count,
                 last_exit_code,
-                ip,
+                ipv4,
                 ipv6,
             },
         );

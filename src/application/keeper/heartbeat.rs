@@ -13,7 +13,7 @@ pub(super) async fn heartbeat_once(
     cfg: &Config,
     detected: &BTreeMap<String, String>,
     shared: &SharedKeeperState,
-    lan_ip: &str,
+    lan_ipv4: &str,
     lan_ipv6: Option<&str>,
     dns_entries: &dns::Entries,
 ) {
@@ -21,7 +21,7 @@ pub(super) async fn heartbeat_once(
     let body = HeartbeatRequest {
         labels: detected.clone(),
         instances: reports,
-        lan_ip: Some(lan_ip.to_string()),
+        lan_ipv4: Some(lan_ipv4.to_string()),
         lan_ipv6: lan_ipv6.map(str::to_string),
     };
     let url = format!(
@@ -41,7 +41,7 @@ pub(super) async fn heartbeat_once(
     match resp {
         Ok(resp) if resp.status() == reqwest::StatusCode::NOT_FOUND => {
             // The Coordinator lost its state; re-join as the same Machine.
-            let _ = join(http, cfg, detected, lan_ip, lan_ipv6).await;
+            let _ = join(http, cfg, detected, lan_ipv4, lan_ipv6).await;
         }
         Ok(resp) if resp.status().is_success() => match resp.json::<HeartbeatResponse>().await {
             Ok(HeartbeatResponse {
@@ -56,7 +56,7 @@ pub(super) async fn heartbeat_once(
                 *dns_entries.write().unwrap() = entries
                     .into_iter()
                     .filter_map(|e| {
-                        let ipv4 = e.ip.parse().ok()?;
+                        let ipv4 = e.ipv4.parse().ok()?;
                         let ipv6 = e.ipv6.as_deref().and_then(|s| s.parse().ok());
                         Some((e.name, dns::Entry { ipv4, ipv6 }))
                     })
@@ -88,7 +88,7 @@ pub(super) async fn join(
     http: &reqwest::Client,
     cfg: &Config,
     detected: &BTreeMap<String, String>,
-    lan_ip: &str,
+    lan_ipv4: &str,
     lan_ipv6: Option<&str>,
 ) -> Result<()> {
     let mut labels = detected.clone();
@@ -100,7 +100,7 @@ pub(super) async fn join(
         .json(&JoinRequest {
             name: cfg.machine.clone(),
             labels,
-            lan_ip: Some(lan_ip.to_string()),
+            lan_ipv4: Some(lan_ipv4.to_string()),
             lan_ipv6: lan_ipv6.map(str::to_string),
         });
     if let Some(key) = &cfg.access_key {
@@ -136,8 +136,8 @@ pub struct HeartbeatRequest {
     pub labels: BTreeMap<String, String>,
     pub instances: Vec<InstanceReport>,
     /// This Machine's IPv4 LAN address, as detected by its Keeper.
-    #[serde(default, alias = "ip")]
-    pub lan_ip: Option<String>,
+    #[serde(default)]
+    pub lan_ipv4: Option<String>,
     /// This Machine's IPv6 LAN address, when the Machine has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lan_ipv6: Option<String>,
@@ -151,7 +151,7 @@ pub struct JoinRequest {
     pub labels: BTreeMap<String, String>,
     /// This Machine's IPv4 LAN address, so its heartbeats count as in-cluster.
     #[serde(default)]
-    pub lan_ip: Option<String>,
+    pub lan_ipv4: Option<String>,
     /// This Machine's IPv6 LAN address, when the Machine has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lan_ipv6: Option<String>,

@@ -39,8 +39,8 @@ impl Keeper {
             network::ensure_route(peer, self.ipv6).with_context(|| {
                 format!(
                     "routing {} via {}",
-                    network::subnet_cidr(peer.subnet_index),
-                    peer.lan_ip
+                    network::subnet_cidr_ipv4(peer.subnet_index),
+                    peer.lan_ipv4
                 )
             })?;
         }

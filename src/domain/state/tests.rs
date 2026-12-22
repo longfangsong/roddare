@@ -469,7 +469,7 @@ fn service_status_follows_desired_and_observed() {
             phase: InstancePhase::Running,
             restart_count: 2,
             last_exit_code: None,
-            ip: None,
+            ipv4: None,
             ipv6: None,
         }],
         None,
@@ -529,7 +529,7 @@ fn dns_entries_use_the_instance_bridge_ip_not_the_machine_lan_ip() {
             phase: InstancePhase::Running,
             restart_count: 0,
             last_exit_code: None,
-            ip: Some("10.1.0.2".into()),
+            ipv4: Some("10.1.0.2".into()),
             ipv6: Some("fd00:1::2".into()),
         }],
         Some("192.168.1.10".into()),
@@ -544,7 +544,7 @@ fn dns_entries_use_the_instance_bridge_ip_not_the_machine_lan_ip() {
             phase: InstancePhase::Pulling,
             restart_count: 0,
             last_exit_code: None,
-            ip: Some("10.2.0.2".into()),
+            ipv4: Some("10.2.0.2".into()),
             ipv6: Some("fd00:2::2".into()),
         }],
         Some("192.168.1.11".into()),
@@ -556,7 +556,7 @@ fn dns_entries_use_the_instance_bridge_ip_not_the_machine_lan_ip() {
     // Only api is running; web is still pulling.
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].name, "api");
-    assert_eq!(entries[0].ip, "10.1.0.2");
+    assert_eq!(entries[0].ipv4, "10.1.0.2");
     assert_eq!(entries[0].ipv6.as_deref(), Some("fd00:1::2"));
 
     // Now m2's instance starts running.
@@ -567,7 +567,7 @@ fn dns_entries_use_the_instance_bridge_ip_not_the_machine_lan_ip() {
             phase: InstancePhase::Running,
             restart_count: 0,
             last_exit_code: None,
-            ip: Some("10.2.0.2".into()),
+            ipv4: Some("10.2.0.2".into()),
             ipv6: Some("fd00:2::2".into()),
         }],
         Some("192.168.1.11".into()),
@@ -578,10 +578,10 @@ fn dns_entries_use_the_instance_bridge_ip_not_the_machine_lan_ip() {
     assert_eq!(entries.len(), 2);
     // Sorted by name.
     assert_eq!(entries[0].name, "api");
-    assert_eq!(entries[0].ip, "10.1.0.2");
+    assert_eq!(entries[0].ipv4, "10.1.0.2");
     assert_eq!(entries[0].ipv6.as_deref(), Some("fd00:1::2"));
     assert_eq!(entries[1].name, "web");
-    assert_eq!(entries[1].ip, "10.2.0.2");
+    assert_eq!(entries[1].ipv4, "10.2.0.2");
     assert_eq!(entries[1].ipv6.as_deref(), Some("fd00:2::2"));
 }
 
@@ -601,7 +601,7 @@ fn dns_entries_skip_running_instances_with_no_bridge_ip_yet() {
             phase: InstancePhase::Running,
             restart_count: 0,
             last_exit_code: None,
-            ip: None,
+            ipv4: None,
             ipv6: None,
         }],
         Some("192.168.1.10".into()),
@@ -661,7 +661,7 @@ fn routing_peers_list_every_other_machine_that_has_reported_an_ip() {
         routing_peers(&desired, &observed, "m1"),
         vec![RoutingPeer {
             subnet_index: 2,
-            lan_ip: "192.168.1.11".into(),
+            lan_ipv4: "192.168.1.11".into(),
             lan_ipv6: Some("fd00::11".into()),
         }]
     );
@@ -671,12 +671,12 @@ fn routing_peers_list_every_other_machine_that_has_reported_an_ip() {
         vec![
             RoutingPeer {
                 subnet_index: 1,
-                lan_ip: "192.168.1.10".into(),
+                lan_ipv4: "192.168.1.10".into(),
                 lan_ipv6: Some("fd00::10".into()),
             },
             RoutingPeer {
                 subnet_index: 2,
-                lan_ip: "192.168.1.11".into(),
+                lan_ipv4: "192.168.1.11".into(),
                 lan_ipv6: Some("fd00::11".into()),
             },
         ]
