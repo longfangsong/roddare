@@ -562,6 +562,20 @@ const CAPABILITIES: [&str; 14] = [
     "CAP_SYS_CHROOT",
 ];
 
+/// The device nodes every Instance gets, as (path, major, minor). They are
+/// bind-mounted from the Machine's `/dev` and allowed by the device cgroup;
+/// `/dev/net/tun` is what a Service that opens a tun device (WireGuard in
+/// userspace, OpenVPN) needs.
+const DEVICES: [(&str, u64, u64); 7] = [
+    ("/dev/null", 1, 3),
+    ("/dev/net/tun", 10, 200),
+    ("/dev/zero", 1, 5),
+    ("/dev/full", 1, 7),
+    ("/dev/random", 1, 8),
+    ("/dev/urandom", 1, 9),
+    ("/dev/tty", 5, 0),
+];
+
 /// Generate a minimal OCI runtime spec. Compliance bar: runc 1.x accepts it
 /// (verified on the target Machines), not full spec conformance.
 fn generate_spec(spec: &ContainerSpec<'_>, resolv_conf: &Path, hosts: &Path) -> serde_json::Value {
@@ -577,6 +591,21 @@ fn generate_spec(spec: &ContainerSpec<'_>, resolv_conf: &Path, hosts: &Path) -> 
         ],
     };
     let env: Vec<String> = spec.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    let devices: Vec<serde_json::Value> = DEVICES
+        .iter()
+        .map(|(path, major, minor)| {
+            serde_json::json!({
+                "path": path, "type": "c", "major": major, "minor": minor,
+                "fileMode": 438, "uid": 0, "gid": 0
+            })
+        })
+        .collect();
+    let mut device_rules = vec![serde_json::json!({"allow": false, "access": "rwm"})];
+    for (_, major, minor) in DEVICES {
+        device_rules.push(serde_json::json!({
+            "allow": true, "type": "c", "major": major, "minor": minor, "access": "rwm"
+        }));
+    }
     let mut capabilities: Vec<String> = CAPABILITIES.iter().map(|c| c.to_string()).collect();
     for capability in spec.cap_add {
         if let Some(name) = roddare_sdk::canonical_capability(capability)
@@ -593,23 +622,6 @@ fn generate_spec(spec: &ContainerSpec<'_>, resolv_conf: &Path, hosts: &Path) -> 
              "options": ["nosuid", "noexec", "newinstance", "ptmxmode=0666", "mode=0620", "gid=5"]},
             {"destination": "/dev/shm", "type": "tmpfs", "source": "shm",
              "options": ["nosuid", "noexec", "nodev", "mode=1777", "size=65536k"]},
-            // The standard device nodes the host already has: an empty /dev
-            // tmpfs breaks every image that redirects to /dev/null or reads
-            // /dev/urandom, and a tun device needs /dev/net/tun to exist.
-            {"destination": "/dev/null", "type": "bind", "source": "/dev/null",
-             "options": ["rbind", "rprivate", "rw", "nosuid", "noexec"]},
-            {"destination": "/dev/net/tun", "type": "bind", "source": "/dev/net/tun",
-             "options": ["rbind", "rprivate", "rw", "nosuid", "noexec"]},
-            {"destination": "/dev/zero", "type": "bind", "source": "/dev/zero",
-             "options": ["rbind", "rprivate", "rw", "nosuid", "noexec"]},
-            {"destination": "/dev/full", "type": "bind", "source": "/dev/full",
-             "options": ["rbind", "rprivate", "rw", "nosuid", "noexec"]},
-            {"destination": "/dev/random", "type": "bind", "source": "/dev/random",
-             "options": ["rbind", "rprivate", "rw", "nosuid", "noexec"]},
-            {"destination": "/dev/urandom", "type": "bind", "source": "/dev/urandom",
-             "options": ["rbind", "rprivate", "rw", "nosuid", "noexec"]},
-            {"destination": "/dev/tty", "type": "bind", "source": "/dev/tty",
-             "options": ["rbind", "rprivate", "rw", "nosuid", "noexec"]},
             {"destination": "/sys", "type": "sysfs", "source": "sysfs",
              "options": ["nosuid", "noexec", "nodev", "ro"]},
             {"destination": "/etc/resolv.conf", "type": "bind",
@@ -619,10 +631,19 @@ fn generate_spec(spec: &ContainerSpec<'_>, resolv_conf: &Path, hosts: &Path) -> 
              "source": hosts.to_string_lossy(),
              "options": ["rbind", "rprivate"]}
     ]);
+    let mounts = mounts.as_array_mut().expect("a JSON array");
+    // The standard device nodes the host already has: an empty /dev tmpfs
+    // breaks every image that redirects to /dev/null or reads /dev/urandom, and
+    // a tun device needs /dev/net/tun to exist.
+    for (path, _, _) in DEVICES {
+        mounts.push(serde_json::json!({
+            "destination": path, "type": "bind", "source": path,
+            "options": ["rbind", "rprivate", "rw", "nosuid", "noexec"]
+        }));
+    }
     // The Volumes the Service declares (directories, writable) and its Declared
     // Files (single files, read-only): each is a bind mount where the operator
     // asked for it.
-    let mounts = mounts.as_array_mut().expect("a JSON array");
     for mount in spec.mounts {
         let options: &[&str] = if mount.read_only {
             &["rbind", "rprivate", "ro"]
@@ -668,23 +689,11 @@ fn generate_spec(spec: &ContainerSpec<'_>, resolv_conf: &Path, hosts: &Path) -> 
                 {"type": "uts"},
                 {"type": "mount"}
             ],
-            "devices": [
-                {"path": "/dev/null", "type": "c", "major": 1, "minor": 3,
-                 "fileMode": 438, "uid": 0, "gid": 0},
-                {"path": "/dev/net/tun", "type": "c", "major": 10, "minor": 200,
-                 "fileMode": 438, "uid": 0, "gid": 0},
-                {"path": "/dev/zero", "type": "c", "major": 1, "minor": 5,
-                 "fileMode": 438, "uid": 0, "gid": 0},
-                {"path": "/dev/full", "type": "c", "major": 1, "minor": 7,
-                 "fileMode": 438, "uid": 0, "gid": 0},
-                {"path": "/dev/random", "type": "c", "major": 1, "minor": 8,
-                 "fileMode": 438, "uid": 0, "gid": 0},
-                {"path": "/dev/urandom", "type": "c", "major": 1, "minor": 9,
-                 "fileMode": 438, "uid": 0, "gid": 0},
-                {"path": "/dev/tty", "type": "c", "major": 5, "minor": 0,
-                 "fileMode": 438, "uid": 0, "gid": 0}
-            ],
-            "resources": {"devices": [{"allow": false, "access": "rwm"}]},
+            "devices": devices,
+            // The device cgroup denies everything by default, and the nodes
+            // above are not added to its allowlist automatically: each one
+            // needs its own allow rule or opening it fails with EPERM.
+            "resources": {"devices": device_rules},
             "maskedPaths": [
                 "/proc/kcore", "/proc/latency_stats", "/proc/timer_list",
                 "/proc/sched_debug"
@@ -899,6 +908,20 @@ mod tests {
         assert_eq!(tun["type"], "c");
         assert_eq!(tun["major"], 10);
         assert_eq!(tun["minor"], 200);
+        // The deny-all device cgroup needs an explicit allow per node, or
+        // runc cannot even reopen /dev/null while starting the container.
+        let rules = config["linux"]["resources"]["devices"].as_array().unwrap();
+        assert_eq!(rules[0]["allow"], false);
+        for (path, major, minor) in DEVICES {
+            assert!(
+                rules.iter().any(|r| r["allow"] == true
+                    && r["type"] == "c"
+                    && r["major"] == major
+                    && r["minor"] == minor
+                    && r["access"] == "rwm"),
+                "no device cgroup allow rule for {path} ({major}:{minor})"
+            );
+        }
         assert_eq!(mount("/dev/pts")["type"], "devpts");
         assert_eq!(mount("/dev/shm")["type"], "tmpfs");
         // /sys is readable but not writable.
