@@ -6,6 +6,7 @@
 //! - [`state`]: the Desired state — what it is, how it persists, and its rules
 //!   (validation, placement, labels) — plus the observed state and the
 //!   questions answered over both states together.
+//! - [`refusal`]: why the cluster refuses an operation.
 //! - [`reconcile`]: the Keeper's reconciliation rules — which Instances to
 //!   create, replace or remove as assignment diverges from reality.
 //! - [`restart`]: the Keeper's restart policy for exited Instances (ADR 0002).
@@ -22,6 +23,7 @@
 
 pub mod model;
 pub mod reconcile;
+pub mod refusal;
 pub mod restart;
 pub mod state;
 
@@ -31,8 +33,10 @@ pub use model::{
     Secret, SecretRef, Service, ServiceSpec, Volume,
 };
 
+pub use refusal::Refusal;
+
 pub use state::{
-    DesiredState, LabelChangeError, ObservedState, ServiceStatus, dns_entries, hash_access_key,
+    CoordinatorListener, DesiredState, ObservedState, ServiceStatus, dns_entries, hash_access_key,
     last_exit_reason, load, place_unassigned_services, random_secret, restart_count, routing_peers,
-    save_atomic, service_status,
+    save_atomic, service_status, unreported_services, unreported_subnets,
 };

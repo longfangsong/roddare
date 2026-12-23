@@ -2,8 +2,8 @@
 //! Machine can take is waiting.
 
 use super::desired::DesiredState;
-use crate::domain::{EnvValue, MachinePort, MachineRecord, Secret, Service, ServiceSpec, Volume};
-use std::collections::BTreeMap;
+use crate::domain::{EnvValue, MachineRecord, Secret, ServiceSpec, Volume};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The shape a name takes when it is also a container id, a directory name or
 /// a URL path segment: `[a-zA-Z0-9][a-zA-Z0-9_-]*`. Service names and Volume
@@ -216,37 +216,6 @@ pub fn validate_spec(spec: &ServiceSpec, volumes: &BTreeMap<String, Volume>) -> 
     Ok(())
 }
 
-/// The first Machine port of `spec` that another Service already claims on
-/// `machine`, with that Service's name. `except` is the Service being declared
-/// or updated, which never conflicts with itself.
-///
-/// A Machine port is claimed by its port number and protocol, per Machine: the
-/// same number may be published on two different Machines, and TCP and UDP on
-/// one number do not collide (PRD 0002).
-pub fn port_conflict_on(
-    services: &BTreeMap<String, Service>,
-    machine: &str,
-    spec: &ServiceSpec,
-    except: &str,
-) -> Option<(MachinePort, String)> {
-    for port in &spec.ports {
-        for (name, other) in services {
-            if name == except || other.machine.as_deref() != Some(machine) {
-                continue;
-            }
-            if other
-                .spec
-                .ports
-                .iter()
-                .any(|p| p.port == port.port && p.protocol == port.protocol)
-            {
-                return Some((port.clone(), name.clone()));
-            }
-        }
-    }
-    None
-}
-
 /// The Machine a Service is pinned to by its Volumes: the Machine holding the
 /// first Volume it mounts, if it mounts any. `validate_spec` has already
 /// rejected a Service whose Volumes sit on two different Machines.
@@ -258,12 +227,28 @@ pub fn pinned_machine<'a>(
     volumes.get(&first.volume).map(|v| v.machine.as_str())
 }
 
+/// The Machine a declaration can only ever run on, named by the operator or by
+/// the Volumes it mounts.
+pub fn pin_of<'a>(spec: &'a ServiceSpec, volumes: &'a BTreeMap<String, Volume>) -> Option<&'a str> {
+    spec.on.as_deref().or_else(|| pinned_machine(spec, volumes))
+}
+
+/// Whether a Machine can run containers: only Linux can. A Machine whose Keeper
+/// has not told its `os` yet is given the benefit of the doubt.
+fn runs_containers(machine: &MachineRecord) -> bool {
+    machine.labels.get("os").is_none_or(|os| os == "linux")
+}
+
 /// Does this Machine satisfy every constraint of the declaration?
 pub fn machine_satisfies(
     machine: &MachineRecord,
     spec: &ServiceSpec,
     volumes: &BTreeMap<String, Volume>,
 ) -> bool {
+    // Every Service is a Container Service.
+    if !runs_containers(machine) {
+        return false;
+    }
     if let Some(on) = &spec.on
         && machine.name != *on
     {
@@ -283,8 +268,12 @@ pub fn machine_satisfies(
 
 /// Why no Machine can take this Service, for `service ls`. Called only for a
 /// Service that is waiting, so every candidate that survives the constraints is
-/// blocked by a Machine port.
-pub fn waiting_reason(spec: &ServiceSpec, desired: &DesiredState) -> String {
+/// stale or blocked by a Machine port.
+pub fn waiting_reason(
+    spec: &ServiceSpec,
+    desired: &DesiredState,
+    live: &BTreeSet<String>,
+) -> String {
     if let Some(secret) = missing_secret(spec, &desired.secrets) {
         return format!("no Secret named '{secret}'");
     }
@@ -313,32 +302,36 @@ pub fn waiting_reason(spec: &ServiceSpec, desired: &DesiredState) -> String {
             };
         }
     }
-    // Constraints left something standing: a Machine port claimed by another
-    // Service is then the only thing in the way.
+    candidates.retain(|m| runs_containers(m));
+    if candidates.is_empty() {
+        return "no Linux Machine to run the container on".to_string();
+    }
+    // Constraints left something standing: what is in the way is a Machine port
+    // that is taken, or that the Machine is not there to take the Service.
     for machine in &candidates {
-        if let Some((port, holder)) =
-            port_conflict_on(&desired.services, &machine.name, spec, &spec.name)
-        {
-            return format!(
-                "Machine port {port} on {} is already a Machine port of '{holder}'",
-                machine.name
-            );
+        if let Some(conflict) = desired.port_conflict(&machine.name, spec) {
+            return conflict;
         }
     }
-    // Unreachable: non-empty candidates with no port conflict mean the Service
-    // is placeable.
-    "no suitable Machine".to_string()
+    let names: Vec<&str> = candidates
+        .iter()
+        .filter(|m| !live.contains(&m.name))
+        .map(|m| m.name.as_str())
+        .collect();
+    format!("no heartbeat from {}", names.join(", "))
 }
 
-/// Place every Service that has no Machine yet.
+/// Place every Service that has no Machine yet on one of the `live` Machines: a
+/// stale one may never start it. Returns whether any Service was placed.
 ///
 /// Services are processed in name order for determinism, and each placement
 /// counts towards its Machine's load, so two new Services land on different
 /// Machines when both start empty. The qualifying Machine with the fewest
 /// assigned Services wins; ties go to the alphabetically first name.
-pub fn place_unassigned_services(state: &mut DesiredState) {
+pub fn place_unassigned_services(state: &mut DesiredState, live: &BTreeSet<String>) -> bool {
     let mut loads: BTreeMap<String, usize> =
         state.machines.keys().map(|m| (m.clone(), 0)).collect();
+    let mut placed = false;
     for svc in state.services.values() {
         if let Some(m) = &svc.machine {
             *loads.entry(m.clone()).or_insert(0) += 1;
@@ -363,12 +356,15 @@ pub fn place_unassigned_services(state: &mut DesiredState) {
         }
         let mut best: Option<(String, usize)> = None;
         for (machine_name, load) in &loads {
+            if !live.contains(machine_name) {
+                continue;
+            }
             if !machine_satisfies(&state.machines[machine_name], &spec, &state.volumes) {
                 continue;
             }
-            // A Machine port another Service already claims there keeps this
-            // Service off that Machine; it waits until the port is free.
-            if port_conflict_on(&state.services, machine_name, &spec, &name).is_some() {
+            // A Machine port already claimed there keeps this Service off that
+            // Machine; it waits until the port is free.
+            if state.port_conflict(machine_name, &spec).is_some() {
                 continue;
             }
             if best
@@ -379,6 +375,7 @@ pub fn place_unassigned_services(state: &mut DesiredState) {
             }
         }
         if let Some((machine_name, _)) = best {
+            placed = true;
             *loads.get_mut(&machine_name).expect("loaded above") += 1;
             state
                 .services
@@ -388,4 +385,5 @@ pub fn place_unassigned_services(state: &mut DesiredState) {
         }
         // Otherwise the Service stays unassigned; `service ls` explains why.
     }
+    placed
 }

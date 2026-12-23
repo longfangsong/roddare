@@ -32,6 +32,9 @@ def main() -> None:
         'ip link show lo | grep -q "<LOOPBACK,UP"; '
         '(echo loopback-ok | nc -l -p 18081 -s 127.0.0.1 &); sleep 1; '
         'nc -w 5 127.0.0.1 18081 < /dev/null | grep -q loopback-ok; '
+        # Owner, group and mode as the image has them.
+        'test "$(stat -c %u:%g:%a /etc/shadow)" = 0:42:640; '
+        'test "$(stat -c %a /var/tmp)" = 1777; '
         "sleep 3600",
     )
     lib.wait_service_state("fscheck", "running", 90)
@@ -39,6 +42,11 @@ def main() -> None:
         "PASS: container wrote to its rootfs and /tmp, opened /dev/null, "
         "read /sys and /etc/hosts, and reached 127.0.0.1 over loopback"
     )
+    for private in (lib.state_dir("m1") / "images", lib.state_dir("m2") / "images", lib.BUNDLES):
+        for path in private.iterdir() if private == lib.BUNDLES else [private]:
+            if path.stat().st_mode & 0o077:
+                lib.fail(f"other users of the Machine can enter {path}")
+    print("PASS: files keep their owner and mode, out of reach of the Machine's other users")
 
 
 if __name__ == "__main__":

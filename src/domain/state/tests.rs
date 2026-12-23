@@ -6,9 +6,9 @@ use super::placement::{machine_satisfies, validate_spec, waiting_reason};
 use super::*;
 use crate::domain::{
     InstancePhase, InstanceReport, LabelConstraint, MachinePort, MachineRecord, PortBind,
-    PortProtocol, RoutingPeer, Service, ServiceSpec,
+    PortProtocol, Refusal, RoutingPeer, Service, ServiceSpec,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, SystemTime};
 
 fn sample_state() -> DesiredState {
@@ -51,6 +51,7 @@ fn sample_state() -> DesiredState {
         removed_volumes: BTreeMap::new(),
         secrets: BTreeMap::new(),
         access_keys: BTreeMap::new(),
+        coordinator_listener: None,
     }
 }
 
@@ -133,6 +134,20 @@ fn machine(name: &str, labels: &[(&str, &str)]) -> MachineRecord {
     }
 }
 
+/// Every Machine the state knows, as if all had just sent a heartbeat.
+fn all_live(state: &DesiredState) -> BTreeSet<String> {
+    state.machines.keys().cloned().collect()
+}
+
+fn place(state: &mut DesiredState) {
+    let live = all_live(state);
+    place_unassigned_services(state, &live);
+}
+
+fn reason(spec: &ServiceSpec, state: &DesiredState) -> String {
+    waiting_reason(spec, state, &all_live(state))
+}
+
 fn spec(name: &str) -> ServiceSpec {
     ServiceSpec {
         files: Vec::new(),
@@ -156,6 +171,7 @@ fn state_with_machines(names: &[&str]) -> DesiredState {
         removed_volumes: BTreeMap::new(),
         secrets: BTreeMap::new(),
         access_keys: BTreeMap::new(),
+        coordinator_listener: None,
         machines: names
             .iter()
             .map(|n| ((*n).to_string(), machine(n, &[])))
@@ -175,7 +191,7 @@ fn two_new_services_land_on_different_machines() {
             },
         );
     }
-    place_unassigned_services(&mut state);
+    place(&mut state);
     assert_eq!(state.services["a"].machine.as_deref(), Some("m1"));
     assert_eq!(state.services["b"].machine.as_deref(), Some("m2"));
 }
@@ -188,6 +204,7 @@ fn least_loaded_qualifying_machine_wins() {
         removed_volumes: BTreeMap::new(),
         secrets: BTreeMap::new(),
         access_keys: BTreeMap::new(),
+        coordinator_listener: None,
         machines: [
             ("m1".to_string(), machine("m1", &[("gpu", "false")])),
             ("m2".to_string(), machine("m2", &[("gpu", "true")])),
@@ -226,7 +243,7 @@ fn least_loaded_qualifying_machine_wins() {
             machine: None,
         },
     );
-    place_unassigned_services(&mut state);
+    place(&mut state);
     // m1 never qualifies; among m2 and m3 the first is emptier, then the second.
     assert_eq!(state.services["g1"].machine.as_deref(), Some("m2"));
     assert_eq!(state.services["g2"].machine.as_deref(), Some("m3"));
@@ -249,7 +266,7 @@ fn on_constraint_pins_to_the_named_machine() {
             machine: None,
         },
     );
-    place_unassigned_services(&mut state);
+    place(&mut state);
     assert_eq!(state.services["p"].machine.as_deref(), Some("m2"));
 }
 
@@ -263,7 +280,7 @@ fn existing_assignment_is_kept_even_when_another_machine_is_emptier() {
             machine: Some("m2".into()),
         },
     );
-    place_unassigned_services(&mut state);
+    place(&mut state);
     assert_eq!(state.services["s"].machine.as_deref(), Some("m2"));
 }
 
@@ -287,18 +304,15 @@ fn unplaceable_service_waits_with_a_reason() {
             machine: None,
         },
     );
-    place_unassigned_services(&mut state);
+    place(&mut state);
     assert_eq!(state.services["g"].machine, None);
-    assert_eq!(
-        waiting_reason(&gpu, &state),
-        "no Machine with label gpu=true"
-    );
+    assert_eq!(reason(&gpu, &state), "no Machine with label gpu=true");
 
     // A suitable Machine appears: the Service is placed without resubmission.
     state
         .machines
         .insert("m2".into(), machine("m2", &[("gpu", "true")]));
-    place_unassigned_services(&mut state);
+    place(&mut state);
     assert_eq!(state.services["g"].machine.as_deref(), Some("m2"));
 }
 
@@ -312,10 +326,7 @@ fn waiting_reasons_name_the_missing_machine_or_label() {
         on: Some("m9".into()),
         ..spec("x")
     };
-    assert_eq!(
-        waiting_reason(&missing_machine, &state),
-        "no Machine named m9"
-    );
+    assert_eq!(reason(&missing_machine, &state), "no Machine named m9");
 
     let mut m1 = machine("m1", &[]);
     let lacks_label = ServiceSpec {
@@ -331,7 +342,7 @@ fn waiting_reasons_name_the_missing_machine_or_label() {
     };
     m1.labels.clear();
     assert_eq!(
-        waiting_reason(&lacks_label, &state),
+        reason(&lacks_label, &state),
         "Machine m1 does not have label gpu=true"
     );
 }
@@ -393,8 +404,9 @@ fn label_changes_apply_and_reject_detected_labels() {
 
     let err = state
         .apply_label_changes("m1", [("os".to_string(), "mac".to_string())].into(), vec![])
-        .unwrap_err();
-    assert!(matches!(err, LabelChangeError::DetectedKeys(ref keys) if keys == &["os"]));
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("os"), "{err}");
     // Nothing was applied when a key was rejected.
     assert_eq!(
         state.machines["m1"].labels.get("os").map(String::as_str),
@@ -420,10 +432,10 @@ fn create_rejects_duplicates_and_update_clears_bad_assignment() {
         .insert("gpu".into(), "true".into());
 
     state.create_service(spec("web")).unwrap();
-    place_unassigned_services(&mut state);
+    place(&mut state);
     assert_eq!(state.services["web"].machine.as_deref(), Some("m1"));
 
-    let err = state.create_service(spec("web")).unwrap_err();
+    let err = state.create_service(spec("web")).unwrap_err().to_string();
     assert!(err.contains("already exists"));
 
     // An update whose constraints no longer fit clears the assignment.
@@ -439,7 +451,7 @@ fn create_rejects_duplicates_and_update_clears_bad_assignment() {
     };
     assert!(state.update_service("web", gpu_only).unwrap());
     assert_eq!(state.services["web"].machine, None);
-    place_unassigned_services(&mut state);
+    place(&mut state);
     assert_eq!(state.services["web"].machine.as_deref(), Some("m2"));
 
     // An update that still fits keeps the assignment.
@@ -454,12 +466,13 @@ fn create_rejects_duplicates_and_update_clears_bad_assignment() {
 fn service_status_follows_desired_and_observed() {
     let mut state = state_with_machines(&["m1"]);
     state.create_service(spec("web")).unwrap();
-    place_unassigned_services(&mut state);
+    place(&mut state);
 
-    // Assigned, but the Keeper has not reported yet.
-    let observed = ObservedState::default();
+    // Assigned, but the Keeper has not reported on it yet.
+    let mut observed = ObservedState::default();
+    observed.record_heartbeat("m1".into(), vec![], None, None, SystemTime::now());
     assert_eq!(
-        service_status(&state, &observed, "web"),
+        service_status(&state, &observed, "web", SystemTime::now()),
         Some(ServiceStatus::Starting)
     );
 
@@ -481,14 +494,14 @@ fn service_status_follows_desired_and_observed() {
         SystemTime::now(),
     );
     assert_eq!(
-        service_status(&state, &observed, "web"),
+        service_status(&state, &observed, "web", SystemTime::now()),
         Some(ServiceStatus::Running)
     );
     assert_eq!(restart_count(&state, &observed, "web"), Some(2));
 
     // Unassigned: waiting with a reason (m1 exists but carries no labels).
     state.services.get_mut("web").unwrap().machine = None;
-    match service_status(&state, &observed, "web") {
+    match service_status(&state, &observed, "web", SystemTime::now()) {
         Some(ServiceStatus::Waiting { .. }) => {}
         other => panic!("expected Waiting, got {other:?}"),
     }
@@ -518,7 +531,7 @@ fn dns_entries_use_the_instance_bridge_ip_not_the_machine_lan_ip() {
     let mut state = state_with_machines(&["m1", "m2"]);
     state.create_service(spec("web")).unwrap();
     state.create_service(spec("api")).unwrap();
-    place_unassigned_services(&mut state);
+    place(&mut state);
 
     let mut observed = ObservedState::default();
     let now = SystemTime::now();
@@ -598,7 +611,7 @@ fn dns_entries_skip_running_instances_with_no_bridge_ip_yet() {
     // entry: handing out a name with no address would send callers nowhere.
     let mut state = state_with_machines(&["m1"]);
     state.create_service(spec("web")).unwrap();
-    place_unassigned_services(&mut state);
+    place(&mut state);
 
     let mut observed = ObservedState::default();
     observed.record_heartbeat(
@@ -714,6 +727,7 @@ fn machine_ports_must_be_usable_and_declared_once() {
     assert!(
         validate_spec(&zero, &BTreeMap::new())
             .unwrap_err()
+            .to_string()
             .contains("between 1 and 65535")
     );
 
@@ -721,6 +735,7 @@ fn machine_ports_must_be_usable_and_declared_once() {
     assert!(
         validate_spec(&twice, &BTreeMap::new())
             .unwrap_err()
+            .to_string()
             .contains("declared twice")
     );
 
@@ -764,7 +779,7 @@ fn a_machine_port_keeps_a_service_off_the_machine_that_claims_it() {
             machine: None,
         },
     );
-    place_unassigned_services(&mut state);
+    place(&mut state);
     // m1 already answers on 3425/tcp, so b lands on m2 instead.
     assert_eq!(state.services["b"].machine.as_deref(), Some("m2"));
 }
@@ -786,9 +801,9 @@ fn a_service_waiting_for_a_machine_port_says_which_one() {
             machine: None,
         },
     );
-    place_unassigned_services(&mut state);
+    place(&mut state);
     assert_eq!(state.services["b"].machine, None);
-    let reason = waiting_reason(&state.services["b"].spec, &state);
+    let reason = reason(&state.services["b"].spec, &state);
     assert!(reason.contains("3425"), "{reason}");
     assert!(reason.contains('a'), "{reason}");
 }
@@ -816,7 +831,7 @@ fn tcp_and_udp_on_one_number_do_not_conflict() {
             machine: None,
         },
     );
-    place_unassigned_services(&mut state);
+    place(&mut state);
     assert_eq!(state.services["b"].machine.as_deref(), Some("m1"));
 }
 
@@ -840,7 +855,7 @@ fn a_pinned_machine_port_conflict_is_rejected_at_submission() {
         },
         vec![port(3425)],
     );
-    let err = state.create_service(pinned).unwrap_err();
+    let err = state.create_service(pinned).unwrap_err().to_string();
     assert!(
         err.contains("3425") && err.contains("already a Machine port of 'a'"),
         "{err}"
@@ -882,7 +897,7 @@ fn updating_a_service_into_a_claimed_port_moves_it_off_that_machine() {
         .update_service("b", with_ports(spec("b"), vec![port(3425)]))
         .unwrap();
     assert_eq!(state.services["b"].machine, None);
-    place_unassigned_services(&mut state);
+    place(&mut state);
     assert_eq!(state.services["b"].machine.as_deref(), Some("m2"));
 }
 
@@ -898,14 +913,14 @@ fn a_machine_port_does_not_pin_its_service() {
             machine: None,
         },
     );
-    place_unassigned_services(&mut state);
+    place(&mut state);
     assert_eq!(state.services["a"].machine.as_deref(), Some("m1"));
 
     // Its Machine goes away: clearing the assignment is enough to place it on
     // the surviving one, port and all.
     state.services.get_mut("a").unwrap().machine = None;
     state.machines.remove("m1");
-    place_unassigned_services(&mut state);
+    place(&mut state);
     assert_eq!(state.services["a"].machine.as_deref(), Some("m2"));
 }
 
@@ -955,6 +970,7 @@ fn a_volume_is_declared_once_and_needs_a_usable_name() {
         state
             .create_volume("data".into(), "m1".into())
             .unwrap_err()
+            .to_string()
             .contains("already exists")
     );
     for bad in ["", "-data", "a b", "../escape"] {
@@ -979,7 +995,7 @@ fn a_service_using_a_volume_runs_only_on_that_volumes_machine() {
     state
         .create_service(with_mount(spec("web"), "data", "/config"))
         .unwrap();
-    place_unassigned_services(&mut state);
+    place(&mut state);
     // m1 is emptier, but the data is on m2 and never moves.
     assert_eq!(state.services["web"].machine.as_deref(), Some("m2"));
 }
@@ -990,9 +1006,9 @@ fn a_service_waiting_for_its_volumes_machine_says_so() {
     state
         .create_service(with_mount(spec("web"), "data", "/config"))
         .unwrap();
-    place_unassigned_services(&mut state);
+    place(&mut state);
     assert_eq!(state.services["web"].machine, None);
-    let reason = waiting_reason(&state.services["web"].spec, &state);
+    let reason = reason(&state.services["web"].spec, &state);
     assert!(
         reason.contains("no Machine named m3") && reason.contains("data"),
         "unexpected reason: {reason}"
@@ -1005,13 +1021,15 @@ fn a_service_must_mount_a_declared_volume_at_a_usable_path() {
     // Not declared: refused at submission, not left waiting.
     let err = state
         .create_service(with_mount(spec("a"), "nope", "/config"))
-        .unwrap_err();
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("no Volume named 'nope'"), "{err}");
 
     for bad in ["config", "/", "/proc", "/dev/null", "/sys/fs", "/etc/hosts"] {
         let err = state
             .create_service(with_mount(spec("a"), "data", bad))
-            .unwrap_err();
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("mount path"), "path {bad:?} gave: {err}");
     }
     assert!(state.services.is_empty());
@@ -1022,6 +1040,7 @@ fn a_service_must_mount_a_declared_volume_at_a_usable_path() {
         state
             .create_service(twice)
             .unwrap_err()
+            .to_string()
             .contains("mounted twice")
     );
 }
@@ -1033,7 +1052,7 @@ fn a_service_cannot_reach_two_machines_data_or_contradict_its_volume() {
 
     // Data never moves, so one Instance cannot mount two Machines' Volumes.
     let two_machines = with_mount(with_mount(spec("a"), "data", "/one"), "other", "/two");
-    let err = state.create_service(two_machines).unwrap_err();
+    let err = state.create_service(two_machines).unwrap_err().to_string();
     assert!(err.contains("different Machines"), "{err}");
 
     // A declaration pinned elsewhere can never be placed: refused now.
@@ -1043,7 +1062,7 @@ fn a_service_cannot_reach_two_machines_data_or_contradict_its_volume() {
         on: Some("m2".into()),
         ..with_mount(spec("b"), "data", "/config")
     };
-    let err = state.create_service(contradicting).unwrap_err();
+    let err = state.create_service(contradicting).unwrap_err().to_string();
     assert!(err.contains("Volume 'data' is on m1"), "{err}");
 }
 
@@ -1053,7 +1072,7 @@ fn deleting_a_volume_in_use_is_refused_and_names_its_users() {
     state
         .create_service(with_mount(spec("web"), "data", "/config"))
         .unwrap();
-    let err = state.delete_volume("data").unwrap_err();
+    let err = state.delete_volume("data").unwrap_err().to_string();
     assert!(err.contains("used by Services: web"), "{err}");
     assert!(state.volumes.contains_key("data"));
 
@@ -1067,6 +1086,7 @@ fn deleting_a_volume_in_use_is_refused_and_names_its_users() {
         state
             .delete_volume("data")
             .unwrap_err()
+            .to_string()
             .contains("does not exist")
     );
 }
@@ -1085,9 +1105,10 @@ fn a_volume_shows_which_services_use_it_and_which_machine_holds_it() {
 #[test]
 fn access_keys_are_hashed_and_revocable() {
     let mut state = DesiredState::default();
-    let key = state.create_access_key("laptop".into()).unwrap();
+    let key = random_secret().unwrap();
+    state.create_access_key("laptop".into(), &key).unwrap();
     assert_eq!(state.verify_access_key(&key), Some("laptop"));
-    assert!(state.create_access_key("laptop".into()).is_err());
+    assert!(state.create_access_key("laptop".into(), "x").is_err());
     assert!(state.revoke_access_key("laptop"));
     assert_eq!(state.verify_access_key(&key), None);
 }
@@ -1132,7 +1153,8 @@ fn a_declared_file_needs_an_absolute_path_and_travels_with_the_service() {
     for bad in ["etc/app.yaml", "/", "/etc/app/", "/etc/../x", "/etc/./x"] {
         let err = state
             .create_service(with_file(spec("bad"), bad, "x"))
-            .unwrap_err();
+            .unwrap_err()
+            .to_string();
         assert!(
             err.contains("Declared File path"),
             "{bad:?} should be rejected: {err}"
@@ -1161,6 +1183,7 @@ fn declared_files_must_not_overlap_each_other_or_a_volume() {
         state
             .create_service(twice)
             .unwrap_err()
+            .to_string()
             .contains("overlaps another Declared File")
     );
 
@@ -1178,7 +1201,7 @@ fn declared_files_must_not_overlap_each_other_or_a_volume() {
         "/config/app.yaml",
         "a",
     );
-    let err = state.create_service(inside).unwrap_err();
+    let err = state.create_service(inside).unwrap_err().to_string();
     assert!(err.contains("overlaps Volume 'data'"), "{err}");
 
     // Siblings that only share a name prefix do not overlap.
@@ -1196,7 +1219,7 @@ fn a_declared_file_does_not_pin_the_service() {
     state
         .create_service(with_file(spec("web"), "/etc/app/config.yaml", "a"))
         .unwrap();
-    place_unassigned_services(&mut state);
+    place(&mut state);
     assert!(state.volumes.is_empty());
     assert!(state.services["web"].machine.is_some());
     // Not pinned: the Machine it landed on is not a constraint of the spec.
@@ -1213,7 +1236,8 @@ fn a_declared_file_beyond_the_size_limit_is_rejected() {
     let big = "x".repeat(super::placement::MAX_DECLARED_FILE_BYTES + 1);
     let err = state
         .create_service(with_file(spec("web"), "/etc/app/big.txt", &big))
-        .unwrap_err();
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("too large"), "{err}");
     let at_limit = "x".repeat(super::placement::MAX_DECLARED_FILE_BYTES);
     assert!(
@@ -1259,7 +1283,7 @@ fn secrets_are_referenced_by_name_and_resolved_only_for_keepers() {
         ..spec("gateway")
     };
     state.create_service(referenced.clone()).unwrap();
-    place_unassigned_services(&mut state);
+    place(&mut state);
     assert_eq!(state.services["gateway"].machine.as_deref(), Some("m1"));
     assert_eq!(state.secret_users("dynu-api-key"), vec!["gateway"]);
     // The Desired state keeps the reference, never the resolved value.
@@ -1313,10 +1337,10 @@ fn a_service_referencing_a_missing_secret_waits_until_it_exists() {
         ..spec("web")
     };
     state.create_service(spec).unwrap();
-    place_unassigned_services(&mut state);
+    place(&mut state);
     assert_eq!(state.services["web"].machine, None);
     assert_eq!(
-        waiting_reason(&state.services["web"].spec, &state),
+        reason(&state.services["web"].spec, &state),
         "no Secret named 'missing'"
     );
 
@@ -1324,14 +1348,14 @@ fn a_service_referencing_a_missing_secret_waits_until_it_exists() {
     state
         .create_secret("missing".into(), "value".into())
         .unwrap();
-    place_unassigned_services(&mut state);
+    place(&mut state);
     assert_eq!(state.services["web"].machine.as_deref(), Some("m1"));
 
     // Removing it sends the Service back to waiting with the same reason.
     assert!(state.delete_secret("missing"));
     assert_eq!(state.services["web"].machine, None);
     assert_eq!(
-        waiting_reason(&state.services["web"].spec, &state),
+        reason(&state.services["web"].spec, &state),
         "no Secret named 'missing'"
     );
 }
@@ -1344,6 +1368,7 @@ fn secrets_have_unique_usable_names_and_round_trip_persistence() {
         state
             .create_secret("key".into(), "other".into())
             .unwrap_err()
+            .to_string()
             .contains("already exists")
     );
     for bad in ["", "-key", "a b", "../escape"] {
@@ -1395,6 +1420,7 @@ fn apply_creates_and_replaces_and_never_removes() {
         .unwrap();
     assert_eq!(diff.add, vec!["service/web", "volume/data"]);
     assert!(diff.change.is_empty());
+    place(&mut state);
     assert_eq!(state.services["web"].machine.as_deref(), Some("m1"));
 
     // A declaration is complete: a field the file leaves out is dropped.
@@ -1454,7 +1480,8 @@ fn a_file_cannot_move_a_volume_to_another_machine() {
             service_declaration("web"),
             volume_declaration("data", "m2"),
         ])
-        .unwrap_err();
+        .unwrap_err()
+        .to_string();
     assert!(
         err.contains("'data'") && err.contains("m1") && err.contains("m2"),
         "{err}"
@@ -1474,7 +1501,8 @@ fn a_rejected_object_leaves_the_state_as_it_was() {
             service_declaration("api"),
             Declaration::Service(mounted("web", "missing")),
         ])
-        .unwrap_err();
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("missing"), "{err}");
     assert_eq!(state, before);
 
@@ -1482,7 +1510,8 @@ fn a_rejected_object_leaves_the_state_as_it_was() {
     // namespaces, so a Volume and a Service may share a name.
     let err = state
         .apply_declarations(vec![service_declaration("api"), service_declaration("api")])
-        .unwrap_err();
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("twice"), "{err}");
     state
         .apply_declarations(vec![
@@ -1504,6 +1533,7 @@ fn order_in_the_file_does_not_matter() {
             volume_declaration("data", "m1"),
         ])
         .unwrap();
+    place(&mut state);
     assert_eq!(state.services["web"].machine.as_deref(), Some("m1"));
 }
 
@@ -1530,7 +1560,8 @@ fn delete_removes_what_the_file_names_and_refuses_a_volume_still_in_use() {
             service_declaration("web"),
             volume_declaration("data", "m1"),
         ])
-        .unwrap_err();
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("other"), "{err}");
     assert_eq!(state, before);
 
@@ -1589,4 +1620,134 @@ fn exit_reasons_are_readable_for_codes_and_signals() {
     assert_eq!(exit_reason(137), "killed by signal 9 (SIGKILL)");
     assert_eq!(exit_reason(143), "killed by signal 15 (SIGTERM)");
     assert_eq!(exit_reason(200), "exited with code 200");
+}
+
+// ---- Stale Machines, Linux Machines, and what is claimed on a Machine --------
+
+#[test]
+fn a_stale_machine_gets_no_new_service_and_its_own_read_as_unknown() {
+    let now = SystemTime::now();
+    let mut state = state_with_machines(&["m1", "m2"]);
+    let mut observed = ObservedState::default();
+    let old = now - Duration::from_secs(60);
+    observed.record_heartbeat("m1".into(), vec![], None, None, old);
+    observed.record_heartbeat("m2".into(), vec![], None, None, now);
+    let live = observed.live_machines(now);
+
+    for name in ["a", "b"] {
+        state.create_service(spec(name)).unwrap();
+    }
+    assert!(place_unassigned_services(&mut state, &live));
+    assert_eq!(state.services["a"].machine.as_deref(), Some("m2"));
+    assert_eq!(state.services["b"].machine.as_deref(), Some("m2"));
+
+    let mut pinned = spec("pinned");
+    pinned.on = Some("m1".into());
+    state.create_service(pinned).unwrap();
+    assert!(!place_unassigned_services(&mut state, &live));
+    assert_eq!(
+        service_status(&state, &observed, "pinned", now),
+        Some(ServiceStatus::Waiting {
+            reason: "no heartbeat from m1".into()
+        })
+    );
+
+    // A Service that already lives there stays, but nothing vouches for it.
+    state.services.get_mut("a").unwrap().machine = Some("m1".into());
+    assert!(!place_unassigned_services(&mut state, &live));
+    assert_eq!(
+        service_status(&state, &observed, "a", now),
+        Some(ServiceStatus::Unknown)
+    );
+}
+
+#[test]
+fn a_container_is_only_placed_on_linux() {
+    let mut state = state_with_machines(&[]);
+    let mac = machine("mac", &[("os", "macos")]);
+    state.machines.insert("mac".into(), mac);
+    state.create_service(spec("web")).unwrap();
+    place(&mut state);
+    assert_eq!(state.services["web"].machine, None);
+    assert_eq!(
+        reason(&spec("web"), &state),
+        "no Linux Machine to run the container on"
+    );
+
+    let linux = machine("pi", &[("os", "linux")]);
+    state.machines.insert("pi".into(), linux);
+    place(&mut state);
+    assert_eq!(state.services["web"].machine.as_deref(), Some("pi"));
+}
+
+#[test]
+fn service_names_that_differ_only_in_case_are_one_dns_name() {
+    let mut state = state_with_machines(&["m1"]);
+    state.create_service(spec("Web")).unwrap();
+    let err = state.create_service(spec("web")).unwrap_err();
+    assert!(matches!(err, Refusal::Conflict(_)), "{err}");
+}
+
+#[test]
+fn two_services_pinned_to_one_machine_port_are_refused_before_either_is_placed() {
+    // m9 has not joined, so nothing is assigned to it yet.
+    let mut state = state_with_machines(&["m1"]);
+    let pinned = |name: &str| {
+        let mut spec = with_ports(spec(name), vec![port(3425)]);
+        spec.on = Some("m9".into());
+        spec
+    };
+    state.create_service(pinned("a")).unwrap();
+    let err = state.create_service(pinned("b")).unwrap_err();
+    assert!(matches!(err, Refusal::Conflict(_)), "{err}");
+    // Neither the holder itself nor a Service free to go elsewhere is in the way.
+    assert!(state.update_service("a", pinned("a")).unwrap());
+    let free = with_ports(spec("c"), vec![port(3425)]);
+    state.create_service(free).unwrap();
+
+    // A Volume pins just the same.
+    state.create_volume("data".into(), "m9".into()).unwrap();
+    let mounted = with_mount(with_ports(spec("d"), vec![port(3425)]), "data", "/data");
+    assert!(state.create_service(mounted).is_err());
+}
+
+#[test]
+fn no_service_takes_the_port_the_coordinator_listens_on() {
+    let mut state = state_with_machines(&["m1", "m2"]);
+    // Placed before the Coordinator was told to listen there.
+    state
+        .create_service(with_ports(spec("web"), vec![port(7777)]))
+        .unwrap();
+    place(&mut state);
+    assert_eq!(state.services["web"].machine.as_deref(), Some("m1"));
+    state.set_coordinator_listener(CoordinatorListener {
+        machine: "m1".into(),
+        port: 7777,
+    });
+    place(&mut state);
+    assert_eq!(state.services["web"].machine.as_deref(), Some("m2"));
+
+    let mut pinned = with_ports(spec("pinned"), vec![port(7777)]);
+    pinned.on = Some("m1".into());
+    let err = state.create_service(pinned.clone()).unwrap_err();
+    assert!(matches!(err, Refusal::Conflict(_)), "{err}");
+    pinned.ports[0].protocol = PortProtocol::Udp;
+    state.create_service(pinned).unwrap();
+}
+
+#[test]
+fn only_what_was_never_reported_is_called_unreported() {
+    let mut state = state_with_machines(&["m1", "m2"]);
+    for (index, name) in ["m1", "m2"].iter().enumerate() {
+        state.machines.get_mut(*name).unwrap().subnet_index = Some(index as u8 + 1);
+        state.create_service(spec(&format!("on-{name}"))).unwrap();
+    }
+    place(&mut state);
+    let mut observed = ObservedState::default();
+    let lan = Some("192.168.1.1".to_string());
+    observed.record_heartbeat("m1".into(), vec![], lan, None, SystemTime::now());
+
+    assert_eq!(unreported_services(&state, &observed), ["on-m2"]);
+    assert_eq!(unreported_subnets(&state, &observed, "m1"), [2]);
+    assert!(unreported_subnets(&state, &observed, "m2").is_empty());
 }

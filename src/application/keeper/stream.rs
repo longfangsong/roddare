@@ -423,6 +423,9 @@ mod tests {
             files: Vec::new(),
             cap_add: Vec::new(),
         };
+        app.handle_heartbeat("m1".into(), BTreeMap::new(), vec![], None, None, vec![])
+            .await
+            .unwrap();
         app.create_service(spec).await.unwrap();
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

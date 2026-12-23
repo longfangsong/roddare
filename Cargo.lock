@@ -1612,6 +1612,7 @@ dependencies = [
  "tar",
  "tokio",
  "tokio-rustls",
+ "xattr",
 ]
 
 [[package]]

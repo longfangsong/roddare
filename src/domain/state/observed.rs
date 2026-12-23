@@ -2,12 +2,13 @@
 //! Instances, and the address each Machine is reached at.
 
 use crate::domain::InstanceReport;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::net::IpAddr;
 use std::time::{Duration, SystemTime};
 
-/// A Machine whose heartbeat is older than this is shown as `stale`. Nothing
-/// else happens: failure handling is out of scope for the PoC.
+/// A Machine whose heartbeat is older than this is `stale`: it is given no new
+/// Service, and what its Instances are doing is unknown. The Services it already
+/// has stay with it.
 const STALE_AFTER: Duration = Duration::from_secs(10);
 
 /// What Keepers report: each Machine's last heartbeat and its Instances'
@@ -122,6 +123,15 @@ impl ObservedState {
             Some(t) => now.duration_since(t).unwrap_or_default() > STALE_AFTER,
             None => true,
         }
+    }
+
+    /// The Machines that are not stale.
+    pub fn live_machines(&self, now: SystemTime) -> BTreeSet<String> {
+        self.machines
+            .keys()
+            .filter(|machine| !self.machine_is_stale(machine, now))
+            .cloned()
+            .collect()
     }
 
     /// Seconds since one Machine's last heartbeat, for display.

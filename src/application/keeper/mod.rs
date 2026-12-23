@@ -38,7 +38,9 @@ use crate::domain::restart::RestartTracker;
 use crate::domain::{InstanceReport, RoutingPeer, ServiceSpec};
 use crate::infra::{dns, network};
 use anyhow::{Context, Result};
-use heartbeat::{accept_assignment, format_labels, heartbeat_once, join, load_assignment};
+use heartbeat::{
+    accept_assignment, format_labels, heartbeat_once, join, learn_addresses, load_assignment,
+};
 use reconcile::Keeper;
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv6Addr};
@@ -122,16 +124,23 @@ struct MachineNetwork {
     peers: Vec<RoutingPeer>,
 }
 
+/// The Machine ports the host forwards, and what the rules depend on besides.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct PortForwarding {
+    services: BTreeMap<String, network::PortForward>,
+    /// The subnets whose bridge gateways are on this host.
+    gateways: Vec<u8>,
+}
+
 type SharedKeeperState = Arc<tokio::sync::Mutex<KeeperState>>;
 
 /// Runs forever: joins, then heartbeats and reconciles until the process dies.
 /// A Coordinator that cannot be reached or refuses the join is retried; the
 /// Instances meanwhile follow the last assignment this Machine received.
 pub async fn run(cfg: Config) -> Result<()> {
-    // Labels detected from the Machine itself. There is no daemon to ask any
-    // more; `os` comes from the kernel type via uname.
+    // Labels detected from the Machine itself.
     let mut detected: BTreeMap<String, String> = BTreeMap::new();
-    detected.insert("os".to_string(), "linux".to_string());
+    detected.insert("os".to_string(), std::env::consts::OS.to_string());
     detected.insert("arch".to_string(), detect_arch());
 
     let http = build_http(&cfg)?;
@@ -157,6 +166,10 @@ pub async fn run(cfg: Config) -> Result<()> {
     // synchronous read inside its packet handler.
     let dns_entries: dns::Entries = Default::default();
 
+    let last_assignment = load_assignment(&cfg.state_dir).unwrap_or_else(|e| {
+        eprintln!("roddare: cannot use the last assignment: {e:#}");
+        None
+    });
     let mut joined = join(
         &http,
         &cfg,
@@ -166,14 +179,21 @@ pub async fn run(cfg: Config) -> Result<()> {
     )
     .await;
     match &joined {
-        Ok(()) => eprintln!(
-            "roddare: Keeper for Machine '{}' joined {} (labels: {}, lan_ipv4: {}, lan_ipv6: {})",
-            cfg.machine,
-            cfg.coordinator,
-            format_labels(&detected),
-            lan_ipv4.as_deref().unwrap_or("-"),
-            lan_ipv6.as_deref().unwrap_or("-")
-        ),
+        Ok(()) => {
+            eprintln!(
+                "roddare: Keeper for Machine '{}' joined {} (labels: {}, lan_ipv4: {}, lan_ipv6: {})",
+                cfg.machine,
+                cfg.coordinator,
+                format_labels(&detected),
+                lan_ipv4.as_deref().unwrap_or("-"),
+                lan_ipv6.as_deref().unwrap_or("-")
+            );
+            // The Coordinator is about to say what to run. If it has just started
+            // too, it does not know yet where everything is.
+            if let Some(assignment) = last_assignment {
+                learn_addresses(&mut *shared.lock().await, &dns_entries, assignment);
+            }
+        }
         Err(e) => {
             eprintln!(
                 "roddare: could not join {}: {e:#}; retrying",
@@ -181,13 +201,9 @@ pub async fn run(cfg: Config) -> Result<()> {
             );
             // The Instances this Machine ran last are what it should run until
             // the Coordinator says otherwise (ADR 0003).
-            match load_assignment(&cfg.state_dir) {
-                Ok(Some(assignment)) => {
-                    eprintln!("roddare: following the last assignment received");
-                    accept_assignment(&mut *shared.lock().await, &dns_entries, assignment);
-                }
-                Ok(None) => {}
-                Err(e) => eprintln!("roddare: cannot use the last assignment: {e:#}"),
+            if let Some(assignment) = last_assignment {
+                eprintln!("roddare: following the last assignment received");
+                accept_assignment(&mut *shared.lock().await, &dns_entries, assignment);
             }
         }
     }
@@ -271,52 +287,30 @@ pub async fn run(cfg: Config) -> Result<()> {
     // list changes.
     let mut trackers: HashMap<String, RestartTracker> = HashMap::new();
     // What the host's routing table and NAT rules were last built from. Reconcile
-    // only touches them when this differs from what the Coordinator now says, so
-    // a steady cluster runs no nft commands at all.
+    // only touches them when this differs from what the Coordinator now says, or
+    // when something else emptied the rules.
     let mut applied_network: Option<MachineNetwork> = None;
-    // The Machine ports currently forwarded, by Service: (Instance IPv4,
-    // Instance IPv6, ports). Reconciling them only when this differs keeps a
-    // steady cluster off nft entirely (PRD 0002).
-    let mut applied_ports: Option<BTreeMap<String, network::PortForward>> = None;
+    // The Machine ports currently forwarded, rewritten under the same conditions.
+    let mut applied_ports: Option<PortForwarding> = None;
     // The Volumes this Machine's directories were last brought in line with.
     let mut applied_volumes: Option<VolumeAssignment> = None;
-    let mut dns_started = false;
+    let mut responder: Option<DnsResponder> = None;
     loop {
         if !shared.lock().await.assignment_received {
             tokio::time::sleep(RECONCILE_INTERVAL).await;
             continue;
         }
+        forget_lost_rules(&mut applied_network, &mut applied_ports);
         if let Err(e) = keeper.apply_network(&shared, &mut applied_network).await {
             eprintln!("roddare: network error on {}: {e:#}", keeper.machine);
         }
         // The responder binds the bridge gateway, which only exists once
-        // `apply_network` has brought the bridge up, so it starts after — and
-        // only once, since the subnet index is stable for the Machine's life.
-        if !dns_started {
-            let index = shared.lock().await.network.as_ref().map(|n| n.subnet_index);
-            if let Some(index) = index {
-                let mut binds: Vec<IpAddr> = vec![
-                    network::gateway_ipv4_for(index)
-                        .parse()
-                        .context("bridge gateway address is not an IP")?,
-                ];
-                if keeper.ipv6 {
-                    binds.push(
-                        network::gateway_ipv6_for(index)
-                            .parse()
-                            .context("IPv6 bridge gateway address is not an IP")?,
-                    );
-                }
-                for bind in binds {
-                    let entries = dns_entries.clone();
-                    tokio::spawn(async move {
-                        if let Err(e) = dns::serve(bind, entries).await {
-                            eprintln!("roddare: DNS responder on {bind}:53 stopped: {e:#}");
-                        }
-                    });
-                }
-                dns_started = true;
-            }
+        // `apply_network` has brought the bridge up, and moves with it.
+        let index = shared.lock().await.network.as_ref().map(|n| n.subnet_index);
+        if let Some(index) = index
+            && responder.as_ref().is_none_or(|r| r.subnet_index != index)
+        {
+            responder = Some(DnsResponder::start(index, keeper.ipv6, &dns_entries)?);
         }
         if let Err(e) = keeper.apply_volumes(&shared, &mut applied_volumes).await {
             eprintln!("roddare: volume error on {}: {e:#}", keeper.machine);
@@ -330,11 +324,88 @@ pub async fn run(cfg: Config) -> Result<()> {
         tokio::time::sleep(RECONCILE_INTERVAL).await;
     }
 }
+
+/// Forget what was applied if its rules are gone from the kernel: an operator's
+/// `nft flush ruleset`, or a firewall service that starts with one, takes
+/// roddare's table with it (ADR 0012).
+fn forget_lost_rules(network: &mut Option<MachineNetwork>, ports: &mut Option<PortForwarding>) {
+    let forwards_ports = ports.as_ref().is_some_and(|p| !p.services.is_empty());
+    if network.is_none() && !forwards_ports {
+        return;
+    }
+    let present = match network::rules_present() {
+        Ok(present) => present,
+        Err(e) => {
+            eprintln!("roddare: cannot check the firewall rules: {e:#}");
+            return;
+        }
+    };
+    if network.is_some() && !present.network {
+        eprintln!("roddare: the NAT and DNS firewall rules are gone; restoring them");
+        *network = None;
+    }
+    if forwards_ports && !present.machine_ports {
+        eprintln!("roddare: the Machine port firewall rules are gone; restoring them");
+        *ports = None;
+    }
+}
+
+/// The DNS responder on this Machine's bridge gateways, one task per address.
+struct DnsResponder {
+    subnet_index: u8,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl DnsResponder {
+    fn start(subnet_index: u8, ipv6: bool, entries: &dns::Entries) -> Result<Self> {
+        /// How long to wait before binding again: the address may not be on the
+        /// bridge yet, or still be held by a responder that is stopping.
+        const RETRY_INTERVAL: Duration = Duration::from_secs(3);
+
+        let mut binds: Vec<IpAddr> = vec![
+            network::gateway_ipv4_for(subnet_index)
+                .parse()
+                .context("bridge gateway address is not an IP")?,
+        ];
+        if ipv6 {
+            binds.push(
+                network::gateway_ipv6_for(subnet_index)
+                    .parse()
+                    .context("IPv6 bridge gateway address is not an IP")?,
+            );
+        }
+        let tasks = binds
+            .into_iter()
+            .map(|bind| {
+                let entries = entries.clone();
+                tokio::spawn(async move {
+                    loop {
+                        if let Err(e) = dns::serve(bind, entries.clone()).await {
+                            eprintln!("roddare: DNS responder on {bind}:53 stopped: {e:#}");
+                        }
+                        tokio::time::sleep(RETRY_INTERVAL).await;
+                    }
+                })
+            })
+            .collect();
+        Ok(DnsResponder {
+            subnet_index,
+            tasks,
+        })
+    }
+}
+
+impl Drop for DnsResponder {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+}
+
 // ---- Machine facts ----------------------------------------------------------
 
-/// This Machine's CPU architecture, as `uname -m` reports it. The old code got
-/// this from the Docker daemon; with no daemon there is nothing to ask but the
-/// kernel.
+/// This Machine's CPU architecture, as `uname -m` reports it.
 fn detect_arch() -> String {
     std::process::Command::new("uname")
         .arg("-m")

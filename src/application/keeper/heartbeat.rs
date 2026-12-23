@@ -54,8 +54,9 @@ pub(super) async fn heartbeat_once(
             }
         }
         Ok(resp) if resp.status().is_success() => match resp.json::<HeartbeatResponse>().await {
-            Ok(assignment) => {
+            Ok(mut assignment) => {
                 let mut state = shared.lock().await;
+                keep_unreported(&state, dns_entries, &mut assignment);
                 if let Err(e) = save_assignment(&cfg.state_dir, &assignment, &mut state) {
                     eprintln!("roddare: could not save the assignment: {e:#}");
                 }
@@ -71,38 +72,78 @@ pub(super) async fn heartbeat_once(
     }
 }
 
+/// Fill in what the Coordinator does not know yet with what this Machine knows:
+/// a restarted Coordinator learns addresses from heartbeats, and until a Machine
+/// has sent one its Services and its subnet are missing, not gone.
+fn keep_unreported(
+    state: &KeeperState,
+    dns_entries: &dns::Entries,
+    assignment: &mut HeartbeatResponse,
+) {
+    let known = dns_entries.read().unwrap();
+    for name in &assignment.unreported_services {
+        if let Some(entry) = known.get(&name.to_lowercase()) {
+            assignment.dns_entries.push(DnsEntry {
+                name: name.clone(),
+                ipv4: entry.ipv4.to_string(),
+                ipv6: entry.ipv6.map(|ipv6| ipv6.to_string()),
+            });
+        }
+    }
+    if let Some(network) = &state.network {
+        let unreported = network
+            .peers
+            .iter()
+            .filter(|peer| assignment.unreported_subnets.contains(&peer.subnet_index));
+        assignment.peers.extend(unreported.cloned());
+        // Sorted as the Coordinator sorts them, so that filling one in does not
+        // read as a change to the network.
+        assignment.peers.sort_by_key(|peer| peer.subnet_index);
+    }
+}
+
 /// Make a heartbeat response the assignment this Machine follows.
 pub(super) fn accept_assignment(
     state: &mut KeeperState,
     dns_entries: &dns::Entries,
     assignment: HeartbeatResponse,
 ) {
+    state.assigned = assignment.services.clone();
+    state.volumes = VolumeAssignment {
+        declared: assignment.volumes.clone(),
+        removed: assignment.removed_volumes.clone(),
+    };
+    learn_addresses(state, dns_entries, assignment);
+    state.assignment_received = true;
+}
+
+/// Take from a heartbeat response where everything is, without what this Machine
+/// is to run.
+pub(super) fn learn_addresses(
+    state: &mut KeeperState,
+    dns_entries: &dns::Entries,
+    assignment: HeartbeatResponse,
+) {
     // Replace the responder's mapping in one go: it is sent in full every
-    // heartbeat, so a missed response is harmless (ADR 0001).
+    // heartbeat, so a missed response is harmless (ADR 0001). DNS names have no
+    // case, so the mapping is keyed by the lowercase name.
     *dns_entries.write().unwrap() = assignment
         .dns_entries
         .into_iter()
         .filter_map(|e| {
             let ipv4 = e.ipv4.parse().ok()?;
             let ipv6 = e.ipv6.as_deref().and_then(|s| s.parse().ok());
-            Some((e.name, dns::Entry { ipv4, ipv6 }))
+            Some((e.name.to_lowercase(), dns::Entry { ipv4, ipv6 }))
         })
         .collect();
-    state.assigned = assignment.services;
-    state.volumes = VolumeAssignment {
-        declared: assignment.volumes,
-        removed: assignment.removed_volumes,
-    };
-    // The subnet index arrives with every heartbeat but is assigned once at
-    // join, so this only ever fills in the first time; the peer list does change
-    // as Machines join and report IPs.
+    // The peer list changes as Machines join and report IPs; the subnet index
+    // only when the Coordinator was rebuilt and handed them out anew.
     if let Some(index) = assignment.subnet_index {
         state.network = Some(MachineNetwork {
             subnet_index: index,
             peers: assignment.peers,
         });
     }
-    state.assignment_received = true;
 }
 
 /// The last assignment, kept so a Machine that restarts while the Coordinator is
@@ -259,6 +300,14 @@ pub struct HeartbeatResponse {
     /// a Machine that was down is harmless.
     #[serde(default)]
     pub removed_volumes: Vec<String>,
+    /// The Services missing from `dns_entries` only because their Machine has not
+    /// been heard from since the Coordinator started: their last known addresses
+    /// still stand.
+    #[serde(default)]
+    pub unreported_services: Vec<String>,
+    /// The subnets missing from `peers` for the same reason.
+    #[serde(default)]
+    pub unreported_subnets: Vec<u8>,
 }
 
 #[cfg(test)]
@@ -273,7 +322,48 @@ mod tests {
             peers: Vec::new(),
             volumes: vec!["data".to_string()],
             removed_volumes: vec!["old".to_string()],
+            unreported_services: Vec::new(),
+            unreported_subnets: Vec::new(),
         }
+    }
+
+    fn entry(name: &str, ipv4: &str) -> DnsEntry {
+        DnsEntry {
+            name: name.to_string(),
+            ipv4: ipv4.to_string(),
+            ipv6: None,
+        }
+    }
+
+    fn peer(subnet_index: u8) -> RoutingPeer {
+        RoutingPeer {
+            subnet_index,
+            lan_ipv4: format!("192.168.1.{subnet_index}"),
+            lan_ipv6: None,
+        }
+    }
+
+    #[test]
+    fn a_restarted_coordinator_does_not_make_known_addresses_disappear() {
+        let (mut state, dns) = (KeeperState::default(), dns::Entries::default());
+        let mut before = assignment();
+        before.dns_entries = vec![entry("Web", "10.2.0.2"), entry("gone", "10.3.0.2")];
+        before.peers = vec![peer(2), peer(3), peer(4)];
+        accept_assignment(&mut state, &dns, before);
+
+        // m4 has reported again, m2 has not, and m3 is no longer in the cluster.
+        let mut after = assignment();
+        after.dns_entries = vec![entry("api", "10.4.0.2")];
+        after.unreported_services = vec!["Web".to_string(), "never-seen".to_string()];
+        after.peers = vec![peer(4)];
+        after.unreported_subnets = vec![2];
+        keep_unreported(&state, &dns, &mut after);
+        accept_assignment(&mut state, &dns, after);
+
+        assert!(state.assignment_received);
+        let names: Vec<String> = dns.read().unwrap().keys().cloned().collect();
+        assert_eq!(names, ["api", "web"]);
+        assert_eq!(state.network.unwrap().peers, [peer(2), peer(4)]);
     }
 
     #[test]

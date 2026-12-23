@@ -30,6 +30,8 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 /// `search roddare` in their resolv.conf, so a bare Service name works too.
 pub const DOMAIN: &str = "roddare";
 
+pub const PORT: u16 = 53;
+
 /// How long a client may cache a cluster answer. Short because the mapping
 /// changes with every heartbeat (an Instance replaced gets a new address).
 const TTL_SECS: u32 = 5;
@@ -60,7 +62,7 @@ pub type Entries = Arc<RwLock<BTreeMap<String, Entry>>>;
 /// last good upstream (the one read at start) is used.
 pub async fn serve(bind: IpAddr, entries: Entries) -> Result<()> {
     let upstream = read_upstream()?;
-    let addr = SocketAddr::new(bind, 53);
+    let addr = SocketAddr::new(bind, PORT);
     let udp = UdpSocket::bind(addr)
         .await
         .with_context(|| format!("binding DNS UDP on {addr} (does this process run as root?)"))?;

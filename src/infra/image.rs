@@ -13,8 +13,9 @@
 //! out as complete.
 //!
 //! Extraction is sequential tar-into-one-directory (no overlay filesystem yet):
-//! layers are applied in order, later layers overwrite earlier ones, which is
-//! exactly what an overlay's upper layer would produce for a fresh container.
+//! layers are applied in order, later layers overwrite earlier ones and their
+//! whiteouts delete from them, which is what an overlay's upper layer would
+//! produce for a fresh container.
 //! This is good enough to prove image handling works; the production version
 //! will add per-layer storage and overlay mounts so images can be shared.
 
@@ -221,6 +222,7 @@ pub async fn pull(image_ref: &str, store_dir: &Path) -> Result<Image> {
         std::fs::remove_dir_all(&tmp)
             .with_context(|| format!("clearing stale staging directory {}", tmp.display()))?;
     }
+    crate::infra::utils::create_private_dir(store_dir)?;
     std::fs::create_dir_all(tmp.join("rootfs"))
         .with_context(|| format!("creating store directory {}", dir.display()))?;
     // Keep the raw config blob in the store, and parse the fields roddare runs
@@ -481,12 +483,30 @@ fn layers_in_manifest_order<'a>(digests: &[&str], layers: &[&'a [u8]]) -> Result
         .collect()
 }
 
-/// Extract one gzipped tar layer into `target`, in place.
+/// What a layer entry's file name starts with when the entry deletes something
+/// from the layers below instead of adding to them.
+const WHITEOUT_PREFIX: &str = ".wh.";
+/// The whiteout that empties its directory of everything the layers below put in.
+const OPAQUE_WHITEOUT: &str = ".wh..wh..opq";
+
+/// Apply one gzipped tar layer to `target`, in place.
+///
+/// Files keep their owner, their full mode and their capabilities: an image that
+/// runs as its own user relies on owning its directories. Only root can hand a
+/// file to someone else, so anyone else's pull leaves the files theirs.
 fn extract_layer(data: &[u8], target: &Path) -> Result<()> {
     use flate2::read::GzDecoder;
 
-    let decoder = GzDecoder::new(data);
-    let mut archive = tar::Archive::new(decoder);
+    // A whiteout only hides what the layers below put there, never what its own
+    // layer adds, wherever in the archive either of them comes. Applying every
+    // whiteout before anything is unpacked is what keeps the two apart.
+    apply_whiteouts(data, target)?;
+
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let is_root = unsafe { libc::geteuid() } == 0;
+    let mut archive = tar::Archive::new(GzDecoder::new(data));
+    archive.set_preserve_permissions(true);
+    archive.set_preserve_ownerships(is_root);
 
     for entry in archive.entries()? {
         let mut entry = entry?;
@@ -498,7 +518,7 @@ fn extract_layer(data: &[u8], target: &Path) -> Result<()> {
         // An entry naming the archive root itself (`.` or `./`, which real
         // layers carry): the rootfs directory is already there, so there is
         // nothing to unpack.
-        if safe_path.as_os_str().is_empty() {
+        if safe_path.as_os_str().is_empty() || whiteout_name(&safe_path).is_some() {
             continue;
         }
         let dest = entry_location(target, &safe_path)?;
@@ -511,6 +531,15 @@ fn extract_layer(data: &[u8], target: &Path) -> Result<()> {
         // not been extracted yet or lives outside what we control; creating the
         // link ourselves keeps the semantics explicit and the failure local.
         let entry_type = entry.header().entry_type();
+        // An entry replaces whatever has its name, except that a directory is
+        // merged into a directory. A symlink is replaced, not followed: unpacking
+        // a directory over it would change the mode of whatever it names on the
+        // host.
+        if let Ok(existing) = std::fs::symlink_metadata(&dest)
+            && !(existing.is_dir() && entry_type.is_dir())
+        {
+            remove_any(&dest)?;
+        }
         if matches!(entry_type, tar::EntryType::Link | tar::EntryType::Symlink) {
             let link_target = entry.link_name()?.ok_or_else(|| {
                 anyhow::anyhow!("link entry without a target: {}", safe_path.display())
@@ -526,7 +555,6 @@ fn extract_layer(data: &[u8], target: &Path) -> Result<()> {
                         bail!("hard link to the archive root: {}", safe_path.display());
                     }
                     let link_source = entry_location(target, &link_source)?;
-                    std::fs::remove_file(&dest).ok();
                     std::fs::hard_link(&link_source, &dest).with_context(|| {
                         format!(
                             "creating hard link {} -> {}",
@@ -540,23 +568,108 @@ fn extract_layer(data: &[u8], target: &Path) -> Result<()> {
                     // absolute paths like /etc/alternatives); `entry_location`
                     // resolves them inside the rootfs when a later entry goes
                     // through one.
-                    std::fs::remove_file(&dest).ok();
                     std::os::unix::fs::symlink(&link_target, &dest)
                         .with_context(|| format!("creating symlink {}", dest.display()))?;
+                    if is_root {
+                        let (uid, gid) = (entry.header().uid()?, entry.header().gid()?);
+                        std::os::unix::fs::lchown(
+                            &dest,
+                            Some(uid.try_into()?),
+                            Some(gid.try_into()?),
+                        )
+                        .with_context(|| format!("changing the owner of {}", dest.display()))?;
+                    }
                 }
             }
         } else {
-            // An entry replaces a symlink of its own name. Unpacking a directory
-            // over the link would change the mode of whatever the link names on
-            // the host.
-            if dest.is_symlink() {
-                std::fs::remove_file(&dest)?;
-            }
+            let capability = if is_root {
+                file_capability(&mut entry)?
+            } else {
+                None
+            };
             entry.unpack(&dest)?;
+            if let Some(capability) = capability {
+                xattr::set(&dest, CAPABILITY_XATTR, &capability)
+                    .with_context(|| format!("setting capabilities on {}", dest.display()))?;
+            }
         }
     }
 
     Ok(())
+}
+
+/// The extended attribute that holds a file's capabilities. The only one taken
+/// from a layer: others, such as overlayfs's own, would change how the host treats
+/// the files.
+const CAPABILITY_XATTR: &str = "security.capability";
+
+/// The capabilities a layer entry gives its file, as the raw attribute value.
+fn file_capability<R: std::io::Read>(entry: &mut tar::Entry<'_, R>) -> Result<Option<Vec<u8>>> {
+    let Some(extensions) = entry.pax_extensions()? else {
+        return Ok(None);
+    };
+    for extension in extensions {
+        let extension = extension?;
+        if extension.key_bytes().strip_prefix(b"SCHILY.xattr.") == Some(CAPABILITY_XATTR.as_bytes())
+        {
+            return Ok(Some(extension.value_bytes().to_vec()));
+        }
+    }
+    Ok(None)
+}
+
+/// The file name of a whiteout entry, `None` for an entry that adds something.
+fn whiteout_name(path: &Path) -> Option<&str> {
+    path.file_name()?
+        .to_str()
+        .filter(|name| name.starts_with(WHITEOUT_PREFIX))
+}
+
+/// Delete from `target` everything the layer's whiteouts name.
+fn apply_whiteouts(data: &[u8], target: &Path) -> Result<()> {
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(data));
+    for entry in archive.entries()? {
+        let path = sanitize_entry_path(&entry?.path()?)?;
+        let Some(name) = whiteout_name(&path) else {
+            continue;
+        };
+        if name == OPAQUE_WHITEOUT {
+            let dir = resolve_in_rootfs(target, path.parent().unwrap_or(Path::new("")))?;
+            // Nothing to hide when the layers below have no such directory.
+            let Ok(children) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for child in children {
+                remove_any(&child?.path())?;
+            }
+            continue;
+        }
+        let hidden = &name[WHITEOUT_PREFIX.len()..];
+        // Any other `.wh..wh.` name is a builder's own bookkeeping.
+        if hidden.starts_with(WHITEOUT_PREFIX) {
+            continue;
+        }
+        // `.wh...` would name the parent directory, and so reach out of the rootfs.
+        if matches!(hidden, "" | "." | "..") {
+            bail!("refusing whiteout with unsafe name: {}", path.display());
+        }
+        let dest = entry_location(target, &path.with_file_name(hidden))?;
+        if dest.symlink_metadata().is_ok() {
+            remove_any(&dest)?;
+        }
+    }
+    Ok(())
+}
+
+/// Remove a file, a symlink itself, or a directory with everything in it.
+fn remove_any(path: &Path) -> Result<()> {
+    let is_dir = path.symlink_metadata().is_ok_and(|m| m.is_dir());
+    if is_dir {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    }
+    .with_context(|| format!("removing {}", path.display()))
 }
 
 /// Where a sanitized, non-empty entry path lives on the host: its parent
@@ -621,10 +734,7 @@ pub fn resolve_in_rootfs(rootfs: &Path, path: &Path) -> Result<PathBuf> {
 /// Rejects absolute paths, `..` components, and anything that is not plain
 /// UTF-8/ASCII-safe enough to join onto the target. An entry that collapses to
 /// nothing (`.`, `./`) is the archive root and comes back empty; the caller
-/// skips it, since the rootfs directory already exists. Whiteout files
-/// (`.wh.*`) are kept as-is: with sequential extraction they are inert, and
-/// dropping them silently would hide a real overlay-semantics gap we want to
-/// see later.
+/// skips it, since the rootfs directory already exists.
 fn sanitize_entry_path(path: &Path) -> Result<PathBuf> {
     let mut cleaned = PathBuf::new();
     for component in path.components() {
@@ -842,6 +952,87 @@ mod tests {
         assert_eq!(std::fs::read(rootfs.join("host/two")).unwrap(), b"image");
         assert_eq!(std::fs::read(rootfs.join("dir/three")).unwrap(), b"image");
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn whiteouts_delete_from_the_layers_below_and_nothing_else() {
+        use tar::EntryType::{Directory, Regular, Symlink};
+        let base = temp_store("whiteout");
+        let (rootfs, host) = (base.join("rootfs"), base.join("host"));
+        std::fs::create_dir_all(&rootfs).unwrap();
+        std::fs::create_dir_all(&host).unwrap();
+        std::fs::write(host.join("file"), "host").unwrap();
+        let below = layer(&[
+            ("etc/", Directory, ""),
+            ("etc/old", Regular, "x"),
+            ("etc/kept", Regular, "x"),
+            ("cache/", Directory, ""),
+            ("cache/lower", Regular, "x"),
+            ("dir/", Directory, ""),
+            ("dir/inner", Regular, "x"),
+            ("out", Symlink, host.to_str().unwrap()),
+        ]);
+        extract_layer(&below, &rootfs).unwrap();
+        let above = layer(&[
+            // Entries that come before the whiteout of their directory stay.
+            ("cache/upper", Regular, "x"),
+            ("cache/.wh..wh..opq", Regular, ""),
+            ("etc/.wh.old", Regular, ""),
+            ("etc/.wh.never-there", Regular, ""),
+            (".wh.dir", Regular, ""),
+            ("dir", Regular, "now a file"),
+            (".wh..wh.plnk", Regular, ""),
+            (".wh.out", Regular, ""),
+        ]);
+        extract_layer(&above, &rootfs).unwrap();
+
+        let list = |dir: &str| {
+            let mut names: Vec<String> = std::fs::read_dir(rootfs.join(dir))
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(list(""), ["cache", "dir", "etc"]);
+        assert_eq!(list("etc"), ["kept"]);
+        assert_eq!(list("cache"), ["upper"]);
+        assert!(rootfs.join("dir").is_file());
+        // Removing the symlink left what it named alone.
+        assert!(host.join("file").exists());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_whiteout_cannot_name_its_parent_directory() {
+        let base = temp_store("whiteout-escape");
+        let rootfs = base.join("rootfs");
+        std::fs::create_dir_all(&rootfs).unwrap();
+        for name in [".wh...", ".wh..", ".wh."] {
+            let bad = layer(&[(name, tar::EntryType::Regular, "")]);
+            assert!(extract_layer(&bad, &rootfs).is_err(), "{name}");
+        }
+        assert!(rootfs.exists());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_file_keeps_its_setuid_bit() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let rootfs = temp_store("setuid");
+        let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        let mut builder = tar::Builder::new(gz);
+        let mut header = tar::Header::new_gnu();
+        header.set_mode(0o4755);
+        header.set_size(1);
+        builder
+            .append_data(&mut header, "su", b"x".as_slice())
+            .unwrap();
+        let data = builder.into_inner().unwrap().finish().unwrap();
+        extract_layer(&data, &rootfs).unwrap();
+        let mode = rootfs.join("su").metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o7777, 0o4755);
+        std::fs::remove_dir_all(&rootfs).unwrap();
     }
 
     #[test]

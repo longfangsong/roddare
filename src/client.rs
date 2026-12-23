@@ -538,6 +538,7 @@ fn restart_reason_text(view: &ServiceView) -> String {
 fn state_text(s: &ServiceStateView) -> String {
     match s {
         ServiceStateView::Waiting { reason } => format!("waiting: {reason}"),
+        ServiceStateView::Unknown => "unknown (its Machine is stale)".to_string(),
         ServiceStateView::Starting => "starting".to_string(),
         ServiceStateView::Pulling => "pulling".to_string(),
         ServiceStateView::Running => "running".to_string(),
