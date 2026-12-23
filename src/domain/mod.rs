@@ -7,8 +7,8 @@
 //!   (validation, placement, labels) — plus the observed state and the
 //!   questions answered over both states together.
 //! - [`refusal`]: why the cluster refuses an operation.
-//! - [`reconcile`]: the Keeper's reconciliation rules — which Instances to
-//!   create, replace or remove as assignment diverges from reality.
+//! - [`instance_diff`]: how a Machine's Instances differ from its assignment —
+//!   which ones its Keeper creates, replaces or removes.
 //! - [`restart`]: the Keeper's restart policy for exited Instances (ADR 0002).
 //!
 //! Everything here is pure domain logic; the application layer
@@ -21,8 +21,8 @@
 //! pull, network setup, container execution — ADR 0005). Both application and
 //! domain sit above infra; infra never calls upward.
 
+pub mod instance_diff;
 pub mod model;
-pub mod reconcile;
 pub mod refusal;
 pub mod restart;
 pub mod state;

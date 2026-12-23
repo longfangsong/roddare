@@ -6,7 +6,7 @@
 //! [`super::coordinator`]: it owns concurrency and talks to the outside world
 //! (the Coordinator over HTTP; the Machine's image store, network stack and
 //! runc via [`crate::infra`]), while every decision lives in the domain — what
-//! differs between assignment and reality in [`crate::domain::reconcile`],
+//! differs between assignment and reality in [`crate::domain::instance_diff`],
 //! when an exited Instance comes back in [`crate::domain::restart`].
 //!
 //! When the Coordinator is unreachable the Keeper changes nothing: running

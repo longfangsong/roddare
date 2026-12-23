@@ -15,7 +15,8 @@ use std::process::Command;
 impl Keeper {
     /// Every Service with a record in this Machine's state dir, mapped to the
     /// spec JSON stamped on its Instance. A missing stamp counts as an empty
-    /// string, so the domain replaces rather than keeps (reconcile.rs docs).
+    /// string, so the domain replaces rather than keeps
+    /// ([`crate::domain::instance_diff::diff`]).
     pub(super) fn observed_specs(&self) -> Result<BTreeMap<String, String>> {
         let mut observed = BTreeMap::new();
         let dir = self.state_dir.join("instances");
