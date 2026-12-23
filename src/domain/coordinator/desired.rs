@@ -7,10 +7,8 @@ use super::placement::{
     machine_satisfies, missing_secret, pin_of, validate_access_key_name, validate_machine_name,
     validate_secret_name, validate_spec, validate_volume_name,
 };
-use crate::domain::{
-    AccessKeyRecord, EnvValue, MachinePort, MachineRecord, PortProtocol, Refusal, Secret, Service,
-    ServiceSpec, Volume,
-};
+use super::{AccessKeyRecord, MachineRecord, Refusal, Secret, Service, Volume};
+use crate::domain::{EnvValue, MachinePort, PortProtocol, ServiceSpec};
 use crate::infra::private_file::write_private;
 use anyhow::{Context, Result};
 use roddare_sdk::{Declaration, DeclarationDiff, VolumeRequest};

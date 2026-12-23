@@ -607,18 +607,18 @@ async fn cmd_init(
     tls_cert: Option<PathBuf>,
     tls_key: Option<PathBuf>,
 ) -> Result<()> {
-    let mut desired = domain::load(&state_path).await?;
+    let mut desired = domain::coordinator::load(&state_path).await?;
     if desired.access_keys.is_empty() {
-        let key = domain::random_secret().map_err(anyhow::Error::msg)?;
+        let key = domain::coordinator::random_secret().map_err(anyhow::Error::msg)?;
         desired.create_access_key("default".to_string(), &key)?;
-        domain::save_atomic(&state_path, &desired).await?;
+        domain::coordinator::save_atomic(&state_path, &desired).await?;
         println!("Access key 'default': {key}");
     }
 
     let external_addr: SocketAddr = listen
         .parse()
         .with_context(|| format!("invalid listen address {listen}"))?;
-    desired.set_coordinator_listener(domain::CoordinatorListener {
+    desired.set_coordinator_listener(domain::coordinator::CoordinatorListener {
         machine: name.clone(),
         port: external_addr.port(),
     });

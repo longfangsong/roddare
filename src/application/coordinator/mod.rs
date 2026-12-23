@@ -4,7 +4,7 @@
 //! HTTP/JSON.
 //!
 //! The **Coordinator** of `CONTEXT.md` is a domain concept: the Desired state
-//! plus the rules over it, which live in `domain.rs`. This struct is its
+//! plus the rules over it, which live in `domain/coordinator/`. This struct is its
 //! runtime host — an application service in the DDD sense: a thin layer that
 //! manages concurrency and persistence around those domain objects and
 //! contains no business rules of its own.
@@ -13,7 +13,7 @@
 //! [`DesiredState`] or [`ObservedState`] and project the result into a view.
 //! Whatever an operator changes in the Desired state goes through
 //! [`CoordinatorAppService::change`], which places and persists. All cluster
-//! rules live in `domain.rs`; nothing here decides anything.
+//! rules live in `domain/coordinator/`; nothing here decides anything.
 //!
 //! The command line is only a client of this API, so everything it does is
 //! available programmatically from day one. Lock discipline: always take
@@ -29,7 +29,7 @@ mod streams;
 
 pub use http::router;
 
-use crate::domain::{self, DesiredState, ObservedState, Refusal, ServiceStatus};
+use crate::domain::coordinator::{self, DesiredState, ObservedState, Refusal, ServiceStatus};
 use crate::domain::{DnsEntry, InstanceReport, RoutingPeer, ServiceSpec};
 use crate::infra::network;
 use anyhow::Result;
@@ -124,16 +124,16 @@ impl CoordinatorAppService {
     /// over loopback, which is outside the cluster (ADR 0008), and must keep
     /// working whichever Access keys the operator revokes. In memory only.
     pub fn issue_local_keeper_key(&self) -> Result<String> {
-        let secret = domain::random_secret().map_err(anyhow::Error::msg)?;
+        let secret = coordinator::random_secret().map_err(anyhow::Error::msg)?;
         self.local_keeper_key
-            .set(domain::hash_access_key(&secret))
+            .set(coordinator::hash_access_key(&secret))
             .map_err(|_| anyhow::anyhow!("the local Keeper already has a key"))?;
         Ok(secret)
     }
 
     /// Whether `secret` matches a stored Access key or the local Keeper's key.
     pub async fn verify_access_key(&self, secret: &str) -> bool {
-        if self.local_keeper_key.get() == Some(&domain::hash_access_key(secret)) {
+        if self.local_keeper_key.get() == Some(&coordinator::hash_access_key(secret)) {
             return true;
         }
         self.desired
@@ -182,7 +182,7 @@ impl CoordinatorAppService {
 
     /// Create a named Access key; the plaintext is returned once.
     pub async fn create_access_key(&self, name: String) -> Result<AccessKeyCreated, AppError> {
-        let key = domain::random_secret().map_err(anyhow::Error::msg)?;
+        let key = coordinator::random_secret().map_err(anyhow::Error::msg)?;
         self.change(|desired| desired.create_access_key(name.clone(), &key))
             .await?;
         Ok(AccessKeyCreated { name, key })
@@ -208,7 +208,7 @@ impl CoordinatorAppService {
         let live = self.observed.lock().await.live_machines(SystemTime::now());
         let mut working = desired.clone();
         let result = operation(&mut working)?;
-        domain::place_unassigned_services(&mut working, &live);
+        coordinator::place_unassigned_services(&mut working, &live);
         self.save(&working).await?;
         *desired = working;
         Ok(result)
@@ -257,7 +257,8 @@ impl CoordinatorAppService {
         let mut observed = self.observed.lock().await;
         observed.record_heartbeat(name.clone(), instances, lan_ipv4, lan_ipv6, now);
         let forgot = working.forget_volume_removals(&name, &deleted_volumes);
-        let placed = domain::place_unassigned_services(&mut working, &observed.live_machines(now));
+        let placed =
+            coordinator::place_unassigned_services(&mut working, &observed.live_machines(now));
         if forgot || placed {
             self.save(&working).await?;
         }
@@ -269,7 +270,7 @@ impl CoordinatorAppService {
         let volumes = desired.volume_names_on(&name);
         let removed_volumes = desired.removed_volumes_on(&name);
 
-        let mut dns_entries = domain::dns_entries(&desired, &observed);
+        let mut dns_entries = coordinator::dns_entries(&desired, &observed);
         if let Some(index) = desired
             .machines
             .get(&self.own_machine)
@@ -285,7 +286,7 @@ impl CoordinatorAppService {
         }
         // Peers are computed after recording this heartbeat so a Machine that has
         // just reported its LAN address becomes a route target immediately.
-        let peers = domain::routing_peers(&desired, &observed, &name);
+        let peers = coordinator::routing_peers(&desired, &observed, &name);
         Ok(Some(HeartbeatReply {
             services,
             dns_entries,
@@ -293,8 +294,8 @@ impl CoordinatorAppService {
             peers,
             volumes,
             removed_volumes,
-            unreported_services: domain::unreported_services(&desired, &observed),
-            unreported_subnets: domain::unreported_subnets(&desired, &observed, &name),
+            unreported_services: coordinator::unreported_services(&desired, &observed),
+            unreported_subnets: coordinator::unreported_subnets(&desired, &observed, &name),
         }))
     }
 
@@ -545,7 +546,7 @@ impl CoordinatorAppService {
 
     /// Persist the Desired state. The caller must hold the `desired` lock.
     async fn save(&self, desired: &DesiredState) -> Result<()> {
-        domain::save_atomic(&self.state_path, desired).await
+        coordinator::save_atomic(&self.state_path, desired).await
     }
 
     /// Project one Service into what the command line shows: its declaration
@@ -557,19 +558,19 @@ impl CoordinatorAppService {
         observed: &ObservedState,
     ) -> ServiceView {
         let spec = &desired.services[name].spec;
-        let state = match domain::service_status(desired, observed, name, SystemTime::now()) {
+        let state = match coordinator::service_status(desired, observed, name, SystemTime::now()) {
             Some(ServiceStatus::Waiting { reason }) => ServiceStateView::Waiting { reason },
             Some(ServiceStatus::Unknown) => ServiceStateView::Unknown,
             Some(ServiceStatus::Starting) => ServiceStateView::Starting,
             Some(ServiceStatus::Pulling) => ServiceStateView::Pulling,
             Some(ServiceStatus::Running) => ServiceStateView::Running,
             Some(ServiceStatus::Restarting { .. }) => ServiceStateView::Restarting {
-                last_exit_reason: domain::last_exit_reason(desired, observed, name),
+                last_exit_reason: coordinator::last_exit_reason(desired, observed, name),
             },
             None => ServiceStateView::Starting, // unreachable: name comes from the state
         };
         // The count outlives the exit: it stays visible while the Instance runs.
-        let restarts = domain::restart_count(desired, observed, name).unwrap_or(0);
+        let restarts = coordinator::restart_count(desired, observed, name).unwrap_or(0);
         ServiceView {
             name: spec.name.clone(),
             image: spec.image.clone(),
@@ -585,7 +586,7 @@ impl CoordinatorAppService {
             machine: desired.services[name].machine.clone(),
             state,
             restarts,
-            last_exit_reason: domain::last_exit_reason(desired, observed, name),
+            last_exit_reason: coordinator::last_exit_reason(desired, observed, name),
         }
     }
 }

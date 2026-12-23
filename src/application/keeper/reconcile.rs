@@ -1,10 +1,10 @@
 //! One reconciliation pass (ADR 0002): ask the domain what differs between the
 //! assignment and reality, then execute those decisions — and keep a running
-//! Instance alive through the restart policy in [`crate::domain::restart`].
+//! Instance alive through the restart policy in [`crate::domain::keeper::restart`].
 
 use super::{PortForwarding, SharedKeeperState, VolumeAssignment};
-use crate::domain::instance_diff::{self, InstanceAction};
-use crate::domain::restart::{RestartAction, RestartTracker};
+use crate::domain::keeper::instance_diff::{self, InstanceAction};
+use crate::domain::keeper::restart::{RestartAction, RestartTracker};
 use crate::domain::{InstancePhase, InstanceReport, ServiceSpec};
 use crate::infra::{container, network};
 use anyhow::{Context, Result};

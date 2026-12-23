@@ -390,7 +390,7 @@ async fn read_output<R: AsyncReadExt + Unpin + Send + 'static>(
 mod tests {
     use super::*;
     use crate::application::coordinator::{CoordinatorAppService, router};
-    use crate::domain::DesiredState;
+    use crate::domain::coordinator::DesiredState;
     use roddare_sdk::ServiceSpec;
     use std::collections::BTreeMap;
     use std::sync::Arc;

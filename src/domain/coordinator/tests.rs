@@ -1,12 +1,12 @@
-//! Tests for the whole `state` module: desired, observed, placement and
+//! Tests for the whole `coordinator` module: desired, observed, placement and
 //! persistence are exercised together because the rules cross those lines.
 
 #[cfg(test)]
 use super::placement::{machine_satisfies, validate_spec, waiting_reason};
 use super::*;
 use crate::domain::{
-    InstancePhase, InstanceReport, LabelConstraint, MachinePort, MachineRecord, PortBind,
-    PortProtocol, Refusal, RoutingPeer, Service, ServiceSpec,
+    InstancePhase, InstanceReport, LabelConstraint, MachinePort, PortBind, PortProtocol,
+    RoutingPeer, ServiceSpec,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, SystemTime};

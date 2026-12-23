@@ -16,7 +16,7 @@ const STALE_AFTER: Duration = Duration::from_secs(10);
 /// Coordinator restart (ADR 0003).
 #[derive(Debug, Default)]
 pub struct ObservedState {
-    /// Read by the questions the `state` module answers over both states (DNS
+    /// Read by the questions the `coordinator` module answers over both states (DNS
     /// entries, routing peers), so the field is visible to the parent module.
     pub(super) machines: HashMap<String, MachineObservation>,
 }

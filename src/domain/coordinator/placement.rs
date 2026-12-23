@@ -2,7 +2,8 @@
 //! Machine can take is waiting.
 
 use super::desired::DesiredState;
-use crate::domain::{EnvValue, LabelConstraint, MachineRecord, Secret, ServiceSpec, Volume};
+use super::{MachineRecord, Secret, Volume};
+use crate::domain::{EnvValue, LabelConstraint, ServiceSpec};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The shape a name takes when it is also a container id, a directory name or

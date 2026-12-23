@@ -4,7 +4,7 @@
 
 use super::SharedKeeperState;
 use super::reconcile::{Keeper, set_start_error};
-use crate::domain::restart::RestartTracker;
+use crate::domain::keeper::restart::RestartTracker;
 use crate::domain::{DeclaredFile, InstancePhase, Mount, ServiceSpec};
 use crate::infra::{container, image, network};
 use anyhow::{Context, Result, bail};
@@ -16,7 +16,7 @@ impl Keeper {
     /// Every Service with a record in this Machine's state dir, mapped to the
     /// spec JSON stamped on its Instance. A missing stamp counts as an empty
     /// string, so the domain replaces rather than keeps
-    /// ([`crate::domain::instance_diff::diff`]).
+    /// ([`crate::domain::keeper::instance_diff::diff`]).
     pub(super) fn observed_specs(&self) -> Result<BTreeMap<String, String>> {
         let mut observed = BTreeMap::new();
         let dir = self.state_dir.join("instances");
