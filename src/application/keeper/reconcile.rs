@@ -261,8 +261,7 @@ impl Keeper {
         match container::state(svc_name)? {
             container::ContainerState::Running => {
                 let tracker = trackers.entry(svc_name.to_string()).or_default();
-                let action = tracker.observe_running(Instant::now());
-                if action == RestartAction::Stable {
+                if tracker.observe_running(Instant::now()) {
                     eprintln!(
                         "roddare: Instance of '{svc_name}' on {} running stably; back-off reset",
                         self.machine
@@ -318,11 +317,8 @@ impl Keeper {
                             }
                             restarts
                         }
-                        RestartAction::WaitingBackoff { .. } => {
+                        RestartAction::Wait { .. } => {
                             trackers.get(svc_name).map(|t| t.restarts()).unwrap_or(0)
-                        }
-                        RestartAction::Stable | RestartAction::Running => {
-                            unreachable!("observe_exited never reports running actions")
                         }
                     }
                 };
