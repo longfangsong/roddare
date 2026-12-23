@@ -172,29 +172,23 @@ impl DesiredState {
         Ok(())
     }
 
-    /// Replace a Service's declaration. If the new constraints no longer fit
-    /// the current Machine, the assignment is cleared so the Service is
-    /// placed again (story 20). Returns whether the Service exists.
-    pub fn update_service(&mut self, name: &str, spec: ServiceSpec) -> Result<bool, Refusal> {
+    /// Replace the declaration of the Service `spec` names. If its Machine can
+    /// no longer take it, the assignment is cleared so the Service is placed
+    /// again (story 20). Returns whether the Service exists.
+    pub fn update_service(&mut self, spec: ServiceSpec) -> Result<bool, Refusal> {
         validate_spec(&spec, &self.volumes).map_err(Refusal::Invalid)?;
-        let Some(current) = self.services.get(name) else {
+        let Some(current) = self.services.get(&spec.name) else {
             return Ok(false);
         };
-        let machine = current.machine.clone();
         self.check_pinned_ports(&spec)?;
-        // The current assignment survives only if the Machine still fits the
-        // new declaration — including its Machine ports, which another Service
-        // there may already claim — and every Secret it references exists.
-        let secrets_ok = missing_secret(&spec, &self.secrets).is_none();
-        let still_fits = machine.as_ref().is_none_or(|m| {
-            secrets_ok
-                && self
-                    .machines
-                    .get(m)
-                    .is_some_and(|machine| machine_satisfies(machine, &spec, &self.volumes))
-                && self.port_conflict(m, &spec).is_none()
-        });
-        let svc = self.services.get_mut(name).expect("looked up just above");
+        let still_fits = current
+            .machine
+            .as_deref()
+            .is_some_and(|machine| self.can_host(machine, &spec));
+        let svc = self
+            .services
+            .get_mut(&spec.name)
+            .expect("looked up just above");
         if !still_fits {
             svc.machine = None;
         }
@@ -218,6 +212,19 @@ impl DesiredState {
             Some(conflict) => Err(Refusal::Conflict(conflict)),
             None => Ok(()),
         }
+    }
+
+    /// Whether `machine` can take the Service `spec` declares: every Secret it
+    /// references exists, the Machine meets its requirements, and its Machine
+    /// ports are free there. Whether the Machine is live is not asked: a Service
+    /// stays on a stale one. [`super::placement::waiting_reason`] explains a no.
+    pub(super) fn can_host(&self, machine: &str, spec: &ServiceSpec) -> bool {
+        missing_secret(spec, &self.secrets).is_none()
+            && self
+                .machines
+                .get(machine)
+                .is_some_and(|m| machine_satisfies(m, spec, &self.volumes))
+            && self.port_conflict(machine, spec).is_none()
     }
 
     /// What keeps `spec`'s Machine ports off `machine` right now, if anything.
@@ -516,7 +523,7 @@ impl DesiredState {
             match working.services.get(&service.name) {
                 Some(current) if current.spec == *service => {}
                 Some(_) => {
-                    working.update_service(&service.name, service.clone())?;
+                    working.update_service(service.clone())?;
                     change.insert(Declaration::Service(service.clone()).label());
                 }
                 None => {

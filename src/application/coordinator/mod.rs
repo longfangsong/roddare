@@ -399,16 +399,14 @@ impl CoordinatorAppService {
         self.get_service(name).await
     }
 
-    /// Replace a Service's declaration (domain: `update_service`). Its Instance
-    /// is replaced with a brief interruption (story 20).
-    pub async fn update_service(
-        &self,
-        name: String,
-        spec: ServiceSpec,
-    ) -> Result<ServiceView, AppError> {
+    /// Replace the declaration of the Service `spec` names (domain:
+    /// `update_service`). Its Instance is replaced with a brief interruption
+    /// (story 20).
+    pub async fn update_service(&self, spec: ServiceSpec) -> Result<ServiceView, AppError> {
+        let name = spec.name.clone();
         self.change(|desired| {
             desired
-                .update_service(&name, spec)?
+                .update_service(spec)?
                 .then_some(())
                 .ok_or_else(|| not_found("service", &name))
         })

@@ -291,7 +291,7 @@ async fn update_service(
             "name in the body does not match the path",
         ));
     }
-    Ok(Json(c.update_service(name, spec).await?))
+    Ok(Json(c.update_service(spec).await?))
 }
 
 async fn delete_service(

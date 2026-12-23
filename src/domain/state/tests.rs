@@ -449,13 +449,13 @@ fn create_rejects_duplicates_and_update_clears_bad_assignment() {
         }],
         ..spec("web")
     };
-    assert!(state.update_service("web", gpu_only).unwrap());
+    assert!(state.update_service(gpu_only).unwrap());
     assert_eq!(state.services["web"].machine, None);
     place(&mut state);
     assert_eq!(state.services["web"].machine.as_deref(), Some("m2"));
 
     // An update that still fits keeps the assignment.
-    assert!(state.update_service("web", spec("web")).unwrap());
+    assert!(state.update_service(spec("web")).unwrap());
     assert_eq!(state.services["web"].machine.as_deref(), Some("m2"));
 
     assert!(!state.delete_service("nope"));
@@ -894,7 +894,7 @@ fn updating_a_service_into_a_claimed_port_moves_it_off_that_machine() {
     // b now claims the port a already has on m1: b's assignment is cleared and
     // placement puts it on the other Machine.
     state
-        .update_service("b", with_ports(spec("b"), vec![port(3425)]))
+        .update_service(with_ports(spec("b"), vec![port(3425)]))
         .unwrap();
     assert_eq!(state.services["b"].machine, None);
     place(&mut state);
@@ -1258,7 +1258,7 @@ fn changing_a_declared_file_replaces_the_instance() {
         .unwrap();
     let before = state.services["web"].spec.spec_json();
     let changed = with_file(spec("web"), "/etc/app/config.yaml", "a: 2\n");
-    assert!(state.update_service("web", changed).unwrap());
+    assert!(state.update_service(changed).unwrap());
     assert_ne!(state.services["web"].spec.spec_json(), before);
 }
 
@@ -1701,7 +1701,7 @@ fn two_services_pinned_to_one_machine_port_are_refused_before_either_is_placed()
     let err = state.create_service(pinned("b")).unwrap_err();
     assert!(matches!(err, Refusal::Conflict(_)), "{err}");
     // Neither the holder itself nor a Service free to go elsewhere is in the way.
-    assert!(state.update_service("a", pinned("a")).unwrap());
+    assert!(state.update_service(pinned("a")).unwrap());
     let free = with_ports(spec("c"), vec![port(3425)]);
     state.create_service(free).unwrap();
 

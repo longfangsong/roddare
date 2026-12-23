@@ -2,7 +2,7 @@
 //! Machine can take is waiting.
 
 use super::desired::DesiredState;
-use crate::domain::{EnvValue, MachineRecord, Secret, ServiceSpec, Volume};
+use crate::domain::{EnvValue, LabelConstraint, MachineRecord, Secret, ServiceSpec, Volume};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The shape a name takes when it is also a container id, a directory name or
@@ -239,35 +239,78 @@ fn runs_containers(machine: &MachineRecord) -> bool {
     machine.labels.get("os").is_none_or(|os| os == "linux")
 }
 
-/// Does this Machine satisfy every constraint of the declaration?
+/// One thing a declaration asks of the Machine that runs it, whatever else runs
+/// there. Placement and the reason a Service waits both go through this list, so
+/// they cannot disagree.
+enum Requirement<'a> {
+    /// The data never moves, so a Service that mounts a Volume only ever runs on
+    /// that Volume's Machine.
+    HoldsVolume { volume: &'a str, machine: &'a str },
+    /// The operator named the Machine.
+    Named(&'a str),
+    /// The operator asked for a label.
+    HasLabel(&'a LabelConstraint),
+    /// Every Service is a Container Service.
+    RunsContainers,
+}
+
+impl Requirement<'_> {
+    fn is_met_by(&self, machine: &MachineRecord) -> bool {
+        match self {
+            Requirement::HoldsVolume { machine: name, .. } | Requirement::Named(name) => {
+                machine.name == *name
+            }
+            Requirement::HasLabel(c) => machine.labels.get(&c.key) == Some(&c.value),
+            Requirement::RunsContainers => runs_containers(machine),
+        }
+    }
+
+    /// What to tell the operator when no Machine is left that meets this one.
+    fn unmet_reason(&self, spec: &ServiceSpec) -> String {
+        match self {
+            Requirement::HoldsVolume { volume, machine } => {
+                format!("no Machine named {machine} (Volume '{volume}' is on it)")
+            }
+            Requirement::Named(name) => format!("no Machine named {name}"),
+            Requirement::HasLabel(c) => match &spec.on {
+                Some(on) => format!("Machine {on} does not have label {}={}", c.key, c.value),
+                None => format!("no Machine with label {}={}", c.key, c.value),
+            },
+            Requirement::RunsContainers => "no Linux Machine to run the container on".to_string(),
+        }
+    }
+}
+
+/// Everything `spec` requires of a Machine, in the order a missing one is
+/// explained.
+fn requirements<'a>(
+    spec: &'a ServiceSpec,
+    volumes: &'a BTreeMap<String, Volume>,
+) -> Vec<Requirement<'a>> {
+    let mut requirements = Vec::new();
+    if let Some(machine) = pinned_machine(spec, volumes) {
+        let volume = &spec.mounts[0].volume;
+        requirements.push(Requirement::HoldsVolume { volume, machine });
+    }
+    requirements.extend(spec.on.as_deref().map(Requirement::Named));
+    requirements.extend(spec.constraints.iter().map(Requirement::HasLabel));
+    requirements.push(Requirement::RunsContainers);
+    requirements
+}
+
+/// Does this Machine meet every requirement of the declaration?
 pub fn machine_satisfies(
     machine: &MachineRecord,
     spec: &ServiceSpec,
     volumes: &BTreeMap<String, Volume>,
 ) -> bool {
-    // Every Service is a Container Service.
-    if !runs_containers(machine) {
-        return false;
-    }
-    if let Some(on) = &spec.on
-        && machine.name != *on
-    {
-        return false;
-    }
-    // A Service that uses a Volume only ever runs on that Volume's Machine: the
-    // data never moves.
-    if let Some(pinned) = pinned_machine(spec, volumes)
-        && machine.name != pinned
-    {
-        return false;
-    }
-    spec.constraints
+    requirements(spec, volumes)
         .iter()
-        .all(|c| machine.labels.get(&c.key).is_some_and(|v| v == &c.value))
+        .all(|requirement| requirement.is_met_by(machine))
 }
 
 /// Why no Machine can take this Service, for `service ls`. Called only for a
-/// Service that is waiting, so every candidate that survives the constraints is
+/// Service that is waiting, so every candidate that meets the requirements is
 /// stale or blocked by a Machine port.
 pub fn waiting_reason(
     spec: &ServiceSpec,
@@ -278,35 +321,13 @@ pub fn waiting_reason(
         return format!("no Secret named '{secret}'");
     }
     let mut candidates: Vec<&MachineRecord> = desired.machines.values().collect();
-    if let Some(pinned) = pinned_machine(spec, &desired.volumes) {
-        candidates.retain(|m| m.name == pinned);
+    for requirement in requirements(spec, &desired.volumes) {
+        candidates.retain(|m| requirement.is_met_by(m));
         if candidates.is_empty() {
-            return format!(
-                "no Machine named {pinned} (Volume '{}' is on it)",
-                spec.mounts[0].volume
-            );
+            return requirement.unmet_reason(spec);
         }
     }
-    if let Some(on) = &spec.on {
-        candidates.retain(|m| m.name == *on);
-        if candidates.is_empty() {
-            return format!("no Machine named {on}");
-        }
-    }
-    for c in &spec.constraints {
-        candidates.retain(|m| m.labels.get(&c.key).is_some_and(|v| v == &c.value));
-        if candidates.is_empty() {
-            return match &spec.on {
-                Some(on) => format!("Machine {on} does not have label {}={}", c.key, c.value),
-                None => format!("no Machine with label {}={}", c.key, c.value),
-            };
-        }
-    }
-    candidates.retain(|m| runs_containers(m));
-    if candidates.is_empty() {
-        return "no Linux Machine to run the container on".to_string();
-    }
-    // Constraints left something standing: what is in the way is a Machine port
+    // The requirements left something standing: what is in the way is a Machine port
     // that is taken, or that the Machine is not there to take the Service.
     for machine in &candidates {
         if let Some(conflict) = desired.port_conflict(&machine.name, spec) {
@@ -349,22 +370,9 @@ pub fn place_unassigned_services(state: &mut DesiredState, live: &BTreeSet<Strin
         let Some(spec) = state.services.get(&name).map(|s| s.spec.clone()) else {
             continue;
         };
-        // A Service whose Secret has not been created waits with a reason,
-        // rather than being placed without the value it needs (story 61).
-        if missing_secret(&spec, &state.secrets).is_some() {
-            continue;
-        }
         let mut best: Option<(String, usize)> = None;
         for (machine_name, load) in &loads {
-            if !live.contains(machine_name) {
-                continue;
-            }
-            if !machine_satisfies(&state.machines[machine_name], &spec, &state.volumes) {
-                continue;
-            }
-            // A Machine port already claimed there keeps this Service off that
-            // Machine; it waits until the port is free.
-            if state.port_conflict(machine_name, &spec).is_some() {
+            if !live.contains(machine_name) || !state.can_host(machine_name, &spec) {
                 continue;
             }
             if best
