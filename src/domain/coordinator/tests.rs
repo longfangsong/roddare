@@ -1774,6 +1774,27 @@ fn two_services_pinned_to_one_machine_port_are_refused_before_either_is_placed()
 }
 
 #[test]
+fn a_service_free_to_go_elsewhere_leaves_the_port_of_a_waiting_pinned_one() {
+    let mut state = state_with_machines(&["m1", "m2"]);
+    let secret = EnvValue::Secret(SecretRef {
+        secret: "key".into(),
+    });
+    let mut pinned = with_ports(spec("pinned"), vec![port(3425)]);
+    pinned.on = Some("m1".into());
+    pinned.env.insert("KEY".into(), secret);
+    state.create_service(pinned, &elsewhere()).unwrap();
+    let free = with_ports(spec("free"), vec![port(3425)]);
+    state.create_service(free, &elsewhere()).unwrap();
+    place(&mut state);
+    assert_eq!(state.services["pinned"].machine, None);
+    assert_eq!(state.services["free"].machine.as_deref(), Some("m2"));
+
+    state.create_secret("key".into(), "value".into()).unwrap();
+    place(&mut state);
+    assert_eq!(state.services["pinned"].machine.as_deref(), Some("m1"));
+}
+
+#[test]
 fn no_service_takes_a_reserved_port() {
     let mut state = state_with_machines(&["m1", "m2"]);
     let reserved = ReservedPort {

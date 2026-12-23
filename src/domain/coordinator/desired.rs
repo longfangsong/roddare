@@ -196,8 +196,7 @@ impl DesiredState {
 
     /// Refuse a declaration pinned to a Machine where one of its Machine ports is
     /// spoken for. That is knowable at submission, so it is refused rather than
-    /// left to wait. A Service pinned there claims its ports even while it has
-    /// no Machine: the two can never run together.
+    /// left to wait.
     fn check_pinned_ports(
         &self,
         spec: &ServiceSpec,
@@ -206,11 +205,7 @@ impl DesiredState {
         let Some(machine) = pin_of(spec, &self.volumes) else {
             return Ok(());
         };
-        let conflict = self.port_conflict_with(machine, spec, reserved, |other| {
-            other.machine.as_deref() == Some(machine)
-                || pin_of(&other.spec, &self.volumes) == Some(machine)
-        });
-        match conflict {
+        match self.port_conflict(machine, spec, reserved) {
             Some(conflict) => Err(Refusal::Conflict(conflict)),
             None => Ok(()),
         }
@@ -238,24 +233,14 @@ impl DesiredState {
     ///
     /// A Machine port is claimed by its port number and protocol, per Machine:
     /// the same number may be published on two different Machines, and TCP and
-    /// UDP on one number do not collide (PRD 0002).
+    /// UDP on one number do not collide (PRD 0002). A Service claims its ports
+    /// on the Machine it is assigned to, and on the only one it can run on even
+    /// while it waits: another Service taking them could keep it waiting forever.
     pub(super) fn port_conflict(
         &self,
         machine: &str,
         spec: &ServiceSpec,
         reserved: &ReservedPort,
-    ) -> Option<String> {
-        self.port_conflict_with(machine, spec, reserved, |other| {
-            other.machine.as_deref() == Some(machine)
-        })
-    }
-
-    fn port_conflict_with(
-        &self,
-        machine: &str,
-        spec: &ServiceSpec,
-        reserved: &ReservedPort,
-        claims: impl Fn(&Service) -> bool,
     ) -> Option<String> {
         if reserved.machine == machine
             && let Some(port) = claims_reserved(spec, reserved)
@@ -264,10 +249,14 @@ impl DesiredState {
                 "Machine port {port} on {machine} is reserved for roddare itself"
             ));
         }
+        let claims_ports_here = |other: &Service| {
+            other.machine.as_deref() == Some(machine)
+                || pin_of(&other.spec, &self.volumes) == Some(machine)
+        };
         spec.ports.iter().find_map(|port| {
             let (holder, _) = self.services.iter().find(|(name, other)| {
                 **name != spec.name
-                    && claims(other)
+                    && claims_ports_here(other)
                     && other
                         .spec
                         .ports
