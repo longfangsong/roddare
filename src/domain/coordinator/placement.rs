@@ -19,8 +19,8 @@ fn missing_secret<'a>(
 }
 
 /// The Machine that holds the Volumes a Service mounts, if it mounts any: that of
-/// the first one. `validate_spec` has already
-/// rejected a Service whose Volumes sit on two different Machines.
+/// the first one, since a declaration whose Volumes are on two Machines is
+/// refused.
 fn volume_machine<'a>(
     spec: &'a ServiceSpec,
     volumes: &'a BTreeMap<String, Volume>,

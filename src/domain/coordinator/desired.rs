@@ -4,10 +4,7 @@
 //! the observed state too live in [`super::service_status`] and
 //! [`super::addressing`].
 
-use super::validation::{
-    validate_access_key_name, validate_machine_name, validate_secret_name, validate_spec,
-    validate_volume_name,
-};
+use super::validation::{validate_dotted_name, validate_name, validate_spec};
 use super::{
     AccessKeyHash, AccessKeyRecord, MachineRecord, Refusal, ReservedPort, Secret, Service, Volume,
 };
@@ -38,7 +35,7 @@ impl DesiredState {
     /// Create a named Access key. Only the hash of `secret` is kept.
     /// Names must be unique.
     pub fn create_access_key(&mut self, name: String, secret: &str) -> Result<(), Refusal> {
-        validate_access_key_name(&name).map_err(Refusal::Invalid)?;
+        validate_dotted_name("Access key", &name)?;
         if self.access_keys.contains_key(&name) {
             return Err(Refusal::Conflict(format!(
                 "Access key '{name}' already exists"
@@ -105,7 +102,7 @@ impl DesiredState {
         if self.machines.contains_key(name) {
             return Ok(());
         }
-        validate_machine_name(name).map_err(Refusal::Invalid)
+        validate_dotted_name("Machine", name)
     }
 
     /// Declare a Service. A duplicate name is rejected (story 19). The new
@@ -116,7 +113,8 @@ impl DesiredState {
         spec: ServiceSpec,
         reserved: &ReservedPort,
     ) -> Result<(), Refusal> {
-        validate_spec(&spec, &self.volumes).map_err(Refusal::Invalid)?;
+        validate_spec(&spec)?;
+        self.check_mounted_volumes(&spec)?;
         // Services find each other by DNS name, which has no case: two names
         // that differ only in case would be one name.
         if let Some(existing) = self
@@ -133,7 +131,6 @@ impl DesiredState {
                 )
             }));
         }
-        self.check_mounted_volumes(&spec)?;
         self.check_pinned_ports(&spec, reserved)?;
         let name = spec.name.clone();
         self.services.insert(
@@ -154,11 +151,11 @@ impl DesiredState {
         spec: ServiceSpec,
         reserved: &ReservedPort,
     ) -> Result<(), Refusal> {
-        validate_spec(&spec, &self.volumes).map_err(Refusal::Invalid)?;
+        validate_spec(&spec)?;
+        self.check_mounted_volumes(&spec)?;
         let Some(current) = self.services.get(&spec.name) else {
             return Err(Refusal::not_found("service", &spec.name));
         };
-        self.check_mounted_volumes(&spec)?;
         self.check_pinned_ports(&spec, reserved)?;
         let still_fits = current
             .machine
@@ -192,7 +189,7 @@ impl DesiredState {
     /// The name of a Volume being deleted is still taken: reusing it early would
     /// leave it to chance whether the new Volume starts with the old data.
     pub fn create_volume(&mut self, name: String, machine: String) -> Result<(), Refusal> {
-        validate_volume_name(&name).map_err(Refusal::Invalid)?;
+        validate_name("volume", &name)?;
         self.check_machine_name(&machine)?;
         if let Some(volume) = self.volumes.get(&name) {
             check_not_deleting(volume)?;
@@ -240,12 +237,34 @@ impl DesiredState {
         self.volumes.len() != before
     }
 
-    /// Refuse a declaration that mounts a Volume being deleted.
+    /// Refuse a declaration whose Volumes no Instance could have: one that does not
+    /// exist or is being deleted, or ones on another Machine than the rest of the
+    /// declaration asks for. Data never moves, so waiting would not help.
     fn check_mounted_volumes(&self, spec: &ServiceSpec) -> Result<(), Refusal> {
-        spec.mounts
-            .iter()
-            .filter_map(|mount| self.volumes.get(&mount.volume))
-            .try_for_each(check_not_deleting)
+        let mut first: Option<&Volume> = None;
+        for mount in &spec.mounts {
+            let Some(volume) = self.volumes.get(&mount.volume) else {
+                return Err(Refusal::Invalid(format!(
+                    "no Volume named '{}'",
+                    mount.volume
+                )));
+            };
+            check_not_deleting(volume)?;
+            let first = first.get_or_insert(volume);
+            if first.machine != volume.machine {
+                return Err(Refusal::Invalid(format!(
+                    "Volumes '{}' and '{}' are on different Machines ({} and {})",
+                    first.name, volume.name, first.machine, volume.machine
+                )));
+            }
+        }
+        match (&spec.on, first) {
+            (Some(on), Some(volume)) if *on != volume.machine => Err(Refusal::Invalid(format!(
+                "declared on {on}, but Volume '{}' is on {}",
+                volume.name, volume.machine
+            ))),
+            _ => Ok(()),
+        }
     }
 
     /// The Services that mount one Volume (story 44: `volume ls` shows them).
@@ -272,7 +291,7 @@ impl DesiredState {
     /// Create a Secret. Duplicate names are rejected. The value is kept here
     /// but never returned by an API view.
     pub fn create_secret(&mut self, name: String, value: String) -> Result<(), Refusal> {
-        validate_secret_name(&name).map_err(Refusal::Invalid)?;
+        validate_name("secret", &name)?;
         if self.secrets.contains_key(&name) {
             return Err(Refusal::Conflict(format!("secret '{name}' already exists")));
         }

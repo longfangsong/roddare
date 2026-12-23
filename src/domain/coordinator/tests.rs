@@ -29,33 +29,33 @@ fn validation_rejects_bad_names_and_images() {
         on: None,
         constraints: vec![],
     };
-    assert!(validate_spec(&spec, &BTreeMap::new()).is_ok());
+    assert!(validate_spec(&spec).is_ok());
 
     for bad in ["", "-web", "a b", "web!", ".hidden"] {
         spec.name = bad.into();
         assert!(
-            validate_spec(&spec, &BTreeMap::new()).is_err(),
+            validate_spec(&spec).is_err(),
             "name {bad:?} should be rejected"
         );
     }
     spec.name = "ok_name-1".into();
-    assert!(validate_spec(&spec, &BTreeMap::new()).is_ok());
+    assert!(validate_spec(&spec).is_ok());
 
     spec.image = "  ".into();
-    assert!(validate_spec(&spec, &BTreeMap::new()).is_err());
+    assert!(validate_spec(&spec).is_err());
 
     spec.image = "nginx:alpine".into();
     for good in ["SYS_ADMIN", "CAP_NET_ADMIN", "cap_sys_ptrace"] {
         spec.cap_add = vec![good.into()];
         assert!(
-            validate_spec(&spec, &BTreeMap::new()).is_ok(),
+            validate_spec(&spec).is_ok(),
             "capability {good:?} should be accepted"
         );
     }
     for bad in ["", "CAP_", "SYS ADMIN", "CAP_NET_ADMIN!"] {
         spec.cap_add = vec![bad.into()];
         assert!(
-            validate_spec(&spec, &BTreeMap::new()).is_err(),
+            validate_spec(&spec).is_err(),
             "capability {bad:?} should be rejected"
         );
     }
@@ -686,11 +686,11 @@ fn with_ports(mut spec: ServiceSpec, ports: Vec<MachinePort>) -> ServiceSpec {
 
 #[test]
 fn machine_ports_must_be_usable_and_declared_once() {
-    assert!(validate_spec(&with_ports(spec("a"), vec![port(3425)]), &BTreeMap::new()).is_ok());
+    assert!(validate_spec(&with_ports(spec("a"), vec![port(3425)])).is_ok());
 
     let zero = with_ports(spec("a"), vec![port(0)]);
     assert!(
-        validate_spec(&zero, &BTreeMap::new())
+        validate_spec(&zero)
             .unwrap_err()
             .to_string()
             .contains("between 1 and 65535")
@@ -698,7 +698,7 @@ fn machine_ports_must_be_usable_and_declared_once() {
 
     let twice = with_ports(spec("a"), vec![port(3425), port(3425)]);
     assert!(
-        validate_spec(&twice, &BTreeMap::new())
+        validate_spec(&twice)
             .unwrap_err()
             .to_string()
             .contains("declared twice")
@@ -715,7 +715,7 @@ fn machine_ports_must_be_usable_and_declared_once() {
             },
         ],
     );
-    assert!(validate_spec(&both, &BTreeMap::new()).is_ok());
+    assert!(validate_spec(&both).is_ok());
 }
 
 #[test]
