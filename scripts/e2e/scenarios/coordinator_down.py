@@ -17,25 +17,25 @@ def main() -> None:
     lib.roddare("service", "run", "web1", "--image", "nginx:alpine")
     lib.wait_service_state("web1", "running", 60)
 
-    before = lib.container_ids()
+    before = lib.running_instance("web1")
     lib.stop_init()
     time.sleep(3)
-    mid = lib.container_ids()
+    mid = lib.instance("web1")
     if before != mid:
-        lib.fail("containers did not keep running while Coordinator was down")
-    print("PASS: containers kept running while Coordinator was down")
+        lib.fail(f"the Instance did not keep running: {before} -> {mid}")
+    print("PASS: the Instance kept running while the Coordinator was down")
 
     lib.start_init()
     time.sleep(8)
-    after = lib.container_ids()
+    after = lib.instance("web1")
     if before != after:
-        lib.fail("containers were recreated instead of adopted")
+        lib.fail(f"the Instance was recreated instead of adopted: {before} -> {after}")
     lib.retry(
         30,
         "services still listed after Coordinator restart",
         lambda: "web1" in lib.roddare("service", "ls").stdout,
     )
-    print("PASS: containers adopted (same ids), services still listed")
+    print("PASS: Instance adopted (same process), services still listed")
 
 
 if __name__ == "__main__":

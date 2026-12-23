@@ -17,7 +17,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Tuple
 
 E2E_DIR = Path(__file__).resolve().parent
 BIN = Path(
@@ -28,12 +28,18 @@ GATEWAY_BIN = Path(
     os.environ.get("RODDARE_GATEWAY_BIN")
     or E2E_DIR.parent.parent / "target" / "release" / "roddare-gateway"
 )
-STATE_DIR = Path(os.environ.get("RODDARE_STATE_DIR") or "/var/lib/roddare")
+# Where the Keepers keep runc's records and the bundles (src/infra/container.rs).
+RUNC_ROOT = "/run/roddare/runc"
+BUNDLES = Path("/run/roddare/bundles")
+# Optional image store (`roddare image pull --store DIR IMAGE`) copied into each
+# Machine's state directory, so that not every scenario pulls again.
+IMAGE_SEED = os.environ.get("RODDARE_E2E_IMAGES")
 PORT = 17777
 COORD = f"http://127.0.0.1:{PORT}"
 
 WORK = Path(tempfile.mkdtemp(prefix="roddare-e2e-"))
 STATE = WORK / "desired-state.json"
+MACHINES = WORK / "machines"
 
 _procs: List[subprocess.Popen] = []
 INIT_PROC: Optional[subprocess.Popen] = None  # set by start_init()
@@ -49,10 +55,14 @@ def _cleanup() -> None:
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait()
-    # Remove only containers this scenario created; never let cleanup fail.
-    ids = docker("ps", "-aq", "--filter", "name=^/roddare-", check=False).stdout.split()
-    if ids:
-        docker("rm", "-f", *ids, check=False)
+    # Instances outlive their Keeper (ADR 0003). Remove only the ones this
+    # scenario created; never let cleanup fail.
+    for instance in MACHINES.glob("*/instances/*"):
+        service = instance.name
+        runc("delete", "--force", service, check=False)
+        _run(["umount", str(BUNDLES / service / "rootfs")], check=False)
+        _run(["ip", "netns", "del", f"roddare-{service}"], check=False)
+        shutil.rmtree(BUNDLES / service, ignore_errors=True)
     shutil.rmtree(WORK, ignore_errors=True)
 
 
@@ -67,7 +77,7 @@ def fail(message: str) -> None:
 def _run(cmd: List[str], check: bool = True) -> subprocess.CompletedProcess:
     try:
         result = subprocess.run(cmd, capture_output=True, text=True)
-    except OSError as exc:  # e.g. the binary or docker is not installed
+    except OSError as exc:  # e.g. the binary or runc is not installed
         if check:
             raise RuntimeError(f"command failed to start: {' '.join(cmd)}\n{exc}") from exc
         return subprocess.CompletedProcess(cmd, returncode=-1, stdout="", stderr=str(exc))
@@ -83,29 +93,51 @@ def roddare(*args: str, check: bool = True) -> subprocess.CompletedProcess:
     return _run([str(BIN), "--coordinator", COORD, *args], check=check)
 
 
-def docker(*args: str, check: bool = True) -> subprocess.CompletedProcess:
-    return _run(["docker", *args], check=check)
+def runc(*args: str, check: bool = True) -> subprocess.CompletedProcess:
+    return _run(["runc", "--root", RUNC_ROOT, *args], check=check)
+
+
+def state_dir(machine: str) -> Path:
+    """One Machine's state directory. Every Keeper on this host needs its own: a
+    Keeper removes the Instances recorded there that are not assigned to it."""
+    return MACHINES / machine
+
+
+def _start_machine(name: str, args: List[str]) -> subprocess.Popen:
+    """Run one roddare process as Machine `name`, logging to WORK/<name>.log."""
+    directory = state_dir(name)
+    if not directory.exists():
+        directory.mkdir(parents=True)
+        if IMAGE_SEED:
+            _run(["cp", "-a", IMAGE_SEED, str(directory / "images")])
+    with open(WORK / f"{name}.log", "ab") as log:
+        proc = subprocess.Popen(
+            [str(BIN), *args],
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            env={**os.environ, "RODDARE_STATE_DIR": str(directory)},
+        )
+    _procs.append(proc)
+    return proc
+
+
+def _use_access_key() -> bool:
+    """Give every later command the key the first `init` printed."""
+    for line in (WORK / "m1.log").read_text().splitlines():
+        if line.startswith("Access key 'default': "):
+            os.environ["RODDARE_ACCESS_KEY"] = line.split(": ", 1)[1].strip()
+            return True
+    return False
 
 
 def start_init() -> subprocess.Popen:
     """Boot the Coordinator on m1 in the background."""
     global INIT_PROC
-    with open(WORK / "init.log", "wb") as log:
-        INIT_PROC = subprocess.Popen(
-            [
-                str(BIN),
-                "init",
-                "--name",
-                "m1",
-                "--listen",
-                f"127.0.0.1:{PORT}",
-                "--state",
-                str(STATE),
-            ],
-            stdout=log,
-            stderr=subprocess.STDOUT,
-        )
-    _procs.append(INIT_PROC)
+    INIT_PROC = _start_machine(
+        "m1",
+        ["init", "--name", "m1", "--listen", f"127.0.0.1:{PORT}", "--state", str(STATE)],
+    )
+    retry(15, "init printed the default Access key", _use_access_key)
     return INIT_PROC
 
 
@@ -124,14 +156,7 @@ def stop_init() -> None:
 
 def join_machine(name: str, *extra_args: str) -> subprocess.Popen:
     """Join a Machine to the cluster in the background."""
-    with open(WORK / f"{name}.log", "wb") as log:
-        proc = subprocess.Popen(
-            [str(BIN), "join", COORD, "--name", name, *extra_args],
-            stdout=log,
-            stderr=subprocess.STDOUT,
-        )
-    _procs.append(proc)
-    return proc
+    return _start_machine(name, ["join", COORD, "--name", name, *extra_args])
 
 
 def ipv6_available() -> bool:
@@ -204,19 +229,37 @@ def wait_service_state(name: str, want: str, timeout_secs: float = 60) -> str:
         time.sleep(1)
 
 
-def container_ids() -> str:
-    """Sorted ids of the containers this scenario created, one per line."""
-    out = docker("ps", "-q", "--filter", "name=^/roddare-").stdout
-    return "\n".join(sorted(out.split()))
+def instance(service: str) -> Optional[Tuple[int, str]]:
+    """What identifies a Service's running Instance: its process id and when it
+    was created. None while nothing runs."""
+    for entry in json.loads(runc("list", "--format", "json").stdout) or []:
+        if entry["id"] == service and entry["status"] == "running":
+            return entry["pid"], entry["created"]
+    return None
+
+
+def running_instance(service: str) -> Tuple[int, str]:
+    """Like `instance`, but a Service with nothing running fails the scenario."""
+    found = instance(service)
+    if found is None:
+        fail(f"runc has no running Instance of {service}")
+    return found
+
+
+def instance_exists(service: str) -> bool:
+    """Whether runc still has any record of a Service's Instance."""
+    entries = json.loads(runc("list", "--format", "json").stdout) or []
+    return any(entry["id"] == service for entry in entries)
 
 
 # Boot the Coordinator on m1 and join m2, waiting until both are visible.
-def boot_two_machines() -> None:
+def boot_two_machines() -> subprocess.Popen:
     start_init()
-    time.sleep(1.5)
-    join_machine("m2")
+    m2 = join_machine("m2")
     retry(15, "m1 visible in machine ls", lambda: "m1" in roddare("machine", "ls").stdout)
     retry(15, "m2 visible in machine ls", lambda: "m2" in roddare("machine", "ls").stdout)
+    return m2
+
 
 def start_process(cmd: List[str], log_name: str) -> subprocess.Popen:
     """Start an auxiliary process (the gateway) and clean it up at exit."""
@@ -228,20 +271,19 @@ def start_process(cmd: List[str], log_name: str) -> subprocess.Popen:
 
 def instance_ipv4(service: str) -> str:
     """The IPv4 bridge address allocated to one running Service's Instance, or ""."""
-    path = STATE_DIR / "network-allocations.json"
-    try:
-        data = json.loads(path.read_text())
-    except (OSError, ValueError):
-        return ""
-    entry = data.get(service)
-    if isinstance(entry, dict):
-        return entry.get("ipv4") or ""
-    return entry or ""
+    for path in MACHINES.glob("*/network-allocations.json"):
+        try:
+            entry = json.loads(path.read_text()).get(service)
+        except (OSError, ValueError):
+            continue
+        if entry:
+            return entry["ipv4"]
+    return ""
 
 
-def volume_dir(name: str) -> Path:
+def volume_dir(machine: str, name: str) -> Path:
     """The host directory holding one Volume's data."""
-    return STATE_DIR / "volumes" / name
+    return state_dir(machine) / "volumes" / name
 
 
 def add_hosts(entries: Dict[str, str]) -> Callable[[], None]:

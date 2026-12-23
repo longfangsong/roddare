@@ -18,7 +18,7 @@ UDP_PORT = 15353
 CLIENT_NS = "roddare-e2e-client"
 VETH_HOST = "rdcli-h"
 VETH_CLIENT = "rdcli-c"
-# Documentation ranges, distinct from the cluster's 10.x/fd00:x subnets and
+# Documentation ranges, distinct from the cluster's 10.x/fe00:x subnets and
 # from a typical LAN, so the test client is genuinely off the Machine's LAN
 # while still routed to it.
 HOST_V4, CLIENT_V4 = "192.0.2.81", "192.0.2.82"

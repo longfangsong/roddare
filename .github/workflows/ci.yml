@@ -26,7 +26,7 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
 
-      # Unit tests only: no Docker daemon in CI. scripts/e2e.py stays a
-      # hands-on test against a real Docker daemon.
+      # Unit tests only: scripts/e2e.py needs root, runc and nftables, and is run
+      # by hand.
       - name: Test
         run: cargo test --locked

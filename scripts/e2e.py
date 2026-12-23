@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """End-to-end tests: one scenario per feature in scripts/e2e/scenarios/, each
 runnable alone and sharing the cluster boot / retry helpers in
-scripts/e2e/lib.py. Run by hand against a real Docker daemon; kept out of CI.
+scripts/e2e/lib.py. Kept out of CI: they need root, runc, nftables and iproute2,
+and they share the host's bridge and nftables table with a roddare installed
+there. scripts/e2e-docker.sh runs them isolated from the host instead.
 
 Usage:
   scripts/e2e.py                 run every scenario, alphabetically

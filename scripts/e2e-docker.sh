@@ -1,0 +1,61 @@
+#!/bin/sh
+# Run the end-to-end scenarios, each in a Docker container of its own: its own
+# network namespace, /run and state, so scenarios run side by side and nothing
+# on the host changes.
+#
+#   scripts/e2e-docker.sh                 run every scenario
+#   scripts/e2e-docker.sh join restart    run only the named scenarios
+#
+# RODDARE_BIN and RODDARE_GATEWAY_BIN override the release binaries, JOBS how many
+# scenarios run at once (default 4). A failed scenario's output is printed whole.
+set -eu
+
+repo=$(cd "$(dirname "$0")/.." && pwd)
+bin=$(realpath "${RODDARE_BIN:-$repo/target/release/roddare}")
+gateway=$(realpath "${RODDARE_GATEWAY_BIN:-$repo/target/release/roddare-gateway}")
+for file in "$bin" "$gateway"; do
+  [ -x "$file" ] || { echo "missing $file; run cargo build --release --workspace" >&2; exit 1; }
+done
+
+image=roddare-e2e
+seed=roddare-e2e-images
+docker build -q -t "$image" - >/dev/null <<'EOF'
+FROM debian:trixie-slim
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates iproute2 nftables procps python3 runc \
+    && rm -rf /var/lib/apt/lists/*
+EOF
+
+# Pull each image once, into a volume every scenario starts from.
+docker run --rm -v "$bin:/roddare:ro" -v "$seed:/seed" "$image" sh -ec '
+  for image in alpine nginx:alpine httpd:alpine python:3-alpine; do
+    /roddare image pull "$image" --store /seed >/dev/null 2>&1 ||
+      { echo "cannot pull $image" >&2; exit 1; }
+  done'
+
+logs=$(mktemp -d)
+trap 'rm -rf "$logs"' EXIT
+export repo bin gateway image seed logs
+
+if [ $# -eq 0 ]; then
+  set -- $(cd "$repo/scripts/e2e/scenarios" && ls *.py | sed 's/\.py$//')
+fi
+
+# The Keeper needs to create namespaces, mounts, cgroups and firewall rules. That
+# is every capability inside the container, but not --privileged: no host device
+# is exposed, and the cgroup and network namespaces are the container's own.
+if printf '%s\n' "$@" | xargs -P "${JOBS:-4}" -I{} sh -c '
+  if docker run --rm --init --cap-add ALL --cgroupns private \
+      --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
+      --security-opt systempaths=unconfined --device /dev/net/tun \
+      -v "$repo:/repo:ro" -v "$bin:/roddare:ro" -v "$gateway:/gateway:ro" \
+      -v "$seed:/seed:ro" -v /tmp \
+      -e RODDARE_BIN=/roddare -e RODDARE_GATEWAY_BIN=/gateway \
+      -e RODDARE_E2E_IMAGES=/seed -e PYTHONDONTWRITEBYTECODE=1 \
+      "$image" sh /repo/scripts/e2e/container.sh {} >"$logs/{}" 2>&1
+  then echo "ok    {}"
+  else echo "FAIL  {}"; sed "s/^/      /" "$logs/{}"; exit 1
+  fi'
+then echo "ALL SCENARIOS PASSED"
+else exit 1
+fi

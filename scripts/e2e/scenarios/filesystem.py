@@ -30,9 +30,8 @@ def main() -> None:
         "head -c 16 /dev/urandom > /dev/null; ls /sys > /dev/null; "
         'grep -q "roddare-fscheck" /etc/hosts; '
         'ip link show lo | grep -q "<LOOPBACK,UP"; '
-        'mkdir -p /tmp/www; echo loopback-ok > /tmp/www/index.html; '
-        'busybox httpd -p 127.0.0.1:18081 -h /tmp/www; '
-        'wget -q -O - http://127.0.0.1:18081/ | grep -q loopback-ok; '
+        '(echo loopback-ok | nc -l -p 18081 -s 127.0.0.1 &); sleep 1; '
+        'nc -w 5 127.0.0.1 18081 < /dev/null | grep -q loopback-ok; '
         "sleep 3600",
     )
     lib.wait_service_state("fscheck", "running", 90)

@@ -16,7 +16,8 @@ def main() -> None:
     lib.roddare("service", "run", "web1", "--image", "nginx:alpine")
     lib.wait_service_state("web1", "running", 60)
 
-    lib.docker("kill", "roddare-web1")
+    before = lib.running_instance("web1")
+    lib.runc("kill", "web1", "KILL")
     # Wait for the restart count to reach >= 1 while running. The "restarting"
     # phase may be missed entirely (heartbeats carry observed state every 3 s and
     # the back-off can be shorter than one heartbeat interval), so the restart
@@ -34,6 +35,8 @@ def main() -> None:
         if time.monotonic() >= deadline:
             lib.fail(f"web1 never restarted (last: {line or '<missing>'})")
         time.sleep(0.5)
+    if lib.running_instance("web1") == before:
+        lib.fail("the restart count grew but the same process is running")
     print(f"PASS: web1 restarted (count={rc})")
 
 

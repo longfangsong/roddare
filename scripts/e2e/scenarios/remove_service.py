@@ -15,11 +15,12 @@ def main() -> None:
     lib.roddare("service", "run", "web2", "--image", "nginx:alpine")
     lib.wait_service_state("web2", "running", 60)
 
+    lib.running_instance("web2")
     lib.roddare("service", "rm", "web2")
     lib.retry(
         30,
-        "roddare-web2 container removed",
-        lambda: not lib.docker("ps", "-aq", "--filter", "name=^/roddare-web2").stdout.strip(),
+        "web2 container removed",
+        lambda: not lib.instance_exists("web2"),
     )
     print("PASS: web2 removed, container gone")
 
