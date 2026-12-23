@@ -225,7 +225,7 @@ impl CoordinatorAppService {
         let live = self.observed.lock().await.live_machines(Instant::now());
         let mut working = desired.clone();
         let result = operation(&mut working)?;
-        coordinator::place_unassigned_services(&mut working, &live, &self.reserved_port);
+        working.place_unassigned_services(&live, &self.reserved_port);
         self.save(&working).await?;
         *desired = working;
         Ok(result)
@@ -274,11 +274,8 @@ impl CoordinatorAppService {
         let mut observed = self.observed.lock().await;
         observed.record_heartbeat(name.clone(), instances, lan_ipv4, lan_ipv6, now);
         let deleted = working.confirm_volume_deletions(&name, &deleted_volumes);
-        let placed = coordinator::place_unassigned_services(
-            &mut working,
-            &observed.live_machines(now),
-            &self.reserved_port,
-        );
+        let placed =
+            working.place_unassigned_services(&observed.live_machines(now), &self.reserved_port);
         if deleted || placed {
             self.save(&working).await?;
         }

@@ -4,24 +4,17 @@
 //! the observed state too live in [`super::service_status`] and
 //! [`super::addressing`].
 
-use super::placement::{machine_satisfies, missing_secret, pin_of};
 use super::validation::{
     validate_access_key_name, validate_machine_name, validate_secret_name, validate_spec,
     validate_volume_name,
 };
-use super::{AccessKeyHash, AccessKeyRecord, MachineRecord, Refusal, Secret, Service, Volume};
-use crate::domain::{EnvValue, MachinePort, PortProtocol, ServiceSpec};
+use super::{
+    AccessKeyHash, AccessKeyRecord, MachineRecord, Refusal, ReservedPort, Secret, Service, Volume,
+};
+use crate::domain::{EnvValue, ServiceSpec};
 use roddare_sdk::{Declaration, DeclarationDiff, VolumeRequest, VolumeState};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-
-/// A port of one Machine that no Service may claim as a Machine port.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReservedPort {
-    pub machine: String,
-    pub port: u16,
-    pub protocol: PortProtocol,
-}
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DesiredState {
@@ -42,18 +35,6 @@ pub struct DesiredState {
 }
 
 impl DesiredState {
-    /// Take its Machine from every Service that was placed on a port that is
-    /// reserved now, so that it is placed again somewhere else.
-    pub fn withdraw_from_reserved_port(&mut self, reserved: &ReservedPort) {
-        for svc in self.services.values_mut() {
-            if svc.machine.as_ref() == Some(&reserved.machine)
-                && claims_reserved(&svc.spec, reserved).is_some()
-            {
-                svc.machine = None;
-            }
-        }
-    }
-
     /// Create a named Access key. Only the hash of `secret` is kept.
     /// Names must be unique.
     pub fn create_access_key(&mut self, name: String, secret: &str) -> Result<(), Refusal> {
@@ -192,81 +173,6 @@ impl DesiredState {
         }
         svc.spec = spec;
         Ok(())
-    }
-
-    /// Refuse a declaration pinned to a Machine where one of its Machine ports is
-    /// spoken for. That is knowable at submission, so it is refused rather than
-    /// left to wait.
-    fn check_pinned_ports(
-        &self,
-        spec: &ServiceSpec,
-        reserved: &ReservedPort,
-    ) -> Result<(), Refusal> {
-        let Some(machine) = pin_of(spec, &self.volumes) else {
-            return Ok(());
-        };
-        match self.port_conflict(machine, spec, reserved) {
-            Some(conflict) => Err(Refusal::Conflict(conflict)),
-            None => Ok(()),
-        }
-    }
-
-    /// Whether `machine` can take the Service `spec` declares: every Secret it
-    /// references exists, the Machine meets its requirements, and its Machine
-    /// ports are free there. Whether the Machine is live is not asked: a Service
-    /// stays on a stale one. [`super::placement::waiting_reason`] explains a no.
-    pub(super) fn can_host(
-        &self,
-        machine: &str,
-        spec: &ServiceSpec,
-        reserved: &ReservedPort,
-    ) -> bool {
-        missing_secret(spec, &self.secrets).is_none()
-            && self
-                .machines
-                .get(machine)
-                .is_some_and(|m| machine_satisfies(m, spec, &self.volumes))
-            && self.port_conflict(machine, spec, reserved).is_none()
-    }
-
-    /// What keeps `spec`'s Machine ports off `machine` right now, if anything.
-    ///
-    /// A Machine port is claimed by its port number and protocol, per Machine:
-    /// the same number may be published on two different Machines, and TCP and
-    /// UDP on one number do not collide (PRD 0002). A Service claims its ports
-    /// on the Machine it is assigned to, and on the only one it can run on even
-    /// while it waits: another Service taking them could keep it waiting forever.
-    pub(super) fn port_conflict(
-        &self,
-        machine: &str,
-        spec: &ServiceSpec,
-        reserved: &ReservedPort,
-    ) -> Option<String> {
-        if reserved.machine == machine
-            && let Some(port) = claims_reserved(spec, reserved)
-        {
-            return Some(format!(
-                "Machine port {port} on {machine} is reserved for roddare itself"
-            ));
-        }
-        let claims_ports_here = |other: &Service| {
-            other.machine.as_deref() == Some(machine)
-                || pin_of(&other.spec, &self.volumes) == Some(machine)
-        };
-        spec.ports.iter().find_map(|port| {
-            let (holder, _) = self.services.iter().find(|(name, other)| {
-                **name != spec.name
-                    && claims_ports_here(other)
-                    && other
-                        .spec
-                        .ports
-                        .iter()
-                        .any(|p| p.port == port.port && p.protocol == port.protocol)
-            })?;
-            Some(format!(
-                "Machine port {port} on {machine} is already a Machine port of '{holder}'"
-            ))
-        })
     }
 
     /// Remove a Service. Its Instance is removed by its Keeper at the next
@@ -634,14 +540,6 @@ fn spec_references_secret(spec: &ServiceSpec, name: &str) -> bool {
     spec.env
         .values()
         .any(|value| matches!(value, EnvValue::Secret(reference) if reference.secret == name))
-}
-
-/// The Machine port of `spec` that is the reserved one, if any. On which Machine
-/// is for the caller to compare.
-fn claims_reserved<'a>(spec: &'a ServiceSpec, reserved: &ReservedPort) -> Option<&'a MachinePort> {
-    spec.ports
-        .iter()
-        .find(|p| p.port == reserved.port && p.protocol == reserved.protocol)
 }
 
 /// The lowest subnet index (1–254) no Machine holds yet, or `None` when the

@@ -88,7 +88,7 @@ fn elsewhere() -> ReservedPort {
 
 fn place(state: &mut DesiredState) {
     let live = all_live(state);
-    place_unassigned_services(state, &live, &elsewhere());
+    state.place_unassigned_services(&live, &elsewhere());
 }
 
 fn reason(spec: &ServiceSpec, state: &DesiredState) -> String {
@@ -1693,14 +1693,14 @@ fn a_stale_machine_gets_no_new_service_and_its_own_read_as_unknown() {
     for name in ["a", "b"] {
         state.create_service(spec(name), &elsewhere()).unwrap();
     }
-    assert!(place_unassigned_services(&mut state, &live, &elsewhere()));
+    assert!(state.place_unassigned_services(&live, &elsewhere()));
     assert_eq!(state.services["a"].machine.as_deref(), Some("m2"));
     assert_eq!(state.services["b"].machine.as_deref(), Some("m2"));
 
     let mut pinned = spec("pinned");
     pinned.on = Some("m1".into());
     state.create_service(pinned, &elsewhere()).unwrap();
-    assert!(!place_unassigned_services(&mut state, &live, &elsewhere()));
+    assert!(!state.place_unassigned_services(&live, &elsewhere()));
     assert_eq!(
         service_status(
             &state.services["pinned"],
@@ -1716,7 +1716,7 @@ fn a_stale_machine_gets_no_new_service_and_its_own_read_as_unknown() {
 
     // A Service that already lives there stays, but nothing vouches for it.
     state.services.get_mut("a").unwrap().machine = Some("m1".into());
-    assert!(!place_unassigned_services(&mut state, &live, &elsewhere()));
+    assert!(!state.place_unassigned_services(&live, &elsewhere()));
     assert_eq!(
         service_status(&state.services["a"], &state, &observed, &elsewhere(), now),
         ServiceStatus::Unknown
@@ -1827,7 +1827,7 @@ fn no_service_takes_a_reserved_port() {
     assert_eq!(state.services["web"].machine.as_deref(), Some("m1"));
     state.withdraw_from_reserved_port(&reserved);
     let live = all_live(&state);
-    place_unassigned_services(&mut state, &live, &reserved);
+    state.place_unassigned_services(&live, &reserved);
     assert_eq!(state.services["web"].machine.as_deref(), Some("m2"));
 
     let mut pinned = with_ports(spec("pinned"), vec![port(7777)]);

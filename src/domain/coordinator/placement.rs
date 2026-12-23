@@ -1,13 +1,12 @@
 //! Placement: which Machine takes which Service, and why a Service that no
 //! Machine can take is waiting.
 
-use super::desired::{DesiredState, ReservedPort};
-use super::{MachineRecord, Secret, Volume};
+use super::{DesiredState, MachineRecord, ReservedPort, Secret, Volume};
 use crate::domain::{EnvValue, LabelConstraint, ServiceSpec};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The first Secret a Service references that does not exist yet, if any.
-pub fn missing_secret<'a>(
+fn missing_secret<'a>(
     spec: &'a ServiceSpec,
     secrets: &BTreeMap<String, Secret>,
 ) -> Option<&'a str> {
@@ -19,10 +18,10 @@ pub fn missing_secret<'a>(
     })
 }
 
-/// The Machine a Service is pinned to by its Volumes: the Machine holding the
-/// first Volume it mounts, if it mounts any. `validate_spec` has already
+/// The Machine that holds the Volumes a Service mounts, if it mounts any: that of
+/// the first one. `validate_spec` has already
 /// rejected a Service whose Volumes sit on two different Machines.
-pub fn pinned_machine<'a>(
+fn volume_machine<'a>(
     spec: &'a ServiceSpec,
     volumes: &'a BTreeMap<String, Volume>,
 ) -> Option<&'a str> {
@@ -30,10 +29,13 @@ pub fn pinned_machine<'a>(
     volumes.get(&first.volume).map(|v| v.machine.as_str())
 }
 
-/// The Machine a declaration can only ever run on, named by the operator or by
-/// the Volumes it mounts.
-pub fn pin_of<'a>(spec: &'a ServiceSpec, volumes: &'a BTreeMap<String, Volume>) -> Option<&'a str> {
-    spec.on.as_deref().or_else(|| pinned_machine(spec, volumes))
+/// The only Machine a declaration can ever run on, if there is just one: the
+/// operator named it, or it holds the Volumes the Service mounts.
+pub(super) fn only_machine<'a>(
+    spec: &'a ServiceSpec,
+    volumes: &'a BTreeMap<String, Volume>,
+) -> Option<&'a str> {
+    spec.on.as_deref().or_else(|| volume_machine(spec, volumes))
 }
 
 /// Whether a Machine can run containers: only Linux can. A Machine whose Keeper
@@ -91,7 +93,7 @@ fn requirements<'a>(
     volumes: &'a BTreeMap<String, Volume>,
 ) -> Vec<Requirement<'a>> {
     let mut requirements = Vec::new();
-    if let Some(machine) = pinned_machine(spec, volumes) {
+    if let Some(machine) = volume_machine(spec, volumes) {
         let volume = &spec.mounts[0].volume;
         requirements.push(Requirement::HoldsVolume { volume, machine });
     }
@@ -102,7 +104,7 @@ fn requirements<'a>(
 }
 
 /// Does this Machine meet every requirement of the declaration?
-pub fn machine_satisfies(
+pub(super) fn machine_satisfies(
     machine: &MachineRecord,
     spec: &ServiceSpec,
     volumes: &BTreeMap<String, Volume>,
@@ -115,7 +117,7 @@ pub fn machine_satisfies(
 /// Why no Machine can take this Service, for `service ls`. Called only for a
 /// Service that is waiting, so every candidate that meets the requirements is
 /// stale or blocked by a Machine port.
-pub fn waiting_reason(
+pub(super) fn waiting_reason(
     spec: &ServiceSpec,
     desired: &DesiredState,
     live: &BTreeSet<String>,
@@ -149,60 +151,67 @@ pub fn waiting_reason(
     reasons.join("; ")
 }
 
-/// Place every Service that has no Machine yet on one of the `live` Machines: a
-/// stale one may never start it. Returns whether any Service was placed.
-///
-/// Services are processed in name order for determinism, and each placement
-/// counts towards its Machine's load, so two new Services land on different
-/// Machines when both start empty. The qualifying Machine with the fewest
-/// assigned Services wins; ties go to the alphabetically first name.
-pub fn place_unassigned_services(
-    state: &mut DesiredState,
-    live: &BTreeSet<String>,
-    reserved: &ReservedPort,
-) -> bool {
-    let mut loads: BTreeMap<String, usize> =
-        state.machines.keys().map(|m| (m.clone(), 0)).collect();
-    let mut placed = false;
-    for svc in state.services.values() {
-        if let Some(m) = &svc.machine {
-            *loads.entry(m.clone()).or_insert(0) += 1;
-        }
+impl DesiredState {
+    /// Whether `machine` can take the Service `spec` declares: every Secret it
+    /// references exists, the Machine meets its requirements, and its Machine
+    /// ports are free there. Whether the Machine is live is not asked: a Service
+    /// stays on a stale one. [`waiting_reason`] explains a no.
+    pub(super) fn can_host(
+        &self,
+        machine: &str,
+        spec: &ServiceSpec,
+        reserved: &ReservedPort,
+    ) -> bool {
+        missing_secret(spec, &self.secrets).is_none()
+            && self
+                .machines
+                .get(machine)
+                .is_some_and(|m| machine_satisfies(m, spec, &self.volumes))
+            && self.port_conflict(machine, spec, reserved).is_none()
     }
 
-    let pending: Vec<String> = state
-        .services
-        .iter()
-        .filter(|(_, s)| s.machine.is_none())
-        .map(|(n, _)| n.clone())
-        .collect();
+    /// Place every Service that has no Machine yet on one of the `live` Machines: a
+    /// stale one may never start it. Returns whether any Service was placed.
+    ///
+    /// Services are processed in name order for determinism, and each placement
+    /// counts towards its Machine's load, so two new Services land on different
+    /// Machines when both start empty. The qualifying Machine with the fewest
+    /// assigned Services wins; ties go to the alphabetically first name.
+    pub fn place_unassigned_services(
+        &mut self,
+        live: &BTreeSet<String>,
+        reserved: &ReservedPort,
+    ) -> bool {
+        let mut loads: BTreeMap<String, usize> =
+            self.machines.keys().map(|m| (m.clone(), 0)).collect();
+        for machine in self.services.values().filter_map(|s| s.machine.as_ref()) {
+            *loads.entry(machine.clone()).or_default() += 1;
+        }
+        let waiting: Vec<ServiceSpec> = self
+            .services
+            .values()
+            .filter(|s| s.machine.is_none())
+            .map(|s| s.spec.clone())
+            .collect();
 
-    for name in pending {
-        let Some(spec) = state.services.get(&name).map(|s| s.spec.clone()) else {
-            continue;
-        };
-        let mut best: Option<(String, usize)> = None;
-        for (machine_name, load) in &loads {
-            if !live.contains(machine_name) || !state.can_host(machine_name, &spec, reserved) {
+        let mut placed = false;
+        for spec in waiting {
+            // The first of equal loads, and `loads` is in name order.
+            let Some((machine, load)) = loads
+                .iter_mut()
+                .filter(|(m, _)| live.contains(*m) && self.can_host(m, &spec, reserved))
+                .min_by_key(|(_, load)| **load)
+            else {
+                // It stays unassigned; `service ls` explains why.
                 continue;
-            }
-            if best
-                .as_ref()
-                .is_none_or(|(_, best_load)| *load < *best_load)
-            {
-                best = Some((machine_name.clone(), *load));
-            }
-        }
-        if let Some((machine_name, _)) = best {
+            };
+            *load += 1;
+            self.services
+                .get_mut(&spec.name)
+                .expect("the waiting Services come from here")
+                .machine = Some(machine.clone());
             placed = true;
-            *loads.get_mut(&machine_name).expect("loaded above") += 1;
-            state
-                .services
-                .get_mut(&name)
-                .expect("pending names come from services")
-                .machine = Some(machine_name);
         }
-        // Otherwise the Service stays unassigned; `service ls` explains why.
+        placed
     }
-    placed
 }
