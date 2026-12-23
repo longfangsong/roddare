@@ -249,6 +249,8 @@ impl CoordinatorAppService {
     /// the cluster-wide DNS mapping (ADR 0001) and the routing facts it needs to
     /// reach other Machines (ADR 0006). Returns `None` if the Machine has not
     /// joined. Services that waited for this Machine to be heard from are placed.
+    /// If the Desired state cannot be saved it stays as it was, so the next
+    /// heartbeat tries again.
     pub async fn handle_heartbeat(
         &self,
         name: String,
@@ -259,17 +261,19 @@ impl CoordinatorAppService {
         deleted_volumes: Vec<String>,
     ) -> Result<Option<HeartbeatReply>> {
         let mut desired = self.desired.lock().await;
-        if !desired.merge_detected_labels(&name, labels) {
+        let mut working = desired.clone();
+        if !working.merge_detected_labels(&name, labels) {
             return Ok(None);
         }
         let now = SystemTime::now();
         let mut observed = self.observed.lock().await;
         observed.record_heartbeat(name.clone(), instances, lan_ipv4, lan_ipv6, now);
-        let forgot = desired.forget_volume_removals(&name, &deleted_volumes);
-        let placed = domain::place_unassigned_services(&mut desired, &observed.live_machines(now));
+        let forgot = working.forget_volume_removals(&name, &deleted_volumes);
+        let placed = domain::place_unassigned_services(&mut working, &observed.live_machines(now));
         if forgot || placed {
-            self.save(&desired).await?;
+            self.save(&working).await?;
         }
+        *desired = working;
         let services = desired.services_assigned_to(&name);
         let subnet_index = desired.machines.get(&name).and_then(|m| m.subnet_index);
         // The Volumes whose data lives on this Machine, and the ones whose data

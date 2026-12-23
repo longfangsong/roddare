@@ -123,6 +123,35 @@ async fn a_service_waits_until_its_machine_is_heard_from() {
 }
 
 #[tokio::test]
+async fn a_heartbeat_that_cannot_be_saved_places_nothing_and_the_next_one_retries() {
+    let dir = std::env::temp_dir().join(format!(
+        "roddare-coord-unsaved-heartbeat-test-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("state.json");
+    let app = CoordinatorAppService::new(path.clone(), DesiredState::default(), "m1".to_string());
+    app.join("m1".to_string(), BTreeMap::new(), None, None)
+        .await
+        .unwrap();
+    app.create_service(service("web", None)).await.unwrap();
+    let heartbeat =
+        || app.handle_heartbeat("m1".into(), BTreeMap::new(), vec![], None, None, vec![]);
+
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(heartbeat().await.is_err());
+    let view = app.get_service("web".to_string()).await.unwrap();
+    assert_eq!(view.machine, None);
+
+    std::fs::create_dir_all(&dir).unwrap();
+    let reply = heartbeat().await.unwrap().unwrap();
+    assert_eq!(reply.services[0].name, "web");
+    let saved = crate::domain::load(&path).await.unwrap();
+    assert_eq!(saved.services["web"].machine.as_deref(), Some("m1"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
 async fn in_cluster_sources_include_subnets_and_joined_lan_addresses() {
     let path = std::env::temp_dir().join(format!("roddare-coord-test-{}.json", std::process::id()));
     let desired = DesiredState::default();
