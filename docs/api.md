@@ -83,7 +83,7 @@ Authorization: Bearer <access-key>
 }
 ```
 
-`removed_volumes` 是 operator 已删除、但本 Machine 尚未确认删掉数据的 Volume：Keeper 只删除这里列出的 Volume 的数据，并在之后的心跳里用 `deleted_volumes` 确认；确认前每次心跳都会重复下发。既不在 `volumes` 也不在 `removed_volumes` 里的目录，Keeper 保留不动并告警。
+`removed_volumes` 是状态为 `deleting` 的 Volume，即 operator 已删除、但本 Machine 尚未确认删掉数据的：Keeper 只删除这里列出的 Volume 的数据，并在之后的心跳里用 `deleted_volumes` 确认；确认前每次心跳都会重复下发。既不在 `volumes` 也不在 `removed_volumes` 里的目录，Keeper 保留不动并告警。
 
 `dns_entries` 每次全量下发；`coordinator` 条目指向 Coordinator 所在 Machine 的 bridge gateway。
 
@@ -219,8 +219,10 @@ Service 不存在返回 `404`；尚未分配到 Machine 返回 `409`。
 返回 `VolumeView[]`：
 
 ```json
-[ { "name": "data", "machine": "m1", "users": ["web"] } ]
+[ { "name": "data", "machine": "m1", "users": ["web"], "state": "active" } ]
 ```
+
+`state` 为 `active`，或在删除后、数据还没删完时为 `deleting`。
 
 #### `POST /api/v1/volumes`
 
@@ -232,7 +234,7 @@ Service 不存在返回 `404`；尚未分配到 Machine 返回 `409`。
 
 #### `DELETE /api/v1/volumes/{name}`
 
-成功返回 `204`；仍被 Service 挂载时返回 `409`。数据由所在 Machine 的 Keeper 在之后的心跳中删除；在它确认之前，在同一台 Machine 上重新声明同名 Volume 会取消这次删除，原数据保留。
+成功返回 `204`；仍被 Service 挂载时返回 `409`。Volume 随即变为 `deleting`，数据由所在 Machine 的 Keeper 在之后的心跳中删除，确认后 Volume 才从列表中消失。在那之前名字仍被占用：重新声明同名 Volume（无论在哪台 Machine 上）或挂载它都返回 `409`。
 
 ### Secrets
 
@@ -297,7 +299,7 @@ ports:
 
 #### `POST /api/v1/apply`
 
-请求体是声明文件。创建新的对象、替换文件里声明的已有对象，**不删除任何东西**；文件里没有的对象不受影响；文件里某个对象没写的字段从 Desired state 中消失（声明是完整的）。Volume 先于 Service 生效，所以同一个文件里的 Service 可以挂载同文件声明的 Volume。整个文件要么全部生效，要么一样都不变；被拒绝时错误信息指出是哪个对象、为什么。已存在的 Volume 不能改到另一台 Machine（数据不会移动），这样的文件返回 `409`；要换 Machine，先删除该 Volume 再声明。
+请求体是声明文件。创建新的对象、替换文件里声明的已有对象，**不删除任何东西**；文件里没有的对象不受影响；文件里某个对象没写的字段从 Desired state 中消失（声明是完整的）。Volume 先于 Service 生效，所以同一个文件里的 Service 可以挂载同文件声明的 Volume。整个文件要么全部生效，要么一样都不变；被拒绝时错误信息指出是哪个对象、为什么。已存在的 Volume 不能改到另一台 Machine（数据不会移动），这样的文件返回 `409`；要换 Machine，先删除该 Volume，等它从 `volume ls` 中消失再声明。
 
 成功返回 `200` 和 `DeclarationDiff`，按 `kind/name` 列出新增和变更：
 

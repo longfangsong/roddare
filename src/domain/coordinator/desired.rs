@@ -10,7 +10,7 @@ use super::validation::{
 };
 use super::{AccessKeyHash, AccessKeyRecord, MachineRecord, Refusal, Secret, Service, Volume};
 use crate::domain::{EnvValue, MachinePort, PortProtocol, ServiceSpec};
-use roddare_sdk::{Declaration, DeclarationDiff, VolumeRequest};
+use roddare_sdk::{Declaration, DeclarationDiff, VolumeRequest, VolumeState};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -30,11 +30,6 @@ pub struct DesiredState {
     /// Service mounting one is what makes it a Pinned Service.
     #[serde(default)]
     pub volumes: BTreeMap<String, Volume>,
-    /// Volumes the operator removed whose data still has to be deleted, by
-    /// Machine. A Keeper deletes only what is listed here, so a Coordinator
-    /// that lost its state cannot make it delete data by omission (ADR 0003).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub removed_volumes: BTreeMap<String, BTreeSet<String>>,
     /// Secrets: named values referenced from Service declarations. The value is
     /// kept by the Coordinator so Keepers can receive it, but is never returned
     /// by the API.
@@ -156,6 +151,7 @@ impl DesiredState {
                 )
             }));
         }
+        self.check_mounted_volumes(&spec)?;
         self.check_pinned_ports(&spec, reserved)?;
         let name = spec.name.clone();
         self.services.insert(
@@ -180,6 +176,7 @@ impl DesiredState {
         let Some(current) = self.services.get(&spec.name) else {
             return Err(Refusal::not_found("service", &spec.name));
         };
+        self.check_mounted_volumes(&spec)?;
         self.check_pinned_ports(&spec, reserved)?;
         let still_fits = current
             .machine
@@ -296,64 +293,63 @@ impl DesiredState {
     /// joined yet: the Volume waits for its Keeper, like a Service does for its
     /// Machine.
     ///
-    /// Declaring a removed Volume again on the same Machine cancels a deletion
-    /// its Keeper has not confirmed: deleting afterwards could take data the
-    /// new Volume's Services have written.
+    /// The name of a Volume being deleted is still taken: reusing it early would
+    /// leave it to chance whether the new Volume starts with the old data.
     pub fn create_volume(&mut self, name: String, machine: String) -> Result<(), Refusal> {
         validate_volume_name(&name).map_err(Refusal::Invalid)?;
         self.check_machine_name(&machine)?;
-        if self.volumes.contains_key(&name) {
+        if let Some(volume) = self.volumes.get(&name) {
+            check_not_deleting(volume)?;
             return Err(Refusal::Conflict(format!("volume '{name}' already exists")));
         }
-        self.forget_volume_removals(&machine, std::slice::from_ref(&name));
-        self.volumes.insert(name.clone(), Volume { name, machine });
+        self.volumes.insert(
+            name.clone(),
+            Volume {
+                name,
+                machine,
+                state: VolumeState::Active,
+            },
+        );
         Ok(())
     }
 
     /// Remove a Volume (story 43). It is an explicit act, so a Volume a Service
     /// still mounts is refused: the data loss would be invisible to that
-    /// Service. The data itself is deleted by the Volume's Keeper.
+    /// Service. The Volume stays, as `Deleting`, until its Keeper confirms with
+    /// [`DesiredState::confirm_volume_deletions`] that the data is gone.
     pub fn delete_volume(&mut self, name: &str) -> Result<(), Refusal> {
-        let Some(volume) = self.volumes.get(name) else {
+        let users = self.volume_users(name);
+        let Some(volume) = self.volumes.get_mut(name) else {
             return Err(Refusal::not_found("volume", name));
         };
-        let machine = volume.machine.clone();
-        let users = self.volume_users(name);
         if !users.is_empty() {
             return Err(Refusal::Conflict(format!(
                 "volume '{name}' is used by Services: {}",
                 users.join(", ")
             )));
         }
-        self.volumes.remove(name);
-        self.removed_volumes
-            .entry(machine)
-            .or_default()
-            .insert(name.to_string());
+        volume.state = VolumeState::Deleting;
         Ok(())
     }
 
-    /// The removed Volumes whose data one Machine still has to delete.
-    pub fn removed_volumes_on(&self, machine: &str) -> Vec<String> {
-        self.removed_volumes
-            .get(machine)
-            .map(|names| names.iter().cloned().collect())
-            .unwrap_or_default()
+    /// Drop the Volumes whose data one Machine no longer has. Only those being
+    /// deleted from it are dropped. Returns whether there were any.
+    pub fn confirm_volume_deletions(&mut self, machine: &str, names: &[String]) -> bool {
+        let before = self.volumes.len();
+        self.volumes.retain(|name, volume| {
+            volume.state != VolumeState::Deleting
+                || volume.machine != machine
+                || !names.contains(name)
+        });
+        self.volumes.len() != before
     }
 
-    /// Stop asking one Machine to delete these Volumes' data. Returns whether
-    /// any deletion was outstanding.
-    pub fn forget_volume_removals(&mut self, machine: &str, names: &[String]) -> bool {
-        let Some(outstanding) = self.removed_volumes.get_mut(machine) else {
-            return false;
-        };
-        let before = outstanding.len();
-        outstanding.retain(|name| !names.contains(name));
-        let changed = outstanding.len() != before;
-        if outstanding.is_empty() {
-            self.removed_volumes.remove(machine);
-        }
-        changed
+    /// Refuse a declaration that mounts a Volume being deleted.
+    fn check_mounted_volumes(&self, spec: &ServiceSpec) -> Result<(), Refusal> {
+        spec.mounts
+            .iter()
+            .filter_map(|mount| self.volumes.get(&mount.volume))
+            .try_for_each(check_not_deleting)
     }
 
     /// The Services that mount one Volume (story 44: `volume ls` shows them).
@@ -365,12 +361,14 @@ impl DesiredState {
             .collect()
     }
 
-    /// The Volumes declared on one Machine, by name: what its Keeper must keep
-    /// directories for.
-    pub fn volume_names_on(&self, machine: &str) -> Vec<String> {
+    /// The Volumes on one Machine in one state, by name: its Keeper keeps a
+    /// directory for each `Active` one and deletes the data of each `Deleting`
+    /// one. Only what is named here is ever deleted, so a Coordinator that lost
+    /// its state cannot make a Keeper delete data by omission (ADR 0003).
+    pub fn volume_names_on(&self, machine: &str, state: VolumeState) -> Vec<String> {
         self.volumes
             .values()
-            .filter(|v| v.machine == machine)
+            .filter(|v| v.machine == machine && v.state == state)
             .map(|v| v.name.clone())
             .collect()
     }
@@ -518,8 +516,11 @@ impl DesiredState {
         // Volumes before Services, so a Service may mount one the file declares.
         for volume in &volumes {
             match working.volumes.get(&volume.name) {
-                Some(current) if current.machine == volume.machine => {}
+                Some(current) if current.machine == volume.machine => {
+                    check_not_deleting(current)?;
+                }
                 Some(current) => {
+                    check_not_deleting(current)?;
                     return Err(Refusal::Conflict(format!(
                         "volume '{}' is on {} and its data does not move; delete it before declaring it on {}",
                         volume.name, current.machine, volume.machine
@@ -572,7 +573,7 @@ impl DesiredState {
     }
 
     /// The whole Desired state as declaration-file objects: every Service and
-    /// every Volume, in name order. A Secret appears only as the references
+    /// every Volume that is not being deleted, in name order. A Secret appears only as the references
     /// inside Services, never as a declaration (ADR 0010).
     pub fn export_declarations(&self) -> Vec<Declaration> {
         let mut declarations: Vec<Declaration> = self
@@ -580,7 +581,11 @@ impl DesiredState {
             .values()
             .map(|service| Declaration::Service(service.spec.clone()))
             .collect();
-        declarations.extend(self.volumes.values().map(|volume| {
+        let volumes = self
+            .volumes
+            .values()
+            .filter(|volume| volume.state == VolumeState::Active);
+        declarations.extend(volumes.map(|volume| {
             Declaration::Volume(VolumeRequest {
                 name: volume.name.clone(),
                 machine: volume.machine.clone(),
@@ -621,6 +626,17 @@ fn split_declarations(
         }
     }
     Ok((volumes, services))
+}
+
+/// Refuse to use a Volume that is being deleted, or its name.
+fn check_not_deleting(volume: &Volume) -> Result<(), Refusal> {
+    match volume.state {
+        VolumeState::Active => Ok(()),
+        VolumeState::Deleting => Err(Refusal::Conflict(format!(
+            "volume '{}' is being deleted; its data on {} is not gone yet",
+            volume.name, volume.machine
+        ))),
+    }
 }
 
 /// Whether a Service declaration references a Secret by name.

@@ -9,6 +9,7 @@ use crate::domain::{
     InstancePhase, InstanceReport, LabelConstraint, MachinePort, PortBind, PortProtocol,
     RoutingPeer, ServiceSpec,
 };
+use roddare_sdk::VolumeState;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, SystemTime};
 
@@ -113,7 +114,6 @@ fn state_with_machines(names: &[&str]) -> DesiredState {
     DesiredState {
         services: BTreeMap::new(),
         volumes: BTreeMap::new(),
-        removed_volumes: BTreeMap::new(),
         secrets: BTreeMap::new(),
         access_keys: BTreeMap::new(),
         machines: names
@@ -145,7 +145,6 @@ fn least_loaded_qualifying_machine_wins() {
     let mut state = DesiredState {
         services: BTreeMap::new(),
         volumes: BTreeMap::new(),
-        removed_volumes: BTreeMap::new(),
         secrets: BTreeMap::new(),
         access_keys: BTreeMap::new(),
         machines: [
@@ -1036,16 +1035,13 @@ fn deleting_a_volume_in_use_is_refused_and_names_its_users() {
     // Removing the Service leaves the data (story 40): the Volume stays, and
     // can then be deleted on its own.
     state.delete_service("web").unwrap();
-    assert!(state.volumes.contains_key("data"));
-    assert!(state.delete_volume("data").is_ok());
-    assert!(state.volumes.is_empty());
-    assert!(
-        state
-            .delete_volume("data")
-            .unwrap_err()
-            .to_string()
-            .contains("does not exist")
-    );
+    assert_eq!(state.volumes["data"].state, VolumeState::Active);
+    state.delete_volume("data").unwrap();
+    assert_eq!(state.volumes["data"].state, VolumeState::Deleting);
+    assert!(matches!(
+        state.delete_volume("nope"),
+        Err(Refusal::NotFound(_))
+    ));
 }
 
 #[test]
@@ -1055,8 +1051,11 @@ fn a_volume_shows_which_services_use_it_and_which_machine_holds_it() {
         .create_service(with_mount(spec("web"), "data", "/config"), &elsewhere())
         .unwrap();
     assert_eq!(state.volume_users("data"), vec!["web".to_string()]);
-    assert_eq!(state.volume_names_on("m1"), vec!["data".to_string()]);
-    assert!(state.volume_names_on("m2").is_empty());
+    assert_eq!(
+        state.volume_names_on("m1", VolumeState::Active),
+        vec!["data".to_string()]
+    );
+    assert!(state.volume_names_on("m2", VolumeState::Active).is_empty());
 }
 
 #[test]
@@ -1441,20 +1440,46 @@ fn apply_creates_and_replaces_and_never_removes() {
 }
 
 #[test]
-fn declaring_a_removed_volume_again_cancels_the_deletion_of_its_data() {
+fn a_volume_being_deleted_keeps_its_name_until_its_machine_confirms() {
     let mut state = state_with_volume(&["m1", "m2"], "data", "m1");
     state.delete_volume("data").unwrap();
-    assert_eq!(state.removed_volumes_on("m1"), ["data"]);
-
-    // On another Machine it is different data: the old data still goes.
-    state.create_volume("data".into(), "m2".into()).unwrap();
-    assert_eq!(state.removed_volumes_on("m1"), ["data"]);
-    assert!(state.removed_volumes_on("m2").is_empty());
-
+    assert_eq!(state.volume_names_on("m1", VolumeState::Deleting), ["data"]);
+    assert!(state.volume_names_on("m1", VolumeState::Active).is_empty());
+    assert!(state.export_declarations().is_empty());
+    // Removing it again is no news.
     state.delete_volume("data").unwrap();
+
+    // Neither the Volume nor its name can be used, on any Machine.
+    let mounting = with_mount(spec("web"), "data", "/data");
+    state.create_service(spec("web"), &elsewhere()).unwrap();
+    let again = |machine| vec![volume_declaration("data", machine)];
+    for refusal in [
+        state.create_volume("data".into(), "m1".into()),
+        state.create_volume("data".into(), "m2".into()),
+        state.update_service(mounting.clone(), &elsewhere()),
+        state
+            .apply_declarations(again("m1"), &elsewhere())
+            .map(|_| ()),
+        state
+            .apply_declarations(again("m2"), &elsewhere())
+            .map(|_| ()),
+    ] {
+        let Err(Refusal::Conflict(message)) = refusal else {
+            panic!("{refusal:?}");
+        };
+        assert!(message.contains("is being deleted"), "{message}");
+    }
+
+    // Only its own Machine can say that the data is gone.
+    let data = ["data".to_string()];
+    assert!(!state.confirm_volume_deletions("m2", &data));
+    assert!(state.confirm_volume_deletions("m1", &data));
+    assert!(state.volumes.is_empty());
+
+    // The name is free again, and an old confirmation does not touch the new one.
     state.create_volume("data".into(), "m1".into()).unwrap();
-    assert!(state.removed_volumes_on("m1").is_empty());
-    assert_eq!(state.removed_volumes_on("m2"), ["data"]);
+    assert!(!state.confirm_volume_deletions("m1", &data));
+    state.update_service(mounting, &elsewhere()).unwrap();
 }
 
 #[test]
@@ -1586,7 +1611,7 @@ fn delete_removes_what_the_file_names_and_refuses_a_volume_still_in_use() {
         ])
         .unwrap();
     assert!(state.services.is_empty());
-    assert!(state.volumes.is_empty());
+    assert_eq!(state.volumes["data"].state, VolumeState::Deleting);
 }
 
 #[test]

@@ -81,6 +81,15 @@ def main() -> None:
     if not unknown.exists():
         lib.fail("the Keeper deleted a directory nobody asked it to delete")
     print("PASS: volume rm deleted that Volume's data and nothing else")
+
+    # The name is free once the Keeper has confirmed, and a new Volume is empty.
+    listed = lambda: "data" in lib.roddare("volume", "ls").stdout.split()
+    lib.retry(30, "the deleted Volume is no longer listed", lambda: not listed())
+    lib.roddare("volume", "create", "data", "--on", "m1")
+    lib.retry(30, "the new Volume has a directory", data.exists)
+    if any(data.iterdir()):
+        lib.fail("a new Volume started with data")
+    print("PASS: the name of a deleted Volume can be used again, for an empty one")
     print("PASS: volume rm refused while in use, allowed once free")
 
 
