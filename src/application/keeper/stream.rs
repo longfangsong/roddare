@@ -390,7 +390,7 @@ async fn read_output<R: AsyncReadExt + Unpin + Send + 'static>(
 mod tests {
     use super::*;
     use crate::application::coordinator::{CoordinatorAppService, router};
-    use crate::domain::coordinator::DesiredState;
+    use crate::domain::coordinator::{CoordinatorListener, DesiredState};
     use roddare_sdk::ServiceSpec;
     use std::collections::BTreeMap;
     use std::sync::Arc;
@@ -405,7 +405,10 @@ mod tests {
         let app = Arc::new(CoordinatorAppService::new(
             path,
             DesiredState::default(),
-            "m1".to_string(),
+            CoordinatorListener {
+                machine: "m1".to_string(),
+                port: 7777,
+            },
         ));
         app.join("m1".to_string(), BTreeMap::new(), None, None)
             .await

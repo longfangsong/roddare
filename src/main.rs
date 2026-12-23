@@ -619,15 +619,13 @@ async fn cmd_init(
     let external_addr: SocketAddr = listen
         .parse()
         .with_context(|| format!("invalid listen address {listen}"))?;
-    desired.set_coordinator_listener(domain::coordinator::CoordinatorListener {
-        machine: name.clone(),
-        port: external_addr.port(),
-    });
-
     let coord = Arc::new(application::coordinator::CoordinatorAppService::new(
         state_path.clone(),
         desired,
-        name.clone(),
+        domain::coordinator::CoordinatorListener {
+            machine: name.clone(),
+            port: external_addr.port(),
+        },
     ));
     let app = application::coordinator::router(coord.clone());
     let tls_cert_for_keeper = tls_cert.clone();

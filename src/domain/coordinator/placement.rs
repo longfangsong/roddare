@@ -1,7 +1,7 @@
 //! Placement: which Machine takes which Service, and why a Service that no
 //! Machine can take is waiting.
 
-use super::desired::DesiredState;
+use super::desired::{CoordinatorListener, DesiredState};
 use super::{MachineRecord, Secret, Volume};
 use crate::domain::{EnvValue, LabelConstraint, ServiceSpec};
 use std::collections::{BTreeMap, BTreeSet};
@@ -119,6 +119,7 @@ pub fn waiting_reason(
     spec: &ServiceSpec,
     desired: &DesiredState,
     live: &BTreeSet<String>,
+    listener: &CoordinatorListener,
 ) -> String {
     if let Some(secret) = missing_secret(spec, &desired.secrets) {
         return format!("no Secret named '{secret}'");
@@ -133,7 +134,7 @@ pub fn waiting_reason(
     // The requirements left something standing: what is in the way is a Machine port
     // that is taken, or that the Machine is not there to take the Service.
     for machine in &candidates {
-        if let Some(conflict) = desired.port_conflict(&machine.name, spec) {
+        if let Some(conflict) = desired.port_conflict(&machine.name, spec, listener) {
             return conflict;
         }
     }
@@ -152,7 +153,11 @@ pub fn waiting_reason(
 /// counts towards its Machine's load, so two new Services land on different
 /// Machines when both start empty. The qualifying Machine with the fewest
 /// assigned Services wins; ties go to the alphabetically first name.
-pub fn place_unassigned_services(state: &mut DesiredState, live: &BTreeSet<String>) -> bool {
+pub fn place_unassigned_services(
+    state: &mut DesiredState,
+    live: &BTreeSet<String>,
+    listener: &CoordinatorListener,
+) -> bool {
     let mut loads: BTreeMap<String, usize> =
         state.machines.keys().map(|m| (m.clone(), 0)).collect();
     let mut placed = false;
@@ -175,7 +180,7 @@ pub fn place_unassigned_services(state: &mut DesiredState, live: &BTreeSet<Strin
         };
         let mut best: Option<(String, usize)> = None;
         for (machine_name, load) in &loads {
-            if !live.contains(machine_name) || !state.can_host(machine_name, &spec) {
+            if !live.contains(machine_name) || !state.can_host(machine_name, &spec, listener) {
                 continue;
             }
             if best

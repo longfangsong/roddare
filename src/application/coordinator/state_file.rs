@@ -74,7 +74,6 @@ mod tests {
             removed_volumes: BTreeMap::new(),
             secrets: BTreeMap::new(),
             access_keys: BTreeMap::new(),
-            coordinator_listener: None,
         }
     }
 

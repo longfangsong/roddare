@@ -56,13 +56,14 @@ pub enum ServiceStatus {
 pub fn service_status(
     desired: &DesiredState,
     observed: &ObservedState,
+    listener: &CoordinatorListener,
     name: &str,
     now: SystemTime,
 ) -> Option<ServiceStatus> {
     let svc = desired.services.get(name)?;
     Some(match &svc.machine {
         None => ServiceStatus::Waiting {
-            reason: waiting_reason(&svc.spec, desired, &observed.live_machines(now)),
+            reason: waiting_reason(&svc.spec, desired, &observed.live_machines(now), listener),
         },
         Some(m) if observed.machine_is_stale(m, now) => ServiceStatus::Unknown,
         Some(m) => match observed.instances_of(m).get(name) {

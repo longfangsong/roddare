@@ -32,7 +32,7 @@ mod streams;
 pub use http::router;
 
 use crate::domain::coordinator::{
-    self, AccessKeyHash, DesiredState, ObservedState, Refusal, ServiceStatus,
+    self, AccessKeyHash, CoordinatorListener, DesiredState, ObservedState, Refusal, ServiceStatus,
 };
 use crate::domain::{DnsEntry, InstanceReport, RoutingPeer, ServiceSpec};
 use crate::infra::network;
@@ -84,9 +84,9 @@ impl From<anyhow::Error> for AppError {
 
 pub struct CoordinatorAppService {
     state_path: PathBuf,
-    /// The Machine this Coordinator runs on: its bridge gateway is advertised
-    /// as the reserved cluster-internal name (ADR 0008).
-    own_machine: String,
+    /// Where this Coordinator listens, given at every start. The bridge gateway of
+    /// its Machine is advertised as the reserved cluster-internal name (ADR 0008).
+    listener: CoordinatorListener,
     /// The Desired state. Persisted on every change (ADR 0003).
     desired: tokio::sync::Mutex<DesiredState>,
     /// What Keepers report. In memory only; rebuilt from heartbeats after a
@@ -99,10 +99,15 @@ pub struct CoordinatorAppService {
 }
 
 impl CoordinatorAppService {
-    pub fn new(state_path: PathBuf, desired: DesiredState, own_machine: String) -> Self {
+    pub fn new(
+        state_path: PathBuf,
+        mut desired: DesiredState,
+        listener: CoordinatorListener,
+    ) -> Self {
+        desired.free_listener_port(&listener);
         CoordinatorAppService {
             state_path,
-            own_machine,
+            listener,
             desired: tokio::sync::Mutex::new(desired),
             observed: tokio::sync::Mutex::new(ObservedState::default()),
             streams: KeeperStreams::default(),
@@ -158,7 +163,7 @@ impl CoordinatorAppService {
             .lock()
             .await
             .machines
-            .get(&self.own_machine)
+            .get(&self.listener.machine)
             .and_then(|m| m.subnet_index)
     }
 
@@ -167,7 +172,7 @@ impl CoordinatorAppService {
         self.observed
             .lock()
             .await
-            .lan_ipv4_of(&self.own_machine)
+            .lan_ipv4_of(&self.listener.machine)
             .map(|a| a.to_string())
     }
 
@@ -176,7 +181,7 @@ impl CoordinatorAppService {
         self.observed
             .lock()
             .await
-            .lan_ipv6_of(&self.own_machine)
+            .lan_ipv6_of(&self.listener.machine)
             .map(|a| a.to_string())
     }
 
@@ -217,7 +222,7 @@ impl CoordinatorAppService {
         let live = self.observed.lock().await.live_machines(SystemTime::now());
         let mut working = desired.clone();
         let result = operation(&mut working)?;
-        coordinator::place_unassigned_services(&mut working, &live);
+        coordinator::place_unassigned_services(&mut working, &live, &self.listener);
         self.save(&working).await?;
         *desired = working;
         Ok(result)
@@ -266,8 +271,11 @@ impl CoordinatorAppService {
         let mut observed = self.observed.lock().await;
         observed.record_heartbeat(name.clone(), instances, lan_ipv4, lan_ipv6, now);
         let forgot = working.forget_volume_removals(&name, &deleted_volumes);
-        let placed =
-            coordinator::place_unassigned_services(&mut working, &observed.live_machines(now));
+        let placed = coordinator::place_unassigned_services(
+            &mut working,
+            &observed.live_machines(now),
+            &self.listener,
+        );
         if forgot || placed {
             self.save(&working).await?;
         }
@@ -282,10 +290,10 @@ impl CoordinatorAppService {
         let mut dns_entries = coordinator::dns_entries(&desired, &observed);
         if let Some(index) = desired
             .machines
-            .get(&self.own_machine)
+            .get(&self.listener.machine)
             .and_then(|m| m.subnet_index)
         {
-            let own_has_ipv6 = observed.lan_ipv6_of(&self.own_machine).is_some();
+            let own_has_ipv6 = observed.lan_ipv6_of(&self.listener.machine).is_some();
             dns_entries.push(DnsEntry {
                 name: COORDINATOR_NAME.to_string(),
                 ipv4: network::gateway_ipv4_for(index),
@@ -385,7 +393,8 @@ impl CoordinatorAppService {
     /// rejected (story 19).
     pub async fn create_service(&self, spec: ServiceSpec) -> Result<ServiceView, AppError> {
         let name = spec.name.clone();
-        self.change(|desired| desired.create_service(spec)).await?;
+        self.change(|desired| desired.create_service(spec, &self.listener))
+            .await?;
         self.get_service(name).await
     }
 
@@ -394,7 +403,8 @@ impl CoordinatorAppService {
     /// (story 20).
     pub async fn update_service(&self, spec: ServiceSpec) -> Result<ServiceView, AppError> {
         let name = spec.name.clone();
-        self.change(|desired| desired.update_service(spec)).await?;
+        self.change(|desired| desired.update_service(spec, &self.listener))
+            .await?;
         self.get_service(name).await
     }
 
@@ -432,9 +442,9 @@ impl CoordinatorAppService {
     ) -> Result<DeclarationDiff, AppError> {
         if dry_run {
             let mut preview = self.desired.lock().await.clone();
-            return Ok(preview.apply_declarations(declarations)?);
+            return Ok(preview.apply_declarations(declarations, &self.listener)?);
         }
-        self.change(|desired| desired.apply_declarations(declarations))
+        self.change(|desired| desired.apply_declarations(declarations, &self.listener))
             .await
     }
 
@@ -567,7 +577,13 @@ impl CoordinatorAppService {
         observed: &ObservedState,
     ) -> ServiceView {
         let spec = &desired.services[name].spec;
-        let state = match coordinator::service_status(desired, observed, name, SystemTime::now()) {
+        let state = match coordinator::service_status(
+            desired,
+            observed,
+            &self.listener,
+            name,
+            SystemTime::now(),
+        ) {
             Some(ServiceStatus::Waiting { reason }) => ServiceStateView::Waiting { reason },
             Some(ServiceStatus::Unknown) => ServiceStateView::Unknown,
             Some(ServiceStatus::Starting) => ServiceStateView::Starting,
