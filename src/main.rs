@@ -10,6 +10,7 @@ mod domain;
 mod infra;
 
 use anyhow::{Context, Result, bail};
+use application::coordinator::state_file;
 use clap::{Parser, Subcommand};
 use domain::{
     DeclaredFile, EnvValue, LabelConstraint, MachinePort, Mount, PortBind, PortProtocol, SecretRef,
@@ -607,11 +608,11 @@ async fn cmd_init(
     tls_cert: Option<PathBuf>,
     tls_key: Option<PathBuf>,
 ) -> Result<()> {
-    let mut desired = domain::coordinator::load(&state_path).await?;
+    let mut desired = state_file::load(&state_path).await?;
     if desired.access_keys.is_empty() {
-        let key = domain::coordinator::random_secret().map_err(anyhow::Error::msg)?;
+        let key = infra::random::random_token()?;
         desired.create_access_key("default".to_string(), &key)?;
-        domain::coordinator::save_atomic(&state_path, &desired).await?;
+        state_file::save(&state_path, &desired).await?;
         println!("Access key 'default': {key}");
     }
 

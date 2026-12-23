@@ -1,5 +1,5 @@
-//! Tests for the whole `coordinator` module: desired, observed, placement and
-//! persistence are exercised together because the rules cross those lines.
+//! Tests for the whole `coordinator` module: desired state, observed state and
+//! placement are exercised together because the rules cross those lines.
 
 #[cfg(test)]
 use super::placement::{machine_satisfies, waiting_reason};
@@ -11,71 +11,6 @@ use crate::domain::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, SystemTime};
-
-fn sample_state() -> DesiredState {
-    let mut services = BTreeMap::new();
-    services.insert(
-        "web".to_string(),
-        Service {
-            spec: ServiceSpec {
-                files: Vec::new(),
-                cap_add: Vec::new(),
-                mounts: Vec::new(),
-                ports: Vec::new(),
-                name: "web".into(),
-                image: "nginx:alpine".into(),
-                user: None,
-                command: Some(vec!["nginx".into(), "-g".into(), "daemon off;".into()]),
-                env: [("PORT".to_string(), "80".into())].into(),
-                on: None,
-                constraints: vec![LabelConstraint {
-                    key: "gpu".into(),
-                    value: "true".into(),
-                }],
-            },
-            machine: Some("m1".into()),
-        },
-    );
-    let mut machines = BTreeMap::new();
-    machines.insert(
-        "m1".to_string(),
-        MachineRecord {
-            name: "m1".into(),
-            labels: [("os".to_string(), "linux".to_string())].into(),
-            subnet_index: None,
-        },
-    );
-    DesiredState {
-        services,
-        machines,
-        volumes: BTreeMap::new(),
-        removed_volumes: BTreeMap::new(),
-        secrets: BTreeMap::new(),
-        access_keys: BTreeMap::new(),
-        coordinator_listener: None,
-    }
-}
-
-#[tokio::test]
-async fn persistence_round_trip() {
-    let dir = std::env::temp_dir().join(format!("roddare-state-test-{}", std::process::id()));
-    tokio::fs::create_dir_all(&dir).await.unwrap();
-    let path = dir.join("desired-state.json");
-    let state = sample_state();
-
-    save_atomic(&path, &state).await.unwrap();
-    assert_eq!(load(&path).await.unwrap(), state);
-    // No temporary file left behind.
-    assert!(!dir.join(".desired-state.json.tmp").exists());
-    tokio::fs::remove_dir_all(&dir).await.unwrap();
-}
-
-#[tokio::test]
-async fn missing_file_is_an_empty_cluster() {
-    let path = std::env::temp_dir().join("roddare-definitely-missing.json");
-    let _ = tokio::fs::remove_file(&path).await;
-    assert_eq!(load(&path).await.unwrap(), DesiredState::default());
-}
 
 #[test]
 fn validation_rejects_bad_names_and_images() {
@@ -1108,12 +1043,12 @@ fn a_volume_shows_which_services_use_it_and_which_machine_holds_it() {
 #[test]
 fn access_keys_are_hashed_and_revocable() {
     let mut state = DesiredState::default();
-    let key = random_secret().unwrap();
-    state.create_access_key("laptop".into(), &key).unwrap();
-    assert_eq!(state.verify_access_key(&key), Some("laptop"));
+    let key = "the key's secret";
+    state.create_access_key("laptop".into(), key).unwrap();
+    assert_eq!(state.verify_access_key(key), Some("laptop"));
     assert!(state.create_access_key("laptop".into(), "x").is_err());
     state.revoke_access_key("laptop").unwrap();
-    assert_eq!(state.verify_access_key(&key), None);
+    assert_eq!(state.verify_access_key(key), None);
 }
 
 #[test]
@@ -1366,7 +1301,7 @@ fn a_service_referencing_a_missing_secret_waits_until_it_exists() {
 }
 
 #[test]
-fn secrets_have_unique_usable_names_and_round_trip_persistence() {
+fn secrets_have_unique_usable_names_and_a_value_to_replace() {
     let mut state = DesiredState::default();
     assert!(state.create_secret("key".into(), "v".into()).is_ok());
     assert!(

@@ -2,8 +2,7 @@
 //! report, and which Machine runs which Service. No HTTP, no axum.
 //!
 //! - [`model`]: the records the Desired state holds;
-//! - [`desired`]: the operator's declarations, the rules over them, and their
-//!   persistence on disk;
+//! - [`desired`]: the operator's declarations and the rules over them;
 //! - [`observed`]: what Keepers last reported — in memory only, rebuilt from
 //!   heartbeats after a Coordinator restart (ADR 0003);
 //! - [`placement`]: which Machine takes which Service, and why one waits;
@@ -22,9 +21,7 @@ mod placement;
 mod refusal;
 mod validation;
 
-pub use desired::{
-    CoordinatorListener, DesiredState, hash_access_key, load, random_secret, save_atomic,
-};
+pub use desired::{CoordinatorListener, DesiredState, hash_access_key};
 pub use model::{AccessKeyRecord, MachineRecord, Secret, Service, Volume};
 pub use observed::ObservedState;
 pub use placement::place_unassigned_services;

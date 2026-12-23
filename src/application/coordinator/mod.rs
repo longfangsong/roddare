@@ -21,10 +21,12 @@
 //!
 //! Submodules:
 //! - [`http`]: the HTTP/JSON API over the application service.
+//! - [`state_file`]: the Desired state on disk.
 //! - [`streams`]: the streams Keepers hold open, and the commands and log reads
 //!   that travel over them. It knows Machines, not the two states.
 
 mod http;
+pub mod state_file;
 mod streams;
 
 pub use http::router;
@@ -32,6 +34,7 @@ pub use http::router;
 use crate::domain::coordinator::{self, DesiredState, ObservedState, Refusal, ServiceStatus};
 use crate::domain::{DnsEntry, InstanceReport, RoutingPeer, ServiceSpec};
 use crate::infra::network;
+use crate::infra::random::random_token;
 use anyhow::Result;
 use roddare_sdk::{
     AccessKeyCreated, AccessKeyView, COORDINATOR_NAME, Declaration, DeclarationDiff, ExecResult,
@@ -124,7 +127,7 @@ impl CoordinatorAppService {
     /// over loopback, which is outside the cluster (ADR 0008), and must keep
     /// working whichever Access keys the operator revokes. In memory only.
     pub fn issue_local_keeper_key(&self) -> Result<String> {
-        let secret = coordinator::random_secret().map_err(anyhow::Error::msg)?;
+        let secret = random_token()?;
         self.local_keeper_key
             .set(coordinator::hash_access_key(&secret))
             .map_err(|_| anyhow::anyhow!("the local Keeper already has a key"))?;
@@ -182,7 +185,7 @@ impl CoordinatorAppService {
 
     /// Create a named Access key; the plaintext is returned once.
     pub async fn create_access_key(&self, name: String) -> Result<AccessKeyCreated, AppError> {
-        let key = coordinator::random_secret().map_err(anyhow::Error::msg)?;
+        let key = random_token()?;
         self.change(|desired| desired.create_access_key(name.clone(), &key))
             .await?;
         Ok(AccessKeyCreated { name, key })
@@ -546,7 +549,7 @@ impl CoordinatorAppService {
 
     /// Persist the Desired state. The caller must hold the `desired` lock.
     async fn save(&self, desired: &DesiredState) -> Result<()> {
-        coordinator::save_atomic(&self.state_path, desired).await
+        state_file::save(&self.state_path, desired).await
     }
 
     /// Project one Service into what the command line shows: its declaration

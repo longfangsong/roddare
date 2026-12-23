@@ -9,9 +9,8 @@
 //!
 //! The two roles' rules never use each other.
 //!
-//! Layering: this project has three layers. `domain` holds rules, and does no IO
-//! beyond the Coordinator's state file and its random secrets. `application`
-//! orchestrates use cases and serves HTTP: `application/coordinator/` and
+//! Layering: this project has three layers. `domain` holds rules and does no IO.
+//! `application` orchestrates use cases and serves HTTP: `application/coordinator/` and
 //! `application/keeper/` call the rules of their role, never the other way
 //! round. `infra` provides the mechanisms that make Container Services run
 //! (image pull, network setup, container execution — ADR 0005). It uses the

@@ -117,7 +117,7 @@ async fn a_service_waits_until_its_machine_is_heard_from() {
         .handle_heartbeat("m1".into(), BTreeMap::new(), vec![], None, None, vec![])
         .await;
     assert_eq!(reply.unwrap().unwrap().services[0].name, "web");
-    let saved = crate::domain::coordinator::load(&path).await.unwrap();
+    let saved = state_file::load(&path).await.unwrap();
     assert_eq!(saved.services["web"].machine.as_deref(), Some("m1"));
     std::fs::remove_file(&path).unwrap();
 }
@@ -146,7 +146,7 @@ async fn a_heartbeat_that_cannot_be_saved_places_nothing_and_the_next_one_retrie
     std::fs::create_dir_all(&dir).unwrap();
     let reply = heartbeat().await.unwrap().unwrap();
     assert_eq!(reply.services[0].name, "web");
-    let saved = crate::domain::coordinator::load(&path).await.unwrap();
+    let saved = state_file::load(&path).await.unwrap();
     assert_eq!(saved.services["web"].machine.as_deref(), Some("m1"));
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -228,7 +228,7 @@ async fn the_local_keeper_key_works_without_any_access_key_and_is_never_saved() 
     app.join("m1".to_string(), BTreeMap::new(), None, None)
         .await
         .unwrap();
-    let saved = crate::domain::coordinator::load(&path).await.unwrap();
+    let saved = state_file::load(&path).await.unwrap();
     assert!(saved.access_keys.is_empty());
     std::fs::remove_file(&path).unwrap();
 }
@@ -555,7 +555,7 @@ async fn a_removed_volume_is_handed_to_its_keeper_until_it_confirms() {
     // The removal survives a Coordinator restart: it is on disk.
     let app = CoordinatorAppService::new(
         path.clone(),
-        crate::domain::coordinator::load(&path).await.unwrap(),
+        state_file::load(&path).await.unwrap(),
         "m1".to_string(),
     );
     let heartbeat = async |deleted: Vec<String>| {
@@ -575,7 +575,7 @@ async fn a_removed_volume_is_handed_to_its_keeper_until_it_confirms() {
             .removed_volumes
             .is_empty()
     );
-    let saved = crate::domain::coordinator::load(&path).await.unwrap();
+    let saved = state_file::load(&path).await.unwrap();
     assert!(saved.removed_volumes.is_empty());
     std::fs::remove_file(&path).unwrap();
 }

@@ -1,7 +1,7 @@
 //! The Desired state: what the cluster is asked to maintain, the rules over it
 //! that concern declarations alone (service validation, label changes, subnet
-//! indices), and its persistence on disk. Questions that need the observed
-//! state too live in [`super`].
+//! indices). It serialises to the Coordinator's state file. Questions that need
+//! the observed state too live in [`super`].
 
 use super::placement::{machine_satisfies, missing_secret, pin_of};
 use super::validation::{
@@ -10,12 +10,9 @@ use super::validation::{
 };
 use super::{AccessKeyRecord, MachineRecord, Refusal, Secret, Service, Volume};
 use crate::domain::{EnvValue, MachinePort, PortProtocol, ServiceSpec};
-use crate::infra::private_file::write_private;
-use anyhow::{Context, Result};
 use roddare_sdk::{Declaration, DeclarationDiff, VolumeRequest};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
 
 /// Where the Coordinator accepts operators and Keepers: one TCP port of its own
 /// Machine, which no Service there may claim as a Machine port.
@@ -634,40 +631,8 @@ fn next_free_subnet_index(machines: &BTreeMap<String, MachineRecord>) -> Option<
     (1..=254u8).find(|i| !taken.contains(i))
 }
 
-/// Load the state file; a missing file means an empty cluster. A corrupt file
-/// is an error rather than a silent reset: losing the Desired state is only
-/// ever an explicit act.
-pub async fn load(path: &Path) -> Result<DesiredState> {
-    match tokio::fs::read(path).await {
-        Ok(bytes) => serde_json::from_slice(&bytes)
-            .with_context(|| format!("state file {} is corrupt", path.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(DesiredState::default()),
-        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
-    }
-}
-
-/// Write the state file whole, readable by its owner only: it holds the Secrets.
-pub async fn save_atomic(path: &Path, state: &DesiredState) -> Result<()> {
-    let json = serde_json::to_string_pretty(state)?;
-    let path = path.to_path_buf();
-    tokio::task::spawn_blocking(move || {
-        write_private(&path, json.as_bytes()).with_context(|| format!("writing {}", path.display()))
-    })
-    .await?
-}
-
 /// SHA-256 of an Access key secret, as lowercase hex.
 pub fn hash_access_key(secret: &str) -> String {
     use sha2::{Digest, Sha256};
     hex::encode(Sha256::digest(secret.as_bytes()))
-}
-
-/// A random Access key secret: 32 bytes from the OS, as lowercase hex.
-pub fn random_secret() -> Result<String, String> {
-    use std::io::Read;
-    let mut bytes = [0u8; 32];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut bytes))
-        .map_err(|e| format!("reading /dev/urandom: {e}"))?;
-    Ok(hex::encode(bytes))
 }
