@@ -3,9 +3,10 @@
 //! indices), and its persistence on disk. Questions that need the observed
 //! state too live in [`super`].
 
-use super::placement::{
-    machine_satisfies, missing_secret, pin_of, validate_access_key_name, validate_machine_name,
-    validate_secret_name, validate_spec, validate_volume_name,
+use super::placement::{machine_satisfies, missing_secret, pin_of};
+use super::validation::{
+    validate_access_key_name, validate_machine_name, validate_secret_name, validate_spec,
+    validate_volume_name,
 };
 use super::{AccessKeyRecord, MachineRecord, Refusal, Secret, Service, Volume};
 use crate::domain::{EnvValue, MachinePort, PortProtocol, ServiceSpec};

@@ -7,6 +7,7 @@
 //! - [`observed`]: what Keepers last reported — in memory only, rebuilt from
 //!   heartbeats after a Coordinator restart (ADR 0003);
 //! - [`placement`]: which Machine takes which Service, and why one waits;
+//! - [`validation`]: what a declaration must look like to be taken;
 //! - [`refusal`]: why the cluster refuses an operation.
 //!
 //! Questions that read both states together live at the bottom of this file:
@@ -19,6 +20,7 @@ mod model;
 mod observed;
 mod placement;
 mod refusal;
+mod validation;
 
 pub use desired::{
     CoordinatorListener, DesiredState, hash_access_key, load, random_secret, save_atomic,

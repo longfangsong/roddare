@@ -2,7 +2,8 @@
 //! persistence are exercised together because the rules cross those lines.
 
 #[cfg(test)]
-use super::placement::{machine_satisfies, validate_spec, waiting_reason};
+use super::placement::{machine_satisfies, waiting_reason};
+use super::validation::validate_spec;
 use super::*;
 use crate::domain::{
     InstancePhase, InstanceReport, LabelConstraint, MachinePort, PortBind, PortProtocol,
@@ -1235,13 +1236,13 @@ fn a_declared_file_does_not_pin_the_service() {
 #[test]
 fn a_declared_file_beyond_the_size_limit_is_rejected() {
     let mut state = state_with_machines(&["m1"]);
-    let big = "x".repeat(super::placement::MAX_DECLARED_FILE_BYTES + 1);
+    let big = "x".repeat(super::validation::MAX_DECLARED_FILE_BYTES + 1);
     let err = state
         .create_service(with_file(spec("web"), "/etc/app/big.txt", &big))
         .unwrap_err()
         .to_string();
     assert!(err.contains("too large"), "{err}");
-    let at_limit = "x".repeat(super::placement::MAX_DECLARED_FILE_BYTES);
+    let at_limit = "x".repeat(super::validation::MAX_DECLARED_FILE_BYTES);
     assert!(
         state
             .create_service(with_file(spec("web"), "/etc/app/at.txt", &at_limit))
