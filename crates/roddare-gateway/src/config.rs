@@ -358,10 +358,23 @@ impl ResolvedConfig {
             .find(|route| domain::matches(&route.host, host))
     }
 
+    /// The route for a connection to `port`. An exact name wins over a wildcard,
+    /// also when the exact name is an HTTP route on the shared HTTPS port.
     pub fn tcp_route_for(&self, port: u16, sni: Option<&str>) -> Option<&ResolvedTcpRoute> {
-        self.tcp_routes
-            .iter()
-            .find(|route| route.listen == port && route.sni.as_deref() == sni)
+        let on_port = || self.tcp_routes.iter().filter(|route| route.listen == port);
+        if let Some(exact) = on_port().find(|route| route.sni.as_deref() == sni) {
+            return Some(exact);
+        }
+        let name = sni?;
+        if port == self.ports.https && self.http_routes.iter().any(|route| route.host == name) {
+            return None;
+        }
+        on_port().find(|route| {
+            route
+                .sni
+                .as_deref()
+                .is_some_and(|pattern| domain::matches(pattern, name))
+        })
     }
 
     pub fn udp_route(&self, port: u16) -> Option<&ResolvedUdpRoute> {
@@ -777,5 +790,38 @@ udp:
             "admin"
         );
         assert!(resolved.udp_route(5353).is_some());
+    }
+
+    #[test]
+    fn a_wildcard_sni_route_serves_the_names_it_covers() {
+        let yaml = "\
+http:
+  routes:
+    - host: www.example.com
+      service: web
+      port: 8080
+tcp:
+  routes:
+    - listen: 443
+      sni: '*.example.com'
+      service: any
+      port: 1
+    - listen: 443
+      sni: one.example.com
+      service: one
+      port: 1
+";
+        let resolved = parse(yaml).unwrap();
+        let service = |sni| {
+            resolved
+                .tcp_route_for(443, sni)
+                .map(|route| route.service.as_str())
+        };
+        assert_eq!(service(Some("other.example.com")), Some("any"));
+        assert_eq!(service(Some("one.example.com")), Some("one"));
+        assert_eq!(service(Some("a.b.example.com")), None);
+        // An HTTP route's own host is not the wildcard's to take.
+        assert_eq!(service(Some("www.example.com")), None);
+        assert_eq!(service(None), None);
     }
 }

@@ -75,6 +75,7 @@ def main() -> None:
             "c.test": "127.0.0.1",
             "down.test": "127.0.0.1",
             "secure.test": "127.0.0.1",
+            "one.wild.test": "127.0.0.1",
             "unknown.test": "127.0.0.1",
         }
     )
@@ -101,6 +102,13 @@ def main() -> None:
       port: 9
       tls: off
     - host: secure.test
+      service: web1
+      port: 80
+      tls:
+        mode: manual
+        cert: {FIXTURES / "localhost.crt"}
+        key: {FIXTURES / "localhost.key"}
+    - host: "*.wild.test"
       service: web1
       port: 80
       tls:
@@ -144,6 +152,9 @@ def main() -> None:
         location = {k.lower(): v for k, v in headers.items()}.get("location")
         if status != 301 or location != f"https://secure.test:{HTTPS_PORT}/":
             lib.fail(f"secure.test did not redirect to HTTPS (status {status}, headers {headers})")
+        status, _, _ = request("one.wild.test")
+        if status != 301:
+            lib.fail(f"a host under a wildcard route did not redirect to HTTPS (status {status})")
         status, _, _ = wait_status("secure.test", 200, https=True)
         print("PASS: HTTP redirects to HTTPS and the gateway terminates TLS")
 

@@ -106,5 +106,5 @@ The command line is only a client of the Coordinator's HTTP/JSON API, so everyth
 ## Testing
 
 - Unit tests: `cargo test`
-- End-to-end scenarios: `scripts/e2e-docker.sh` runs every scenario in `scripts/e2e/scenarios/`, each in a Docker container of its own, so it needs no root and leaves the host's network alone. Build first with `cargo build --release --workspace`; name scenarios to run only those.
+- End-to-end scenarios: `scripts/e2e-docker.sh` runs every scenario in `scripts/e2e/scenarios/`, each in a Docker container of its own, so it needs no root and leaves the host's network alone. Build first with `cargo build --release --workspace`; name scenarios to run only those. The images it pulls are kept, already unpacked, in the Docker volume `roddare-e2e-images`; remove that volume after changing how images are unpacked.
 - On a Machine set aside for it, `sudo scripts/e2e.py` runs the same scenarios directly on the host. It needs `runc`, `nftables` and `iproute2`, and must not share the host with an installed roddare.

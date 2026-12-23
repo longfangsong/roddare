@@ -609,21 +609,25 @@ async fn cmd_init(
 ) -> Result<()> {
     let mut desired = domain::load(&state_path).await?;
     if desired.access_keys.is_empty() {
-        let key = desired
-            .create_access_key("default".to_string())
-            .map_err(anyhow::Error::msg)?;
+        let key = domain::random_secret().map_err(anyhow::Error::msg)?;
+        desired.create_access_key("default".to_string(), &key)?;
         domain::save_atomic(&state_path, &desired).await?;
         println!("Access key 'default': {key}");
     }
+
+    let external_addr: SocketAddr = listen
+        .parse()
+        .with_context(|| format!("invalid listen address {listen}"))?;
+    desired.set_coordinator_listener(domain::CoordinatorListener {
+        machine: name.clone(),
+        port: external_addr.port(),
+    });
 
     let coord = Arc::new(application::coordinator::CoordinatorAppService::new(
         state_path.clone(),
         desired,
         name.clone(),
     ));
-    // Place anything left unassigned by a previous run.
-    coord.place_unassigned_services().await?;
-
     let app = application::coordinator::router(coord.clone());
     let tls_cert_for_keeper = tls_cert.clone();
     let tls = match (tls_cert, tls_key) {
@@ -633,9 +637,6 @@ async fn cmd_init(
     };
     let tls_enabled = tls.is_some();
 
-    let external_addr: SocketAddr = listen
-        .parse()
-        .with_context(|| format!("invalid listen address {listen}"))?;
     let wildcard_same_port =
         external_addr.ip().is_unspecified() && external_addr.port() == COORDINATOR_PORT;
 

@@ -282,6 +282,8 @@ pub enum ServiceStateView {
     Waiting {
         reason: String,
     },
+    /// Its Machine is stale, so what its Instance is doing cannot be told.
+    Unknown,
     Starting,
     Pulling,
     Running,

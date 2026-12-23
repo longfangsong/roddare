@@ -489,8 +489,10 @@ fn prepare_bundle(spec: &ContainerSpec<'_>) -> Result<PathBuf> {
         std::fs::remove_dir_all(&bundle)
             .with_context(|| format!("clearing stale bundle {}", bundle.display()))?;
     }
+    crate::infra::utils::create_private_dir(&bundle)?;
     std::fs::create_dir_all(bundle.join("rootfs"))?;
 
+    crate::infra::utils::create_private_dir(spec.overlay_dir)?;
     let upper = spec.overlay_dir.join("upper");
     let work = spec.overlay_dir.join("work");
     for dir in [&upper, &work] {

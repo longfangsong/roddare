@@ -132,15 +132,15 @@ Keeper 打开的长连接双向流：请求体和响应体都是按行分隔的 
 
 #### `POST /api/v1/services`
 
-请求体为 `ServiceSpec`，成功返回 `201` 和 `ServiceView`；重名返回 `409`。
+请求体为 `ServiceSpec`，成功返回 `201` 和 `ServiceView`。声明不合法返回 `400`；重名（DNS 名称不区分大小写，所以仅大小写不同也算重名）返回 `409`；固定到某台 Machine（`on` 或 Volume）而它声明的 Machine port 在那台 Machine 上已被占用，也返回 `409`，Coordinator 自己监听的端口同样算占用。
 
 #### `PUT /api/v1/services/{name}`
 
-请求体为 `ServiceSpec`（`name` 必须与路径一致），成功返回 `200` 和 `ServiceView`。
+请求体为 `ServiceSpec`（`name` 必须与路径一致），成功返回 `200` 和 `ServiceView`；不存在返回 `404`，其余同创建。
 
 #### `DELETE /api/v1/services/{name}`
 
-成功返回 `204`，无响应体。
+成功返回 `204`，无响应体；不存在返回 `404`。
 
 #### `GET /api/v1/services/{name}/logs?previous=true|false&tail=N`
 
@@ -210,7 +210,7 @@ Service 不存在返回 `404`；尚未分配到 Machine 返回 `409`。
 
 `last_exit_reason` 是最近一次退出的 Instance 的可读原因（例如 `exited with code 42` 或 `killed by signal 9 (SIGKILL)`，未知时为 `null`），即使 Instance 已重启并正在运行也保留，用于在 `service show` 中解释重启原因。
 
-`state.kind` 取值：`waiting`（附 `reason`）、`starting`、`pulling`、`running`、`restarting`（附可读的 `last_exit_reason`：上次退出的原因，或 Instance 无法创建的原因，例如 image 拉取失败）。
+`state.kind` 取值：`waiting`（附 `reason`）、`unknown`（所在 Machine 超过 10 秒没有心跳，Instance 的状况无从得知，它可能仍在运行）、`starting`、`pulling`、`running`、`restarting`（附可读的 `last_exit_reason`：上次退出的原因，或 Instance 无法创建的原因，例如 image 拉取失败）。
 
 ### Volumes
 

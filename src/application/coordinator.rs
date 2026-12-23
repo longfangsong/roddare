@@ -9,10 +9,11 @@
 //! manages concurrency and persistence around those domain objects and
 //! contains no business rules of its own.
 //!
-//! Every method follows the same shape: take the locks, call a domain
-//! operation on [`DesiredState`] or [`ObservedState`], persist if the Desired
-//! state changed, project the result into a view. All cluster rules live in
-//! `domain.rs`; nothing here decides anything.
+//! Every method follows the same shape: call a domain operation on
+//! [`DesiredState`] or [`ObservedState`] and project the result into a view.
+//! Whatever an operator changes in the Desired state goes through
+//! [`CoordinatorAppService::change`], which places and persists. All cluster
+//! rules live in `domain.rs`; nothing here decides anything.
 //!
 //! The command line is only a client of this API, so everything it does is
 //! available programmatically from day one. Lock discipline: always take
@@ -22,7 +23,7 @@ use super::keeper::{
     CoordinatorMessage, ExecOutputStream, HeartbeatRequest, HeartbeatResponse, JoinRequest,
     KeeperMessage,
 };
-use crate::domain::{self, DesiredState, LabelChangeError, ObservedState, ServiceStatus};
+use crate::domain::{self, DesiredState, ObservedState, Refusal, ServiceStatus};
 use crate::domain::{DnsEntry, InstanceReport, RoutingPeer, ServiceSpec};
 use crate::infra::network;
 use anyhow::Result;
@@ -98,6 +99,40 @@ struct StreamHub {
 struct MachineStream {
     connection_id: u64,
     tx: tokio::sync::mpsc::UnboundedSender<CoordinatorMessage>,
+}
+
+/// Why an operation did not happen: the cluster refused it, or something broke.
+#[derive(Debug)]
+pub enum AppError {
+    Refused(Refusal),
+    Internal(anyhow::Error),
+}
+
+impl std::fmt::Display for AppError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AppError::Refused(refusal) => write!(f, "{refusal}"),
+            AppError::Internal(e) => write!(f, "{e:#}"),
+        }
+    }
+}
+
+impl std::error::Error for AppError {}
+
+impl From<Refusal> for AppError {
+    fn from(refusal: Refusal) -> Self {
+        AppError::Refused(refusal)
+    }
+}
+
+impl From<anyhow::Error> for AppError {
+    fn from(e: anyhow::Error) -> Self {
+        AppError::Internal(e)
+    }
+}
+
+fn not_found(kind: &str, name: &str) -> Refusal {
+    Refusal::NotFound(format!("{kind} '{name}' does not exist"))
 }
 
 pub struct CoordinatorAppService {
@@ -210,36 +245,46 @@ impl CoordinatorAppService {
     }
 
     /// Create a named Access key; the plaintext is returned once.
-    pub async fn create_access_key(&self, name: String) -> Result<AccessKeyCreated> {
-        let mut desired = self.desired.lock().await;
-        let key = desired
-            .create_access_key(name.clone())
-            .map_err(anyhow::Error::msg)?;
-        self.save(&desired).await?;
+    pub async fn create_access_key(&self, name: String) -> Result<AccessKeyCreated, AppError> {
+        let key = domain::random_secret().map_err(anyhow::Error::msg)?;
+        self.change(|desired| desired.create_access_key(name.clone(), &key))
+            .await?;
         Ok(AccessKeyCreated { name, key })
     }
 
     /// Revoke an Access key immediately.
-    pub async fn revoke_access_key(&self, name: String) -> Result<()> {
-        let mut desired = self.desired.lock().await;
-        if !desired.revoke_access_key(&name) {
-            return Err(anyhow::anyhow!("Access key '{name}' does not exist"));
-        }
-        self.save(&desired).await
+    pub async fn revoke_access_key(&self, name: String) -> Result<(), AppError> {
+        self.change(|desired| {
+            desired
+                .revoke_access_key(&name)
+                .then_some(())
+                .ok_or_else(|| not_found("Access key", &name))
+        })
+        .await
     }
 
     // ---- Orchestration ------------------------------------------------------
-    // Lock, call a domain operation, persist if the Desired state changed.
 
-    /// Place anything left unassigned (e.g. by a previous run) and persist.
-    pub async fn place_unassigned_services(&self) -> Result<()> {
+    /// Carry out one operation on the Desired state, as a whole: refused, or
+    /// impossible to save, it changes nothing. Any change can make a waiting
+    /// Service placeable — a port is freed, a label or a Secret appears — so
+    /// placement always follows.
+    async fn change<T>(
+        &self,
+        operation: impl FnOnce(&mut DesiredState) -> Result<T, Refusal>,
+    ) -> Result<T, AppError> {
         let mut desired = self.desired.lock().await;
-        domain::place_unassigned_services(&mut desired);
-        self.save(&desired).await
+        let live = self.observed.lock().await.live_machines(SystemTime::now());
+        let mut working = desired.clone();
+        let result = operation(&mut working)?;
+        domain::place_unassigned_services(&mut working, &live);
+        self.save(&working).await?;
+        *desired = working;
+        Ok(result)
     }
 
     /// A Keeper joins under its Machine name (domain: `join_machine`). A new
-    /// or relabelled Machine may make waiting Services placeable. The Keeper's
+    /// Machine takes waiting Services from its first heartbeat on. The Keeper's
     /// LAN address is recorded so its later heartbeats count as in-cluster.
     pub async fn join(
         &self,
@@ -247,12 +292,12 @@ impl CoordinatorAppService {
         labels: BTreeMap<String, String>,
         lan_ipv4: Option<String>,
         lan_ipv6: Option<String>,
-    ) -> Result<()> {
-        let mut desired = self.desired.lock().await;
-        desired.join_machine(name.clone(), labels);
-        domain::place_unassigned_services(&mut desired);
-        self.save(&desired).await?;
-        drop(desired);
+    ) -> Result<(), AppError> {
+        self.change(|desired| {
+            desired.join_machine(name.clone(), labels);
+            Ok(())
+        })
+        .await?;
         self.observed
             .lock()
             .await
@@ -263,7 +308,7 @@ impl CoordinatorAppService {
     /// Record what a Machine's Keeper reports and hand back its full assignment,
     /// the cluster-wide DNS mapping (ADR 0001) and the routing facts it needs to
     /// reach other Machines (ADR 0006). Returns `None` if the Machine has not
-    /// joined.
+    /// joined. Services that waited for this Machine to be heard from are placed.
     pub async fn handle_heartbeat(
         &self,
         name: String,
@@ -277,7 +322,12 @@ impl CoordinatorAppService {
         if !desired.merge_detected_labels(&name, labels) {
             return Ok(None);
         }
-        if desired.forget_volume_removals(&name, &deleted_volumes) {
+        let now = SystemTime::now();
+        let mut observed = self.observed.lock().await;
+        observed.record_heartbeat(name.clone(), instances, lan_ipv4, lan_ipv6, now);
+        let forgot = desired.forget_volume_removals(&name, &deleted_volumes);
+        let placed = domain::place_unassigned_services(&mut desired, &observed.live_machines(now));
+        if forgot || placed {
             self.save(&desired).await?;
         }
         let services = desired.services_assigned_to(&name);
@@ -287,9 +337,6 @@ impl CoordinatorAppService {
         let volumes = desired.volume_names_on(&name);
         let removed_volumes = desired.removed_volumes_on(&name);
 
-        let now = SystemTime::now();
-        let mut observed = self.observed.lock().await;
-        observed.record_heartbeat(name.clone(), instances, lan_ipv4, lan_ipv6, now);
         let mut dns_entries = domain::dns_entries(&desired, &observed);
         if let Some(index) = desired
             .machines
@@ -314,6 +361,8 @@ impl CoordinatorAppService {
             peers,
             volumes,
             removed_volumes,
+            unreported_services: domain::unreported_services(&desired, &observed),
+            unreported_subnets: domain::unreported_subnets(&desired, &observed, &name),
         }))
     }
 
@@ -465,6 +514,18 @@ impl CoordinatorAppService {
         }
     }
 
+    /// The Machine a Service is assigned to.
+    async fn machine_of(&self, name: &str) -> Result<String, Refusal> {
+        let desired = self.desired.lock().await;
+        let service = desired
+            .services
+            .get(name)
+            .ok_or_else(|| not_found("service", name))?;
+        service.machine.clone().ok_or_else(|| {
+            Refusal::Conflict(format!("service '{name}' is not assigned to a Machine"))
+        })
+    }
+
     /// Send one command to the assigned Machine's Keeper and wait for its
     /// streamed output events.
     async fn start_exec(
@@ -473,21 +534,11 @@ impl CoordinatorAppService {
         command: Vec<String>,
         tty: bool,
         interactive: bool,
-    ) -> Result<(u64, tokio::sync::mpsc::UnboundedReceiver<ExecEvent>)> {
+    ) -> Result<(u64, tokio::sync::mpsc::UnboundedReceiver<ExecEvent>), AppError> {
         if command.is_empty() {
-            return Err(anyhow::anyhow!("command must not be empty"));
+            return Err(Refusal::Invalid("command must not be empty".to_string()).into());
         }
-        let machine = {
-            let desired = self.desired.lock().await;
-            let service = desired
-                .services
-                .get(name)
-                .ok_or_else(|| anyhow::anyhow!("service '{name}' does not exist"))?;
-            service
-                .machine
-                .clone()
-                .ok_or_else(|| anyhow::anyhow!("service '{name}' is not assigned to a Machine"))?
-        };
+        let machine = self.machine_of(name).await?;
         let (events_tx, events_rx) = tokio::sync::mpsc::unbounded_channel();
         let id = {
             let mut exec = self.exec.lock().await;
@@ -513,7 +564,8 @@ impl CoordinatorAppService {
             self.exec.lock().await.pending.remove(&id);
             return Err(anyhow::anyhow!(
                 "Machine '{machine}' for service '{name}' has no active stream: {e:#}"
-            ));
+            )
+            .into());
         }
         Ok((id, events_rx))
     }
@@ -563,18 +615,8 @@ impl CoordinatorAppService {
         name: String,
         previous: bool,
         tail: Option<usize>,
-    ) -> Result<String> {
-        let machine = {
-            let desired = self.desired.lock().await;
-            let service = desired
-                .services
-                .get(&name)
-                .ok_or_else(|| anyhow::anyhow!("service '{name}' does not exist"))?;
-            service
-                .machine
-                .clone()
-                .ok_or_else(|| anyhow::anyhow!("service '{name}' is not assigned to a Machine"))?
-        };
+    ) -> Result<String, AppError> {
+        let machine = self.machine_of(&name).await?;
         let (tx, rx) = tokio::sync::oneshot::channel();
         let id = {
             let mut queue = self.logs.lock().await;
@@ -598,19 +640,26 @@ impl CoordinatorAppService {
             self.logs.lock().await.pending.remove(&id);
             return Err(anyhow::anyhow!(
                 "Machine '{machine}' for service '{name}' has no active stream: {e:#}"
-            ));
+            )
+            .into());
         }
         let logs = match rx.await {
             Ok(Ok(logs)) => logs,
-            Ok(Err(message)) => return Err(anyhow::anyhow!(message)),
-            Err(_) => anyhow::bail!("Keeper stream closed before logs arrived"),
+            Ok(Err(message)) => return Err(anyhow::anyhow!(message).into()),
+            Err(_) => {
+                return Err(anyhow::anyhow!("Keeper stream closed before logs arrived").into());
+            }
         };
         Ok(tail_lines(&logs, tail))
     }
 
     /// Run a one-shot command for the Instance of Service `name` and wait for
     /// its Keeper to report the outcome over the bidirectional stream.
-    pub async fn exec_service(&self, name: String, command: Vec<String>) -> Result<ExecResult> {
+    pub async fn exec_service(
+        &self,
+        name: String,
+        command: Vec<String>,
+    ) -> Result<ExecResult, AppError> {
         let (_id, mut events) = self.start_exec(&name, command, false, false).await?;
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
@@ -637,84 +686,83 @@ impl CoordinatorAppService {
                 }
             }
         }
-        Err(anyhow::anyhow!("Keeper stream closed before exec finished"))
+        Err(anyhow::anyhow!("Keeper stream closed before exec finished").into())
     }
 
     /// Add or remove operator-set labels on a Machine (domain:
-    /// `apply_label_changes`). A new label may make waiting Services placeable.
+    /// `apply_label_changes`).
     pub async fn update_labels(
         &self,
         name: String,
         add: BTreeMap<String, String>,
         remove: Vec<String>,
-    ) -> Result<(), LabelChangeError> {
-        let mut desired = self.desired.lock().await;
-        match desired.apply_label_changes(&name, add, remove) {
-            Ok(false) => return Err(LabelChangeError::NotJoined),
-            Ok(true) => {}
-            Err(e) => return Err(e),
-        }
-        domain::place_unassigned_services(&mut desired);
-        self.save(&desired)
-            .await
-            .map_err(LabelChangeError::SaveFailed)?;
-        Ok(())
+    ) -> Result<(), AppError> {
+        self.change(|desired| {
+            if desired.apply_label_changes(&name, add, remove)? {
+                Ok(())
+            } else {
+                Err(Refusal::NotFound(format!(
+                    "Machine '{name}' has not joined"
+                )))
+            }
+        })
+        .await
     }
 
-    /// Declare a Service (domain: `create_service` + placement). A duplicate
-    /// name is rejected (story 19).
-    pub async fn create_service(&self, spec: ServiceSpec) -> Result<ServiceView> {
-        let mut desired = self.desired.lock().await;
+    /// Declare a Service (domain: `create_service`). A duplicate name is
+    /// rejected (story 19).
+    pub async fn create_service(&self, spec: ServiceSpec) -> Result<ServiceView, AppError> {
         let name = spec.name.clone();
-        desired.create_service(spec).map_err(anyhow::Error::msg)?;
-        domain::place_unassigned_services(&mut desired);
-        self.save(&desired).await?;
-        let observed = self.observed.lock().await;
-        Ok(self.service_view(&name, &desired, &observed))
+        self.change(|desired| desired.create_service(spec)).await?;
+        self.get_service(name).await
     }
 
-    /// Replace a Service's declaration (domain: `update_service` + placement).
-    /// Its Instance is replaced with a brief interruption (story 20).
-    pub async fn update_service(&self, name: String, spec: ServiceSpec) -> Result<ServiceView> {
-        let mut desired = self.desired.lock().await;
-        if !desired
-            .update_service(&name, spec)
-            .map_err(anyhow::Error::msg)?
-        {
-            return Err(anyhow::anyhow!("service '{name}' does not exist"));
-        }
-        domain::place_unassigned_services(&mut desired);
-        self.save(&desired).await?;
-        let observed = self.observed.lock().await;
-        Ok(self.service_view(&name, &desired, &observed))
+    /// Replace a Service's declaration (domain: `update_service`). Its Instance
+    /// is replaced with a brief interruption (story 20).
+    pub async fn update_service(
+        &self,
+        name: String,
+        spec: ServiceSpec,
+    ) -> Result<ServiceView, AppError> {
+        self.change(|desired| {
+            desired
+                .update_service(&name, spec)?
+                .then_some(())
+                .ok_or_else(|| not_found("service", &name))
+        })
+        .await?;
+        self.get_service(name).await
     }
 
     /// Remove a Service (domain: `delete_service`). Its Instance is removed by
     /// its Keeper at the next heartbeat. Its Volumes are untouched.
-    pub async fn delete_service(&self, name: String) -> Result<()> {
-        let mut desired = self.desired.lock().await;
-        if !desired.delete_service(&name) {
-            return Err(anyhow::anyhow!("service '{name}' does not exist"));
-        }
-        self.save(&desired).await
+    pub async fn delete_service(&self, name: String) -> Result<(), AppError> {
+        self.change(|desired| {
+            desired
+                .delete_service(&name)
+                .then_some(())
+                .ok_or_else(|| not_found("service", &name))
+        })
+        .await
     }
 
     /// Declare a Volume on a Machine (domain: `create_volume`).
-    pub async fn create_volume(&self, name: String, machine: String) -> Result<VolumeView> {
-        let mut desired = self.desired.lock().await;
-        desired
-            .create_volume(name.clone(), machine)
-            .map_err(anyhow::Error::msg)?;
-        self.save(&desired).await?;
-        Ok(self.volume_view(&name, &desired))
+    pub async fn create_volume(
+        &self,
+        name: String,
+        machine: String,
+    ) -> Result<VolumeView, AppError> {
+        self.change(|desired| {
+            desired.create_volume(name.clone(), machine)?;
+            Ok(volume_view(&name, desired))
+        })
+        .await
     }
 
     /// Remove a Volume (domain: `delete_volume`). Its Keeper deletes the data
     /// at the next heartbeat.
-    pub async fn delete_volume(&self, name: String) -> Result<()> {
-        let mut desired = self.desired.lock().await;
-        desired.delete_volume(&name).map_err(anyhow::Error::msg)?;
-        self.save(&desired).await
+    pub async fn delete_volume(&self, name: String) -> Result<(), AppError> {
+        self.change(|desired| desired.delete_volume(&name)).await
     }
 
     /// Submit a declaration file (PRD 0007). A dry run applies it to a copy and
@@ -723,28 +771,22 @@ impl CoordinatorAppService {
         &self,
         declarations: Vec<Declaration>,
         dry_run: bool,
-    ) -> Result<DeclarationDiff> {
-        let mut desired = self.desired.lock().await;
+    ) -> Result<DeclarationDiff, AppError> {
         if dry_run {
-            let mut preview = desired.clone();
-            return preview
-                .apply_declarations(declarations)
-                .map_err(anyhow::Error::msg);
+            let mut preview = self.desired.lock().await.clone();
+            return Ok(preview.apply_declarations(declarations)?);
         }
-        let diff = desired
-            .apply_declarations(declarations)
-            .map_err(anyhow::Error::msg)?;
-        self.save(&desired).await?;
-        Ok(diff)
+        self.change(|desired| desired.apply_declarations(declarations))
+            .await
     }
 
     /// Remove what a declaration file names (PRD 0007).
-    pub async fn delete_declarations(&self, declarations: Vec<Declaration>) -> Result<()> {
-        let mut desired = self.desired.lock().await;
-        desired
-            .delete_declarations(declarations)
-            .map_err(anyhow::Error::msg)?;
-        self.save(&desired).await
+    pub async fn delete_declarations(
+        &self,
+        declarations: Vec<Declaration>,
+    ) -> Result<(), AppError> {
+        self.change(|desired| desired.delete_declarations(declarations))
+            .await
     }
 
     /// The whole Desired state as a declaration file, safe to commit: Secret
@@ -761,7 +803,7 @@ impl CoordinatorAppService {
         desired
             .volumes
             .keys()
-            .map(|name| self.volume_view(name, &desired))
+            .map(|name| volume_view(name, &desired))
             .collect()
     }
 
@@ -771,51 +813,50 @@ impl CoordinatorAppService {
         desired
             .secrets
             .keys()
-            .map(|name| self.secret_view(name, &desired))
+            .map(|name| secret_view(name, &desired))
             .collect()
     }
 
     /// One Secret's metadata, never its value.
-    pub async fn get_secret(&self, name: String) -> Result<SecretView> {
+    pub async fn get_secret(&self, name: String) -> Result<SecretView, AppError> {
         let desired = self.desired.lock().await;
         if !desired.secrets.contains_key(&name) {
-            return Err(anyhow::anyhow!("secret '{name}' does not exist"));
+            return Err(not_found("secret", &name).into());
         }
-        Ok(self.secret_view(&name, &desired))
+        Ok(secret_view(&name, &desired))
     }
 
-    /// Create a Secret. A duplicate name is rejected; creating a missing Secret
-    /// may make waiting Services placeable.
-    pub async fn create_secret(&self, name: String, value: String) -> Result<SecretView> {
-        let mut desired = self.desired.lock().await;
-        desired
-            .create_secret(name.clone(), value)
-            .map_err(anyhow::Error::msg)?;
-        domain::place_unassigned_services(&mut desired);
-        self.save(&desired).await?;
-        Ok(self.secret_view(&name, &desired))
+    /// Create a Secret. A duplicate name is rejected.
+    pub async fn create_secret(&self, name: String, value: String) -> Result<SecretView, AppError> {
+        self.change(|desired| {
+            desired.create_secret(name.clone(), value)?;
+            Ok(secret_view(&name, desired))
+        })
+        .await
     }
 
     /// Replace a Secret's value. Referencing Services are restarted by their
     /// Keepers because their resolved spec changes on the next heartbeat.
-    pub async fn update_secret(&self, name: String, value: String) -> Result<SecretView> {
-        let mut desired = self.desired.lock().await;
-        if !desired.update_secret(&name, value) {
-            return Err(anyhow::anyhow!("secret '{name}' does not exist"));
-        }
-        self.save(&desired).await?;
-        Ok(self.secret_view(&name, &desired))
+    pub async fn update_secret(&self, name: String, value: String) -> Result<SecretView, AppError> {
+        self.change(|desired| {
+            if !desired.update_secret(&name, value) {
+                return Err(not_found("secret", &name));
+            }
+            Ok(secret_view(&name, desired))
+        })
+        .await
     }
 
     /// Remove a Secret. Services that referenced it wait until it is created
     /// again.
-    pub async fn delete_secret(&self, name: String) -> Result<()> {
-        let mut desired = self.desired.lock().await;
-        if !desired.delete_secret(&name) {
-            return Err(anyhow::anyhow!("secret '{name}' does not exist"));
-        }
-        domain::place_unassigned_services(&mut desired);
-        self.save(&desired).await
+    pub async fn delete_secret(&self, name: String) -> Result<(), AppError> {
+        self.change(|desired| {
+            desired
+                .delete_secret(&name)
+                .then_some(())
+                .ok_or_else(|| not_found("secret", &name))
+        })
+        .await
     }
 
     /// Everything `service ls` shows.
@@ -830,10 +871,10 @@ impl CoordinatorAppService {
     }
 
     /// One Service as `service ls` shows it.
-    pub async fn get_service(&self, name: String) -> Result<ServiceView> {
+    pub async fn get_service(&self, name: String) -> Result<ServiceView, AppError> {
         let desired = self.desired.lock().await;
         if !desired.services.contains_key(&name) {
-            return Err(anyhow::anyhow!("service '{name}' does not exist"));
+            return Err(not_found("service", &name).into());
         }
         let observed = self.observed.lock().await;
         Ok(self.service_view(&name, &desired, &observed))
@@ -876,8 +917,9 @@ impl CoordinatorAppService {
         observed: &ObservedState,
     ) -> ServiceView {
         let spec = &desired.services[name].spec;
-        let state = match domain::service_status(desired, observed, name) {
+        let state = match domain::service_status(desired, observed, name, SystemTime::now()) {
             Some(ServiceStatus::Waiting { reason }) => ServiceStateView::Waiting { reason },
+            Some(ServiceStatus::Unknown) => ServiceStateView::Unknown,
             Some(ServiceStatus::Starting) => ServiceStateView::Starting,
             Some(ServiceStatus::Pulling) => ServiceStateView::Pulling,
             Some(ServiceStatus::Running) => ServiceStateView::Running,
@@ -906,23 +948,23 @@ impl CoordinatorAppService {
             last_exit_reason: domain::last_exit_reason(desired, observed, name),
         }
     }
+}
 
-    /// Project one Volume into what `volume ls` shows.
-    fn volume_view(&self, name: &str, desired: &DesiredState) -> VolumeView {
-        VolumeView {
-            name: name.to_string(),
-            machine: desired.volumes[name].machine.clone(),
-            users: desired.volume_users(name),
-        }
+/// Project one Volume into what `volume ls` shows.
+fn volume_view(name: &str, desired: &DesiredState) -> VolumeView {
+    VolumeView {
+        name: name.to_string(),
+        machine: desired.volumes[name].machine.clone(),
+        users: desired.volume_users(name),
     }
+}
 
-    /// Project one Secret into what `secret ls` shows: its name and users, never
-    /// its value.
-    fn secret_view(&self, name: &str, desired: &DesiredState) -> SecretView {
-        SecretView {
-            name: name.to_string(),
-            users: desired.secret_users(name),
-        }
+/// Project one Secret into what `secret ls` shows: its name and users, never its
+/// value.
+fn secret_view(name: &str, desired: &DesiredState) -> SecretView {
+    SecretView {
+        name: name.to_string(),
+        users: desired.secret_users(name),
     }
 }
 
@@ -941,6 +983,10 @@ pub struct HeartbeatReply {
     pub volumes: Vec<String>,
     /// The Volumes removed from this Machine whose data is still to be deleted.
     pub removed_volumes: Vec<String>,
+    /// What this reply leaves out only because this Coordinator has not heard of
+    /// it yet: Services missing from `dns_entries`, subnets missing from `peers`.
+    pub unreported_services: Vec<String>,
+    pub unreported_subnets: Vec<u8>,
 }
 
 // ---- HTTP layer -------------------------------------------------------------
@@ -1036,6 +1082,18 @@ impl From<anyhow::Error> for ApiError {
     }
 }
 
+impl From<AppError> for ApiError {
+    fn from(e: AppError) -> Self {
+        let status = match &e {
+            AppError::Refused(Refusal::Invalid(_)) => StatusCode::BAD_REQUEST,
+            AppError::Refused(Refusal::NotFound(_)) => StatusCode::NOT_FOUND,
+            AppError::Refused(Refusal::Conflict(_)) => StatusCode::CONFLICT,
+            AppError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        ApiError::new(status, e.to_string())
+    }
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         (
@@ -1089,6 +1147,8 @@ async fn handle_heartbeat(
         peers: reply.peers,
         volumes: reply.volumes,
         removed_volumes: reply.removed_volumes,
+        unreported_services: reply.unreported_services,
+        unreported_subnets: reply.unreported_subnets,
     }))
 }
 
@@ -1157,28 +1217,15 @@ fn ndjson_response<T: serde::Serialize + Send + 'static>(
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
-/// Add or remove operator-set labels. `os` and `arch` are detected from the
-/// Docker daemon and cannot be set by hand.
+/// Add or remove operator-set labels. `os` and `arch` are detected by the Keeper
+/// and cannot be set by hand.
 async fn update_labels(
     State(c): State<CoordinatorAppServiceRef>,
     Path(name): Path<String>,
     Json(req): Json<LabelsRequest>,
-) -> Result<impl IntoResponse, ApiError> {
-    match c.update_labels(name.clone(), req.add, req.remove).await {
-        Ok(()) => Ok(StatusCode::OK),
-        Err(LabelChangeError::NotJoined) => Err(ApiError::not_found(format!(
-            "Machine '{name}' has not joined"
-        ))),
-        Err(LabelChangeError::SaveFailed(e)) => Err(ApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("{e:#}"),
-        )),
-        Err(LabelChangeError::DetectedKeys(keys)) => Err(ApiError::bad_request(format!(
-            "{:?} {} detected from the Docker daemon and cannot be set by hand",
-            keys.join("', '"),
-            if keys.len() == 1 { "is" } else { "are" },
-        ))),
-    }
+) -> Result<StatusCode, ApiError> {
+    c.update_labels(name, req.add, req.remove).await?;
+    Ok(StatusCode::OK)
 }
 
 async fn list_services(State(c): State<CoordinatorAppServiceRef>) -> Json<Vec<ServiceView>> {
@@ -1189,13 +1236,7 @@ async fn get_service(
     State(c): State<CoordinatorAppServiceRef>,
     Path(name): Path<String>,
 ) -> Result<Json<ServiceView>, ApiError> {
-    match c.get_service(name.clone()).await {
-        Ok(view) => Ok(Json(view)),
-        Err(e) if e.to_string().contains("does not exist") => Err(ApiError::not_found(format!(
-            "Service '{name}' does not exist"
-        ))),
-        Err(e) => Err(e.into()),
-    }
+    Ok(Json(c.get_service(name).await?))
 }
 
 /// Create a Service. A duplicate name is rejected (story 19); updating an
@@ -1204,13 +1245,7 @@ async fn create_service(
     State(c): State<CoordinatorAppServiceRef>,
     Json(spec): Json<ServiceSpec>,
 ) -> Result<impl IntoResponse, ApiError> {
-    match c.create_service(spec).await {
-        Ok(view) => Ok((StatusCode::CREATED, Json(view))),
-        Err(e) if e.to_string().contains("already exists") => {
-            Err(ApiError::new(StatusCode::CONFLICT, format!("{e:#}")))
-        }
-        Err(e) => Err(e.into()),
-    }
+    Ok((StatusCode::CREATED, Json(c.create_service(spec).await?)))
 }
 
 /// Replace a Service's declaration. Its Instance is replaced with a brief
@@ -1253,25 +1288,14 @@ async fn get_service_logs(
     Path(name): Path<String>,
     Query(query): Query<LogsQuery>,
 ) -> Result<Response, ApiError> {
-    match c
-        .logs_service(name.clone(), query.previous, query.tail)
-        .await
-    {
-        Ok(logs) => Ok(Response::builder()
-            .header(
-                axum::http::header::CONTENT_TYPE,
-                "text/plain; charset=utf-8",
-            )
-            .body(axum::body::Body::from(logs))
-            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?),
-        Err(e) if e.to_string().contains("does not exist") => Err(ApiError::not_found(format!(
-            "Service '{name}' does not exist"
-        ))),
-        Err(e) if e.to_string().contains("not assigned") => {
-            Err(ApiError::new(StatusCode::CONFLICT, format!("{e:#}")))
-        }
-        Err(e) => Err(e.into()),
-    }
+    let logs = c.logs_service(name, query.previous, query.tail).await?;
+    Response::builder()
+        .header(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; charset=utf-8",
+        )
+        .body(axum::body::Body::from(logs))
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
 fn tail_lines(text: &str, tail: Option<usize>) -> String {
@@ -1293,19 +1317,7 @@ async fn exec_service(
     Path(name): Path<String>,
     Json(req): Json<ExecRequest>,
 ) -> Result<Json<ExecResult>, ApiError> {
-    if req.command.is_empty() {
-        return Err(ApiError::bad_request("command must not be empty"));
-    }
-    match c.exec_service(name.clone(), req.command).await {
-        Ok(result) => Ok(Json(result)),
-        Err(e) if e.to_string().contains("does not exist") => Err(ApiError::not_found(format!(
-            "Service '{name}' does not exist"
-        ))),
-        Err(e) if e.to_string().contains("not assigned") => {
-            Err(ApiError::new(StatusCode::CONFLICT, format!("{e:#}")))
-        }
-        Err(e) => Err(e.into()),
-    }
+    Ok(Json(c.exec_service(name, req.command).await?))
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -1446,16 +1458,8 @@ async fn create_volume(
     if req.name.trim().is_empty() || req.machine.trim().is_empty() {
         return Err(ApiError::bad_request("a Volume needs a name and a Machine"));
     }
-    match c.create_volume(req.name, req.machine).await {
-        Ok(view) => Ok((StatusCode::CREATED, Json(view))),
-        Err(e) if e.to_string().contains("already exists") => {
-            Err(ApiError::new(StatusCode::CONFLICT, format!("{e:#}")))
-        }
-        Err(e) if e.to_string().contains("invalid volume name") => {
-            Err(ApiError::bad_request(format!("{e:#}")))
-        }
-        Err(e) => Err(e.into()),
-    }
+    let view = c.create_volume(req.name, req.machine).await?;
+    Ok((StatusCode::CREATED, Json(view)))
 }
 
 /// Remove a Volume (story 43). A Volume still mounted by a Service is refused:
@@ -1464,16 +1468,8 @@ async fn delete_volume(
     State(c): State<CoordinatorAppServiceRef>,
     Path(name): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    match c.delete_volume(name.clone()).await {
-        Ok(()) => Ok(StatusCode::NO_CONTENT),
-        Err(e) if e.to_string().contains("does not exist") => Err(ApiError::not_found(format!(
-            "Volume '{name}' does not exist"
-        ))),
-        Err(e) if e.to_string().contains("is used by") => {
-            Err(ApiError::new(StatusCode::CONFLICT, format!("{e:#}")))
-        }
-        Err(e) => Err(e.into()),
-    }
+    c.delete_volume(name).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn list_secrets(State(c): State<CoordinatorAppServiceRef>) -> Json<Vec<SecretView>> {
@@ -1484,13 +1480,7 @@ async fn get_secret(
     State(c): State<CoordinatorAppServiceRef>,
     Path(name): Path<String>,
 ) -> Result<Json<SecretView>, ApiError> {
-    match c.get_secret(name.clone()).await {
-        Ok(view) => Ok(Json(view)),
-        Err(e) if e.to_string().contains("does not exist") => Err(ApiError::not_found(format!(
-            "Secret '{name}' does not exist"
-        ))),
-        Err(e) => Err(e.into()),
-    }
+    Ok(Json(c.get_secret(name).await?))
 }
 
 async fn create_secret(
@@ -1500,16 +1490,8 @@ async fn create_secret(
     if req.name.trim().is_empty() {
         return Err(ApiError::bad_request("secret name must not be empty"));
     }
-    match c.create_secret(req.name, req.value).await {
-        Ok(view) => Ok((StatusCode::CREATED, Json(view))),
-        Err(e) if e.to_string().contains("already exists") => {
-            Err(ApiError::new(StatusCode::CONFLICT, format!("{e:#}")))
-        }
-        Err(e) if e.to_string().contains("invalid secret name") => {
-            Err(ApiError::bad_request(format!("{e:#}")))
-        }
-        Err(e) => Err(e.into()),
-    }
+    let view = c.create_secret(req.name, req.value).await?;
+    Ok((StatusCode::CREATED, Json(view)))
 }
 
 async fn update_secret(
@@ -1522,26 +1504,15 @@ async fn update_secret(
             "name in the body does not match the path",
         ));
     }
-    match c.update_secret(name.clone(), req.value).await {
-        Ok(view) => Ok(Json(view)),
-        Err(e) if e.to_string().contains("does not exist") => Err(ApiError::not_found(format!(
-            "Secret '{name}' does not exist"
-        ))),
-        Err(e) => Err(e.into()),
-    }
+    Ok(Json(c.update_secret(name, req.value).await?))
 }
 
 async fn delete_secret(
     State(c): State<CoordinatorAppServiceRef>,
     Path(name): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    match c.delete_secret(name.clone()).await {
-        Ok(()) => Ok(StatusCode::NO_CONTENT),
-        Err(e) if e.to_string().contains("does not exist") => Err(ApiError::not_found(format!(
-            "Secret '{name}' does not exist"
-        ))),
-        Err(e) => Err(e.into()),
-    }
+    c.delete_secret(name).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -1558,11 +1529,9 @@ async fn apply_declarations(
     body: Bytes,
 ) -> Result<Json<DeclarationDiff>, ApiError> {
     let declarations = parse_declarations(&body).map_err(ApiError::bad_request)?;
-    let diff = c
-        .apply_declarations(declarations, query.dry_run)
-        .await
-        .map_err(declaration_error)?;
-    Ok(Json(diff))
+    Ok(Json(
+        c.apply_declarations(declarations, query.dry_run).await?,
+    ))
 }
 
 /// Remove what a declaration file names.
@@ -1571,9 +1540,7 @@ async fn delete_declarations(
     body: Bytes,
 ) -> Result<StatusCode, ApiError> {
     let declarations = parse_declarations(&body).map_err(ApiError::bad_request)?;
-    c.delete_declarations(declarations)
-        .await
-        .map_err(declaration_error)?;
+    c.delete_declarations(declarations).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1589,20 +1556,6 @@ async fn export_desired_state(State(c): State<CoordinatorAppServiceRef>) -> Resp
     }
 }
 
-/// A rejected declaration file is the operator's mistake (`400`), except for
-/// the conflicts the cluster already knows about (`409`).
-fn declaration_error(e: anyhow::Error) -> ApiError {
-    let message = format!("{e:#}");
-    if message.contains("is used by")
-        || message.contains("already a Machine port")
-        || message.contains("its data does not move")
-    {
-        ApiError::new(StatusCode::CONFLICT, message)
-    } else {
-        ApiError::bad_request(message)
-    }
-}
-
 async fn list_keys(State(c): State<CoordinatorAppServiceRef>) -> Json<Vec<AccessKeyView>> {
     Json(c.list_access_keys().await)
 }
@@ -1614,31 +1567,144 @@ async fn create_key(
     if req.name.trim().is_empty() {
         return Err(ApiError::bad_request("Access key name must not be empty"));
     }
-    match c.create_access_key(req.name).await {
-        Ok(created) => Ok((StatusCode::CREATED, Json(created))),
-        Err(e) if e.to_string().contains("already exists") => {
-            Err(ApiError::new(StatusCode::CONFLICT, format!("{e:#}")))
-        }
-        Err(e) => Err(e.into()),
-    }
+    Ok((
+        StatusCode::CREATED,
+        Json(c.create_access_key(req.name).await?),
+    ))
 }
 
 async fn revoke_key(
     State(c): State<CoordinatorAppServiceRef>,
     Path(name): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    match c.revoke_access_key(name.clone()).await {
-        Ok(()) => Ok(StatusCode::NO_CONTENT),
-        Err(e) if e.to_string().contains("does not exist") => Err(ApiError::not_found(format!(
-            "Access key '{name}' does not exist"
-        ))),
-        Err(e) => Err(e.into()),
-    }
+    c.revoke_access_key(name).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Machine that has joined and sent a heartbeat, so it takes Services.
+    async fn join_live(app: &CoordinatorAppService, machine: &str) {
+        app.join(machine.to_string(), BTreeMap::new(), None, None)
+            .await
+            .unwrap();
+        let reply = app
+            .handle_heartbeat(machine.into(), BTreeMap::new(), vec![], None, None, vec![])
+            .await;
+        assert!(reply.unwrap().is_some());
+    }
+
+    /// A running HTTP server for `app` and an authenticated client of it.
+    async fn serve(app: &CoordinatorAppServiceRef) -> roddare_sdk::Client {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let make = router(app.clone()).into_make_service_with_connect_info::<SocketAddr>();
+        tokio::spawn(async move { axum::serve(listener, make).await });
+        roddare_sdk::Client::at(&format!("http://{addr}"))
+            .access_key(app.issue_local_keeper_key().unwrap())
+    }
+
+    fn service(name: &str, port: Option<u16>) -> ServiceSpec {
+        let ports = port.map_or(String::new(), |p| format!(r#","ports":[{{"port":{p}}}]"#));
+        serde_json::from_str(&format!(r#"{{"name":"{name}","image":"nginx"{ports}}}"#)).unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_status_code_says_whose_mistake_it_is() {
+        let path = std::env::temp_dir().join(format!(
+            "roddare-coord-status-test-{}.json",
+            std::process::id()
+        ));
+        let app = Arc::new(CoordinatorAppService::new(
+            path.clone(),
+            DesiredState::default(),
+            "m1".to_string(),
+        ));
+        join_live(&app, "m1").await;
+        let client = serve(&app).await;
+        fn status<T: std::fmt::Debug>(result: Result<T, roddare_sdk::Error>) -> u16 {
+            match result.unwrap_err() {
+                roddare_sdk::Error::Api { status, .. } => status,
+                e => panic!("{e}"),
+            }
+        }
+
+        // An invalid name that contains the wording of another error.
+        let invalid = service("does not exist", None);
+        assert_eq!(status(client.service_create(&invalid).await), 400);
+        let web = service("web", None);
+        assert_eq!(status(client.service_update("web", &web).await), 404);
+        assert_eq!(status(client.service_delete("web").await), 404);
+        assert_eq!(status(client.service_get("web").await), 404);
+        client.service_create(&web).await.unwrap();
+        assert_eq!(status(client.service_create(&web).await), 409);
+
+        let mut holder = service("holder", Some(80));
+        holder.on = Some("m1".to_string());
+        client.service_create(&holder).await.unwrap();
+        let mut conflicting = service("web", Some(80));
+        conflicting.on = Some("m1".to_string());
+        assert_eq!(
+            status(client.service_update("web", &conflicting).await),
+            409
+        );
+        assert_eq!(status(client.volume_delete("nope").await), 404);
+        assert_eq!(status(client.secret_get("nope").await), 404);
+        assert_eq!(status(client.key_revoke("nope").await), 404);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_freed_machine_port_goes_to_the_service_waiting_for_it() {
+        let path = std::env::temp_dir().join(format!(
+            "roddare-coord-freed-port-test-{}.json",
+            std::process::id()
+        ));
+        let app =
+            CoordinatorAppService::new(path.clone(), DesiredState::default(), "m1".to_string());
+        join_live(&app, "m1").await;
+        app.create_service(service("first", Some(80)))
+            .await
+            .unwrap();
+        let second = app.create_service(service("second", Some(80))).await;
+        assert_eq!(second.unwrap().machine, None);
+        app.delete_service("first".to_string()).await.unwrap();
+        let second = app.get_service("second".to_string()).await.unwrap();
+        assert_eq!(second.machine.as_deref(), Some("m1"));
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_change_that_cannot_be_saved_did_not_happen() {
+        let path = std::env::temp_dir().join("roddare-no-such-directory/state.json");
+        let app = CoordinatorAppService::new(path, DesiredState::default(), "m1".to_string());
+        assert!(app.create_service(service("web", None)).await.is_err());
+        assert!(app.list_services().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_service_waits_until_its_machine_is_heard_from() {
+        let path = std::env::temp_dir().join(format!(
+            "roddare-coord-first-heartbeat-test-{}.json",
+            std::process::id()
+        ));
+        let app =
+            CoordinatorAppService::new(path.clone(), DesiredState::default(), "m1".to_string());
+        app.join("m1".to_string(), BTreeMap::new(), None, None)
+            .await
+            .unwrap();
+        let view = app.create_service(service("web", None)).await.unwrap();
+        assert_eq!(view.machine, None);
+        let reply = app
+            .handle_heartbeat("m1".into(), BTreeMap::new(), vec![], None, None, vec![])
+            .await;
+        assert_eq!(reply.unwrap().unwrap().services[0].name, "web");
+        let saved = crate::domain::load(&path).await.unwrap();
+        assert_eq!(saved.services["web"].machine.as_deref(), Some("m1"));
+        std::fs::remove_file(&path).unwrap();
+    }
 
     #[tokio::test]
     async fn in_cluster_sources_include_subnets_and_joined_lan_addresses() {
@@ -1754,9 +1820,7 @@ mod tests {
         ));
         let desired = DesiredState::default();
         let app = Arc::new(CoordinatorAppService::new(path, desired, "m1".to_string()));
-        app.join("m1".to_string(), BTreeMap::new(), None, None)
-            .await
-            .unwrap();
+        join_live(&app, "m1").await;
         let spec = ServiceSpec {
             name: "web".to_string(),
             image: "nginx:alpine".to_string(),
@@ -1830,9 +1894,7 @@ mod tests {
             DesiredState::default(),
             "m1".to_string(),
         ));
-        app.join("m1".to_string(), BTreeMap::new(), None, None)
-            .await
-            .unwrap();
+        join_live(&app, "m1").await;
         let spec = ServiceSpec {
             name: "web".to_string(),
             image: "nginx:alpine".to_string(),
@@ -1895,9 +1957,7 @@ mod tests {
             DesiredState::default(),
             "m1".to_string(),
         ));
-        app.join("m1".to_string(), BTreeMap::new(), None, None)
-            .await
-            .unwrap();
+        join_live(&app, "m1").await;
         let spec = ServiceSpec {
             name: "web".to_string(),
             image: "nginx:alpine".to_string(),

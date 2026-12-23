@@ -8,7 +8,7 @@ mod tcp;
 mod udp;
 
 use crate::acme::Http01Challenges;
-use crate::certs::{CertMap, SniResolver};
+use crate::certs::{CertMap, SniResolver, lookup_cert};
 use crate::config::{self, Ports, ResolvedConfig};
 use anyhow::{Context, Result};
 use bytes::Bytes;
@@ -74,10 +74,13 @@ impl GatewayState {
         self.certs.read().unwrap().clone()
     }
 
+    /// The certificate a client asking for `host` is served, a wildcard's
+    /// included.
     pub fn cert_for(&self, host: &str) -> Option<Arc<CertifiedKey>> {
-        self.certs.read().unwrap().get(host).cloned()
+        lookup_cert(&self.certs.read().unwrap(), host)
     }
 
+    /// Whether there is a certificate for exactly this route host.
     pub fn has_cert(&self, host: &str) -> bool {
         self.certs.read().unwrap().contains_key(host)
     }

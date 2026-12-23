@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.request
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
@@ -279,6 +280,25 @@ def instance_ipv4(service: str) -> str:
         if entry:
             return entry["ipv4"]
     return ""
+
+
+def lan_ipv4(machine: str) -> str:
+    """The LAN address one Machine reported."""
+    for view in json.loads(roddare("machine", "ls", "--json").stdout):
+        if view["name"] == machine:
+            return view["lan_ipv4"]
+    fail(f"no Machine named {machine}")
+
+
+def fetch(url: str) -> bytes:
+    with urllib.request.urlopen(url, timeout=2) as reply:
+        return reply.read()
+
+
+def resolve_in(service: str, name: str) -> str:
+    """What `name` resolves to inside a Service's Instance, or ""."""
+    out = runc("exec", service, "getent", "ahostsv4", name, check=False).stdout.split()
+    return out[0] if out else ""
 
 
 def volume_dir(machine: str, name: str) -> Path:

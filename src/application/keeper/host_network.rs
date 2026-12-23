@@ -36,16 +36,7 @@ impl Keeper {
             return Ok(());
         }
 
-        // Two Keepers on one host report the same LAN address. Their subnets
-        // share this host's bridge and nft table, so each keeps the other's
-        // gateway and firewall rules rather than fighting over them; no peer
-        // route is needed because both subnets are directly attached.
-        let local_subnets: Vec<u8> = network
-            .peers
-            .iter()
-            .filter(|peer| Some(&peer.lan_ipv4) == self.lan_ipv4.as_ref())
-            .map(|peer| peer.subnet_index)
-            .collect();
+        let local_subnets = self.local_subnets(&network);
 
         let mut errors: Vec<String> = Vec::new();
         if let Err(e) = network::ensure_bridge_with_local_subnets(
@@ -115,6 +106,19 @@ impl Keeper {
         );
         *applied = Some(network);
         Ok(())
+    }
+
+    /// The subnets of other Keepers on this host, which report the same LAN
+    /// address. Their subnets share this host's bridge and nft table, so each
+    /// keeps the other's gateway and firewall rules rather than fighting over
+    /// them; no peer route is needed because both subnets are directly attached.
+    pub(super) fn local_subnets(&self, network: &MachineNetwork) -> Vec<u8> {
+        network
+            .peers
+            .iter()
+            .filter(|peer| Some(&peer.lan_ipv4) == self.lan_ipv4.as_ref())
+            .map(|peer| peer.subnet_index)
+            .collect()
     }
 
     /// This Machine's subnet index, as the Coordinator assigned it. `Err` until

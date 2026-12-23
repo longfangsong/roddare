@@ -2,7 +2,7 @@
 //! assignment and reality, then execute those decisions — and keep a running
 //! Instance alive through the restart policy in [`crate::domain::restart`].
 
-use super::{SharedKeeperState, VolumeAssignment};
+use super::{PortForwarding, SharedKeeperState, VolumeAssignment};
 use crate::domain::reconcile::{self, Decision};
 use crate::domain::restart::{RestartAction, RestartTracker};
 use crate::domain::{InstancePhase, InstanceReport, ServiceSpec};
@@ -30,15 +30,29 @@ impl Keeper {
         &self,
         shared: &SharedKeeperState,
         trackers: &mut HashMap<String, RestartTracker>,
-        applied_ports: &mut Option<BTreeMap<String, network::PortForward>>,
+        applied_ports: &mut Option<PortForwarding>,
     ) -> Result<()> {
-        let assigned = shared.lock().await.assigned.clone();
+        let (assigned, machine_network) = {
+            let state = shared.lock().await;
+            (state.assigned.clone(), state.network.clone())
+        };
 
         // What we observe: every Service this Machine has a record for, with
         // the spec JSON stamped when its Instance was created. The records live
         // in the state dir, so a restarted Keeper adopts existing Instances
         // instead of recreating them (ADR 0003).
-        let observed = self.observed_specs()?;
+        let mut observed = self.observed_specs()?;
+        // An address outside this Machine's subnet routes nowhere. That is an
+        // Instance made before a rebuilt Coordinator handed this Machine another
+        // subnet, and only a new Instance gets a new address. An empty stamp
+        // matches no declaration, so it is replaced.
+        if let Some(network) = &machine_network {
+            for (service, stamp) in &mut observed {
+                if network::instance_is_off_subnet(service, &self.state_dir, network.subnet_index) {
+                    stamp.clear();
+                }
+            }
+        }
 
         // The decision (domain), then its execution.
         let decisions = reconcile::decide(&assigned, &observed);
@@ -77,7 +91,12 @@ impl Keeper {
         // Machine ports follow the Instances that now exist: an Instance that
         // was just created has an address and its ports open; one that was
         // removed has neither.
-        if let Err(e) = self.apply_machine_ports(&assigned, applied_ports) {
+        let gateways = machine_network.map_or_else(Vec::new, |network| {
+            let mut gateways = self.local_subnets(&network);
+            gateways.push(network.subnet_index);
+            gateways
+        });
+        if let Err(e) = self.apply_machine_ports(&assigned, gateways, applied_ports) {
             eprintln!("roddare: Machine port error on {}: {e:#}", self.machine);
         }
         Ok(())
@@ -193,9 +212,10 @@ impl Keeper {
     fn apply_machine_ports(
         &self,
         assigned: &[ServiceSpec],
-        applied: &mut Option<BTreeMap<String, network::PortForward>>,
+        gateways: Vec<u8>,
+        applied: &mut Option<PortForwarding>,
     ) -> Result<()> {
-        let desired: BTreeMap<String, network::PortForward> = assigned
+        let services: BTreeMap<String, network::PortForward> = assigned
             .iter()
             .filter(|spec| !spec.ports.is_empty())
             .filter_map(|spec| {
@@ -206,14 +226,19 @@ impl Keeper {
                 ))
             })
             .collect();
+        let desired = PortForwarding { services, gateways };
         if applied.as_ref() == Some(&desired) {
             return Ok(());
         }
         // The whole set is written in one transaction: a port that is gone is
         // closed in the same commit that opens the new one.
-        network::apply_machine_ports(&desired)
+        network::apply_machine_ports(&desired.services, &desired.gateways)
             .with_context(|| format!("forwarding the Machine ports on {}", self.machine))?;
-        let count: usize = desired.values().map(|(_, _, ports)| ports.len()).sum();
+        let count: usize = desired
+            .services
+            .values()
+            .map(|(_, _, ports)| ports.len())
+            .sum();
         if count > 0 {
             eprintln!(
                 "roddare: {} Machine port(s) forwarded on {}",
@@ -454,7 +479,7 @@ mod tests {
         for _ in 0..2 {
             // Nothing is forwarded already, so the pass leaves the firewall alone.
             keeper
-                .reconcile(&shared, &mut trackers, &mut Some(BTreeMap::new()))
+                .reconcile(&shared, &mut trackers, &mut Some(PortForwarding::default()))
                 .await
                 .unwrap();
             let state = shared.lock().await;
@@ -469,7 +494,7 @@ mod tests {
         // Removed and declared again, a Service starts without the old back-off.
         shared.lock().await.assigned.clear();
         keeper
-            .reconcile(&shared, &mut trackers, &mut Some(BTreeMap::new()))
+            .reconcile(&shared, &mut trackers, &mut Some(PortForwarding::default()))
             .await
             .unwrap();
         assert!(trackers.is_empty());

@@ -21,13 +21,14 @@ mod observed;
 mod placement;
 
 pub use desired::{
-    DesiredState, LabelChangeError, hash_access_key, load, random_secret, save_atomic,
+    CoordinatorListener, DesiredState, hash_access_key, load, random_secret, save_atomic,
 };
 pub use observed::ObservedState;
 pub use placement::place_unassigned_services;
 
 use crate::domain::{DnsEntry, InstancePhase, RoutingPeer};
 use placement::waiting_reason;
+use std::time::SystemTime;
 
 /// What one Service is doing right now, as the cluster sees it.
 #[derive(Debug, Clone, PartialEq)]
@@ -36,6 +37,8 @@ pub enum ServiceStatus {
     Waiting {
         reason: String,
     },
+    /// Its Machine is stale, so what its Instance is doing cannot be told.
+    Unknown,
     /// Assigned, but its Keeper has not reported on it yet.
     Starting,
     Pulling,
@@ -47,17 +50,20 @@ pub enum ServiceStatus {
 
 /// What one Service is doing right now, from the Desired state and what its
 /// Keeper reports. A placed Service whose Keeper has not reported yet is
-/// `Starting`; an unplaced one waits with a reason.
+/// `Starting`; an unplaced one waits with a reason. What a stale Machine reported
+/// last says nothing about now.
 pub fn service_status(
     desired: &DesiredState,
     observed: &ObservedState,
     name: &str,
+    now: SystemTime,
 ) -> Option<ServiceStatus> {
     let svc = desired.services.get(name)?;
     Some(match &svc.machine {
         None => ServiceStatus::Waiting {
-            reason: waiting_reason(&svc.spec, desired),
+            reason: waiting_reason(&svc.spec, desired, &observed.live_machines(now)),
         },
+        Some(m) if observed.machine_is_stale(m, now) => ServiceStatus::Unknown,
         Some(m) => match observed.instances_of(m).get(name) {
             None => ServiceStatus::Starting,
             Some(report) => match report.phase {
@@ -203,6 +209,37 @@ pub fn dns_entries(desired: &DesiredState, observed: &ObservedState) -> Vec<DnsE
         .collect();
     entries.sort_by(|a, b| a.name.cmp(&b.name));
     entries
+}
+
+/// The Services whose addresses are not in [`dns_entries`] only because their
+/// Machine has not sent a heartbeat since this Coordinator started. A Keeper
+/// keeps the address it already knows for these: absent is not gone.
+pub fn unreported_services(desired: &DesiredState, observed: &ObservedState) -> Vec<String> {
+    desired
+        .services
+        .iter()
+        .filter(|(_, svc)| {
+            svc.machine
+                .as_deref()
+                .is_some_and(|m| observed.last_heartbeat(m).is_none())
+        })
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
+/// The subnets missing from [`routing_peers`] only because their Machine has not
+/// reported its LAN address since this Coordinator started.
+pub fn unreported_subnets(
+    desired: &DesiredState,
+    observed: &ObservedState,
+    for_machine: &str,
+) -> Vec<u8> {
+    desired
+        .machines
+        .values()
+        .filter(|m| m.name != for_machine && observed.lan_ipv4_of(&m.name).is_none())
+        .filter_map(|m| m.subnet_index)
+        .collect()
 }
 
 #[cfg(test)]

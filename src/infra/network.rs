@@ -19,7 +19,7 @@
 
 use crate::domain::{MachinePort, PortBind, RoutingPeer};
 use anyhow::{Context, Result, bail};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
@@ -50,6 +50,10 @@ const CHAIN_OUTPUT: (&str, &str) = (
     "type nat hook output priority -100; policy accept;",
 );
 const CHAIN_INPUT: (&str, &str) = ("input", "type filter hook input priority 0; policy accept;");
+
+/// The ports roddare itself answers on at a bridge gateway: the DNS responder and
+/// the Coordinator's internal listener (ADR 0008).
+const GATEWAY_PORTS: [u16; 2] = [super::dns::PORT, roddare_sdk::COORDINATOR_PORT];
 
 /// The cluster-wide subnet space: Machine `index` owns `10.<index>.0/24`
 /// (ADR 0006). Index 0 is unused so no subnet reads as a network address.
@@ -104,6 +108,15 @@ pub fn subnet_cidr_ipv6(index: u8) -> String {
 /// number as its IPv4 address so the two allocations cannot drift apart.
 pub fn instance_ipv6_for(index: u8, host: &str) -> String {
     format!("{SUBNET_IPV6_BASE}:{index}::{host}")
+}
+
+/// Whether a Service has an address that is not on Machine `index`'s subnet.
+pub fn instance_is_off_subnet(service: &str, state_dir: &Path, index: u8) -> bool {
+    instance_addresses(service, state_dir).is_some_and(|a| !is_on_subnet(&a.ipv4, index))
+}
+
+fn is_on_subnet(ipv4: &str, index: u8) -> bool {
+    ipv4.parse().is_ok_and(|addr| subnet_contains(index, addr))
 }
 
 /// Where IP allocations are persisted, so a Keeper restart reuses addresses
@@ -176,6 +189,7 @@ pub fn ensure_bridge_with_local_subnets(
     if !device_exists(BRIDGE_NAME)? {
         run_ip(&["link", "add", BRIDGE_NAME, "type", "bridge"])?;
         for &index in &indices {
+            remove_peer_route(index);
             run_ip(&[
                 "addr",
                 "add",
@@ -209,6 +223,7 @@ pub fn ensure_bridge_with_local_subnets(
                     .args(["addr", "flush", "dev", BRIDGE_NAME])
                     .status();
             }
+            remove_peer_route(subnet_index);
             run_ip(&[
                 "addr",
                 "add",
@@ -292,6 +307,18 @@ pub fn ensure_bridge_with_local_subnets(
         let _ = std::fs::write("/proc/sys/net/ipv6/conf/all/accept_ra", "2");
     }
     Ok(())
+}
+
+/// Remove the route that led to a subnet through another Machine, before the
+/// subnet's gateway goes on this host's own bridge: the older route would keep
+/// winning over the bridge's. IPv6 needs none of this, because there the bridge's
+/// route has the better metric.
+fn remove_peer_route(index: u8) {
+    // Routes through a next hop have global scope, the bridge's own has link.
+    let _ = Command::new("ip")
+        .args(["route", "flush", "exact", &subnet_cidr_ipv4(index)])
+        .args(["scope", "global"])
+        .output();
 }
 
 /// Make outbound Instance traffic reach networks outside the cluster, and leave
@@ -485,6 +512,9 @@ fn dns_reachability_rules_with_local_subnets(
     rules
 }
 
+/// One Service's Instance IPv4, Instance IPv6 and Machine ports.
+pub type PortForward = (String, Option<String>, Vec<MachinePort>);
+
 /// Forward every Service's Machine ports to its Instance (PRD 0002): DNAT rules
 /// in roddare's `nat` chains, so a client outside the cluster reaches the
 /// Instance at the Machine's address and the Service's own port.
@@ -498,15 +528,21 @@ fn dns_reachability_rules_with_local_subnets(
 /// well as `prerouting` — a connection the Machine itself makes never reaches
 /// `prerouting`. A port bound to `Loopback` gets only the `output` rule, which
 /// is what keeps the LAN out.
-pub type PortForward = (String, Option<String>, Vec<MachinePort>);
-
-pub fn apply_machine_ports(desired: &BTreeMap<String, PortForward>) -> Result<()> {
+///
+/// `gateways` are the subnets whose bridge gateways are on this host; roddare's
+/// own ports there stay roddare's (see [`machine_port_rules`]).
+pub fn apply_machine_ports(desired: &BTreeMap<String, PortForward>, gateways: &[u8]) -> Result<()> {
     let mut prerouting = Vec::new();
     let mut output = Vec::new();
     for (service, (instance_ipv4, instance_ipv6, ports)) in desired {
         for port in ports {
-            let (lan, local) =
-                machine_port_rules(service, instance_ipv4, instance_ipv6.as_deref(), port);
+            let (lan, local) = machine_port_rules(
+                service,
+                instance_ipv4,
+                instance_ipv6.as_deref(),
+                port,
+                gateways,
+            );
             prerouting.extend(lan);
             output.extend(local);
         }
@@ -524,11 +560,17 @@ pub fn apply_machine_ports(desired: &BTreeMap<String, PortForward>) -> Result<()
 /// (`meta nfproto ipv4/ipv6`) and DNATs to the Instance's matching address.
 /// The comment names the Service and the port, which is what an operator sees
 /// in `nft list table inet roddare`.
+///
+/// The bridge gateways are addresses of this Machine too, and Instances reach
+/// the DNS responder and the Coordinator there. A Machine port with one of those
+/// numbers leaves the gateways out, or it would take over the cluster's own DNS
+/// and API.
 fn machine_port_rules(
     service: &str,
     instance_ipv4: &str,
     instance_ipv6: Option<&str>,
     port: &MachinePort,
+    gateways: &[u8],
 ) -> (Vec<String>, Vec<String>) {
     let protocol = port.protocol.as_str();
     let number = port.port;
@@ -541,14 +583,23 @@ fn machine_port_rules(
     let mut output = Vec::new();
     match port.bind {
         PortBind::Any => {
+            let not_gateway = |family: &str, gateway_for: fn(u8) -> String| {
+                if !GATEWAY_PORTS.contains(&port.port) || gateways.is_empty() {
+                    return String::new();
+                }
+                let addresses: Vec<String> = gateways.iter().map(|&i| gateway_for(i)).collect();
+                format!("{family} daddr != {{ {} }} ", addresses.join(", "))
+            };
+            let not_gateway_ipv4 = not_gateway("ip", gateway_ipv4_for);
             let rule = format!(
-                "meta nfproto ipv4 fib daddr type local {protocol} dport {number} {to_instance_ipv4}"
+                "meta nfproto ipv4 {not_gateway_ipv4}fib daddr type local {protocol} dport {number} {to_instance_ipv4}"
             );
             prerouting.push(rule.clone());
             output.push(rule);
             if let Some(to_instance_ipv6) = &to_instance_ipv6 {
+                let not_gateway_ipv6 = not_gateway("ip6", gateway_ipv6_for);
                 let rule = format!(
-                    "meta nfproto ipv6 fib daddr type local {protocol} dport {number} {to_instance_ipv6}"
+                    "meta nfproto ipv6 {not_gateway_ipv6}fib daddr type local {protocol} dport {number} {to_instance_ipv6}"
                 );
                 prerouting.push(rule.clone());
                 output.push(rule);
@@ -584,30 +635,7 @@ pub fn setup_instance(
 ) -> Result<InstanceNetwork> {
     let mut allocations = load_allocations(state_dir)?;
 
-    // Reuse an allocation for this Service if one exists (Keeper restart with
-    // the Instance still assigned): the addresses must stay stable so callers'
-    // DNS entries do not flap.
-    let (ipv4, ipv6_address) = match allocations.get(service) {
-        Some(existing) => {
-            let ipv6_address = if ipv6 {
-                existing.ipv6.clone().or_else(|| {
-                    host_octet(&existing.ipv4).map(|host| instance_ipv6_for(subnet_index, host))
-                })
-            } else {
-                None
-            };
-            (existing.ipv4.clone(), ipv6_address)
-        }
-        None => {
-            let ipv4 = next_free_ipv4(&allocations, subnet_index)?;
-            let ipv6_address = if ipv6 {
-                host_octet(&ipv4).map(|host| instance_ipv6_for(subnet_index, host))
-            } else {
-                None
-            };
-            (ipv4, ipv6_address)
-        }
-    };
+    let (ipv4, ipv6_address) = allocate_addresses(&allocations, service, subnet_index, ipv6)?;
 
     let netns = format!("roddare-{service}");
     // Interface names are capped at 15 bytes by the kernel, and a Service name is
@@ -740,6 +768,27 @@ pub fn setup_instance(
         ipv6: ipv6_address,
         netns,
     })
+}
+
+/// The addresses for one Service's Instance. An allocation it already has is
+/// reused (Keeper restart with the Instance still assigned), so callers' DNS
+/// entries do not flap — unless it is on a subnet this Machine no longer has.
+fn allocate_addresses(
+    allocations: &BTreeMap<String, InstanceAllocation>,
+    service: &str,
+    subnet_index: u8,
+    ipv6: bool,
+) -> Result<(String, Option<String>)> {
+    let ipv4 = match allocations.get(service) {
+        Some(existing) if is_on_subnet(&existing.ipv4, subnet_index) => existing.ipv4.clone(),
+        _ => next_free_ipv4(allocations, subnet_index)?,
+    };
+    let ipv6_address = if ipv6 {
+        host_octet(&ipv4).map(|host| instance_ipv6_for(subnet_index, host))
+    } else {
+        None
+    };
+    Ok((ipv4, ipv6_address))
 }
 
 /// Remove everything [`setup_instance`] created for one Service. Best-effort:
@@ -875,6 +924,62 @@ fn device_exists(name: &str) -> Result<bool> {
         .output()
         .context("running ip link show")?;
     Ok(out.status.success())
+}
+
+/// Which of roddare's rules the kernel holds.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct RulesPresent {
+    /// NAT and DNS reachability: `postrouting` and `input` both have rules.
+    pub network: bool,
+    /// Machine ports: `output` has rules, as it does whenever any port is
+    /// forwarded.
+    pub machine_ports: bool,
+}
+
+/// Look at roddare's table. A table that is not there holds no rules.
+///
+/// Only presence is reported, not content: Keepers sharing a host write the same
+/// chains, and each would forever undo the other's.
+pub fn rules_present() -> Result<RulesPresent> {
+    let out = Command::new("nft")
+        .args(["list", "table", "inet", NFT_TABLE])
+        .output()
+        .context("running nft list table")?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if stderr.contains("No such file or directory") {
+            return Ok(RulesPresent::default());
+        }
+        bail!("`nft list table` failed: {}", stderr.trim());
+    }
+    let filled = chains_with_rules(&String::from_utf8_lossy(&out.stdout));
+    let has = |(chain, _): (&str, &str)| filled.contains(chain);
+    Ok(RulesPresent {
+        network: has(CHAIN_POSTROUTING) && has(CHAIN_INPUT),
+        machine_ports: has(CHAIN_OUTPUT),
+    })
+}
+
+/// The chains in an `nft list table` listing that hold at least one rule.
+fn chains_with_rules(listing: &str) -> BTreeSet<String> {
+    let mut filled = BTreeSet::new();
+    let mut chain: Option<&str> = None;
+    for line in listing.lines().map(str::trim) {
+        if let Some(name) = line
+            .strip_prefix("chain ")
+            .and_then(|rest| rest.strip_suffix(" {"))
+        {
+            chain = Some(name);
+        } else if line == "}" {
+            chain = None;
+        } else if let Some(name) = chain
+            && !line.is_empty()
+            && !line.starts_with("type ")
+        {
+            filled.insert(name.to_string());
+        }
+    }
+    filled
 }
 
 /// Replace the rules of the given chains in roddare's table, in one `nft`
@@ -1077,7 +1182,7 @@ mod tests {
     use crate::domain::PortProtocol;
 
     fn rules(port: MachinePort) -> (Vec<String>, Vec<String>) {
-        machine_port_rules("web", "10.1.0.2", Some("fe00:1::2"), &port)
+        machine_port_rules("web", "10.1.0.2", Some("fe00:1::2"), &port, &[1])
     }
 
     #[test]
@@ -1130,11 +1235,75 @@ mod tests {
                 protocol: PortProtocol::Tcp,
                 bind: PortBind::Any,
             },
+            &[1],
         );
         let expected = "meta nfproto ipv4 fib daddr type local tcp dport 3425 \
              dnat to 10.1.0.2:3425 comment \"roddare-web-tcp-3425\"";
         assert_eq!(lan, vec![expected]);
         assert_eq!(local, vec![expected]);
+    }
+
+    #[test]
+    fn a_machine_port_never_takes_over_dns_or_the_api_at_a_gateway() {
+        for (number, protocol) in [(53, PortProtocol::Udp), (7777, PortProtocol::Tcp)] {
+            let port = MachinePort {
+                port: number,
+                protocol,
+                bind: PortBind::Any,
+            };
+            let (lan, local) =
+                machine_port_rules("x", "10.1.0.2", Some("fe00:1::2"), &port, &[2, 1]);
+            for rules in [lan, local] {
+                assert!(
+                    rules[0].contains("ip daddr != { 10.2.0.1, 10.1.0.1 } "),
+                    "{}",
+                    rules[0]
+                );
+                assert!(
+                    rules[1].contains("ip6 daddr != { fe00:2::1, fe00:1::1 } "),
+                    "{}",
+                    rules[1]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_address_on_another_subnet_is_not_reused() {
+        let held = |ipv4: &str| InstanceAllocation {
+            ipv4: ipv4.to_string(),
+            ipv6: None,
+        };
+        let allocations = BTreeMap::from([
+            ("web".to_string(), held("10.1.0.7")),
+            ("api".to_string(), held("10.2.0.2")),
+        ]);
+        let same = allocate_addresses(&allocations, "web", 1, true).unwrap();
+        assert_eq!(same, ("10.1.0.7".into(), Some("fe00:1::7".into())));
+        // This Machine is now index 2, where api already has the first address.
+        let moved = allocate_addresses(&allocations, "web", 2, true).unwrap();
+        assert_eq!(moved, ("10.2.0.3".into(), Some("fe00:2::3".into())));
+    }
+
+    #[test]
+    fn a_chain_counts_only_when_it_holds_a_rule() {
+        let listing = "table inet roddare {
+\tchain postrouting {
+\t\ttype nat hook postrouting priority srcnat; policy accept;
+\t\tip saddr 10.1.0.0/24 ip daddr != { 10.2.0.0/24, 10.3.0.0/24,
+\t\t\t\t10.4.0.0/24 } masquerade
+\t}
+
+\tchain input {
+\t\ttype filter hook input priority filter; policy accept;
+\t}
+}
+";
+        assert_eq!(
+            chains_with_rules(listing),
+            BTreeSet::from(["postrouting".to_string()])
+        );
+        assert!(chains_with_rules("").is_empty());
     }
 
     #[test]
