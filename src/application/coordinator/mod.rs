@@ -328,7 +328,7 @@ impl CoordinatorAppService {
             .services
             .get(name)
             .ok_or_else(|| Refusal::not_found("service", name))?;
-        service.machine.clone().ok_or_else(|| {
+        service.machine().map(str::to_string).ok_or_else(|| {
             Refusal::Conflict(format!("service '{name}' is not assigned to a Machine"))
         })
     }
@@ -577,15 +577,9 @@ impl CoordinatorAppService {
         observed: &ObservedState,
     ) -> ServiceView {
         let service = &desired.services[name];
-        let spec = &service.spec;
-        let last_exit_reason = coordinator::last_exit_reason(service, observed);
-        let state = match coordinator::service_status(
-            service,
-            desired,
-            observed,
-            &self.reserved_port,
-            Instant::now(),
-        ) {
+        let spec = service.spec();
+        let last_exit_reason = service.last_exit_reason(observed);
+        let state = match service.status(desired, observed, &self.reserved_port, Instant::now()) {
             ServiceStatus::Waiting { reason } => ServiceStateView::Waiting { reason },
             ServiceStatus::Unknown => ServiceStateView::Unknown,
             ServiceStatus::Starting => ServiceStateView::Starting,
@@ -596,7 +590,7 @@ impl CoordinatorAppService {
             },
         };
         // The count outlives the exit: it stays visible while the Instance runs.
-        let restarts = coordinator::restart_count(service, observed).unwrap_or(0);
+        let restarts = service.restart_count(observed).unwrap_or(0);
         ServiceView {
             name: spec.name.clone(),
             image: spec.image.clone(),
@@ -609,7 +603,7 @@ impl CoordinatorAppService {
             mounts: spec.mounts.clone(),
             files: spec.files.clone(),
             cap_add: spec.cap_add.clone(),
-            machine: service.machine.clone(),
+            machine: service.machine().map(str::to_string),
             state,
             restarts,
             last_exit_reason,

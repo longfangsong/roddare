@@ -1,10 +1,10 @@
 //! The Desired state: what the cluster is asked to maintain, the rules over it
 //! that concern declarations alone (service validation, label changes, subnet
 //! indices). It serialises to the Coordinator's state file. Questions that need
-//! the observed state too live in [`super::service_status`] and
+//! the observed state too live in [`super::service`] and
 //! [`super::addressing`].
 
-use super::validation::{validate_dotted_name, validate_env_value, validate_name, validate_spec};
+use super::validation::{validate_dotted_name, validate_env_value, validate_name};
 use super::{
     AccessKeyHash, AccessKeyRecord, MachineRecord, Refusal, ReservedPort, Secret, Service, Volume,
 };
@@ -113,62 +113,48 @@ impl DesiredState {
         spec: ServiceSpec,
         reserved: &ReservedPort,
     ) -> Result<(), Refusal> {
-        validate_spec(&spec)?;
-        self.check_mounted_volumes(&spec)?;
+        let service = Service::declare(spec)?;
+        self.check_mounted_volumes(&service)?;
         // Services find each other by DNS name, which has no case: two names
         // that differ only in case would be one name.
         if let Some(existing) = self
             .services
             .keys()
-            .find(|name| name.eq_ignore_ascii_case(&spec.name))
+            .find(|name| name.eq_ignore_ascii_case(service.name()))
         {
-            return Err(Refusal::Conflict(if *existing == spec.name {
+            return Err(Refusal::Conflict(if existing == service.name() {
                 format!("service '{existing}' already exists")
             } else {
                 format!(
                     "service '{}' differs from service '{existing}' only in case",
-                    spec.name
+                    service.name()
                 )
             }));
         }
-        self.check_pinned_ports(&spec, reserved)?;
-        let name = spec.name.clone();
-        self.services.insert(
-            name,
-            Service {
-                spec,
-                machine: None,
-            },
-        );
+        self.check_pinned_ports(&service, reserved)?;
+        self.services.insert(service.name().to_string(), service);
         Ok(())
     }
 
-    /// Replace the declaration of the Service `spec` names. If its Machine can
-    /// no longer take it, the assignment is cleared so the Service is placed
-    /// again (story 20).
+    /// Replace the Service `spec` names. It stays on its Machine if that can still
+    /// take it, and is placed again otherwise (story 20).
     pub fn update_service(
         &mut self,
         spec: ServiceSpec,
         reserved: &ReservedPort,
     ) -> Result<(), Refusal> {
-        validate_spec(&spec)?;
-        self.check_mounted_volumes(&spec)?;
-        let Some(current) = self.services.get(&spec.name) else {
-            return Err(Refusal::not_found("service", &spec.name));
+        let mut service = Service::declare(spec)?;
+        self.check_mounted_volumes(&service)?;
+        let Some(current) = self.services.get(service.name()) else {
+            return Err(Refusal::not_found("service", service.name()));
         };
-        self.check_pinned_ports(&spec, reserved)?;
-        let still_fits = current
-            .machine
-            .as_deref()
-            .is_some_and(|machine| self.can_host(machine, &spec, reserved));
-        let svc = self
-            .services
-            .get_mut(&spec.name)
-            .expect("looked up just above");
-        if !still_fits {
-            svc.machine = None;
+        self.check_pinned_ports(&service, reserved)?;
+        if let Some(machine) = current.machine()
+            && self.can_host(machine, &service, reserved)
+        {
+            service.assign(machine.to_string());
         }
-        svc.spec = spec;
+        self.services.insert(service.name().to_string(), service);
         Ok(())
     }
 
@@ -240,7 +226,8 @@ impl DesiredState {
     /// Refuse a declaration whose Volumes no Instance could have: one that does not
     /// exist or is being deleted, or ones on another Machine than the rest of the
     /// declaration asks for. Data never moves, so waiting would not help.
-    fn check_mounted_volumes(&self, spec: &ServiceSpec) -> Result<(), Refusal> {
+    fn check_mounted_volumes(&self, service: &Service) -> Result<(), Refusal> {
+        let spec = service.spec();
         let mut first: Option<&Volume> = None;
         for mount in &spec.mounts {
             let Some(volume) = self.volumes.get(&mount.volume) else {
@@ -271,8 +258,8 @@ impl DesiredState {
     pub fn volume_users(&self, name: &str) -> Vec<String> {
         self.services
             .values()
-            .filter(|s| s.spec.mounts.iter().any(|m| m.volume == name))
-            .map(|s| s.spec.name.clone())
+            .filter(|s| s.mounts(name))
+            .map(|s| s.name().to_string())
             .collect()
     }
 
@@ -316,9 +303,9 @@ impl DesiredState {
         if self.secrets.remove(name).is_none() {
             return Err(Refusal::not_found("secret", name));
         }
-        for svc in self.services.values_mut() {
-            if spec_references_secret(&svc.spec, name) {
-                svc.machine = None;
+        for service in self.services.values_mut() {
+            if service.references_secret(name) {
+                service.withdraw();
             }
         }
         Ok(())
@@ -328,8 +315,8 @@ impl DesiredState {
     pub fn secret_users(&self, name: &str) -> Vec<String> {
         self.services
             .values()
-            .filter(|s| spec_references_secret(&s.spec, name))
-            .map(|s| s.spec.name.clone())
+            .filter(|s| s.references_secret(name))
+            .map(|s| s.name().to_string())
             .collect()
     }
 
@@ -383,7 +370,7 @@ impl DesiredState {
     /// Desired state itself keeps the reference, never the value in views.
     pub fn services_assigned_to(&self, machine: &str) -> Vec<ServiceSpec> {
         self.assigned_to(machine)
-            .filter_map(|s| self.resolve_spec(&s.spec))
+            .filter_map(|s| self.resolve_spec(s.spec()))
             .collect()
     }
 
@@ -403,17 +390,15 @@ impl DesiredState {
     /// The names of the Services assigned to one Machine.
     pub fn service_names_assigned_to(&self, machine: &str) -> Vec<String> {
         self.assigned_to(machine)
-            .map(|s| s.spec.name.clone())
+            .map(|s| s.name().to_string())
             .collect()
     }
 
-    /// Services assigned to one Machine, in name order. Assignment is
-    /// `Service.machine`, not the operator's `--on` constraint: a constraint
-    /// narrows placement, this is where placement landed.
+    /// Services assigned to one Machine, in name order.
     fn assigned_to<'a>(&'a self, machine: &'a str) -> impl Iterator<Item = &'a Service> + 'a {
         self.services
             .values()
-            .filter(move |s| s.machine.as_deref() == Some(machine))
+            .filter(move |s| s.is_assigned_to(machine))
     }
 
     /// Submit a declaration file (PRD 0007, ADR 0011): create what is new and
@@ -451,7 +436,7 @@ impl DesiredState {
         }
         for service in &services {
             match working.services.get(&service.name) {
-                Some(current) if current.spec == *service => {}
+                Some(current) if current.spec() == service => {}
                 Some(_) => {
                     working.update_service(service.clone(), reserved)?;
                     change.insert(Declaration::Service(service.clone()).label());
@@ -496,7 +481,7 @@ impl DesiredState {
         let mut declarations: Vec<Declaration> = self
             .services
             .values()
-            .map(|service| Declaration::Service(service.spec.clone()))
+            .map(|service| Declaration::Service(service.spec().clone()))
             .collect();
         let volumes = self
             .volumes
@@ -554,13 +539,6 @@ fn check_not_deleting(volume: &Volume) -> Result<(), Refusal> {
             volume.name, volume.machine
         ))),
     }
-}
-
-/// Whether a Service declaration references a Secret by name.
-fn spec_references_secret(spec: &ServiceSpec, name: &str) -> bool {
-    spec.env
-        .values()
-        .any(|value| matches!(value, EnvValue::Secret(reference) if reference.secret == name))
 }
 
 /// The lowest subnet index (1–254) no Machine holds yet, or `None` when the

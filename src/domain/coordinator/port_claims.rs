@@ -3,7 +3,7 @@
 
 use super::placement::only_machine;
 use super::{DesiredState, Refusal, Service};
-use crate::domain::{MachinePort, PortProtocol, ServiceSpec};
+use crate::domain::PortProtocol;
 
 /// A port of one Machine that no Service may claim as a Machine port.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,33 +17,33 @@ impl DesiredState {
     /// Take its Machine from every Service that was placed on a port that is
     /// reserved now, so that it is placed again somewhere else.
     pub fn withdraw_from_reserved_port(&mut self, reserved: &ReservedPort) {
-        for svc in self.services.values_mut() {
-            if svc.machine.as_ref() == Some(&reserved.machine)
-                && claims_reserved(&svc.spec, reserved).is_some()
+        for service in self.services.values_mut() {
+            if service.is_assigned_to(&reserved.machine)
+                && service.claims_port(reserved.port, reserved.protocol)
             {
-                svc.machine = None;
+                service.withdraw();
             }
         }
     }
 
-    /// Refuse a declaration pinned to a Machine where one of its Machine ports is
+    /// Refuse a Service pinned to a Machine where one of its Machine ports is
     /// spoken for. That is knowable at submission, so it is refused rather than
     /// left to wait.
     pub(super) fn check_pinned_ports(
         &self,
-        spec: &ServiceSpec,
+        service: &Service,
         reserved: &ReservedPort,
     ) -> Result<(), Refusal> {
-        let Some(machine) = only_machine(spec, &self.volumes) else {
+        let Some(machine) = only_machine(service, &self.volumes) else {
             return Ok(());
         };
-        match self.port_conflict(machine, spec, reserved) {
+        match self.port_conflict(machine, service, reserved) {
             Some(conflict) => Err(Refusal::Conflict(conflict)),
             None => Ok(()),
         }
     }
 
-    /// What keeps `spec`'s Machine ports off `machine` right now, if anything.
+    /// What keeps `service`'s Machine ports off `machine` right now, if anything.
     ///
     /// A Machine port is claimed by its port number and protocol, per Machine:
     /// the same number may be published on two different Machines, and TCP and
@@ -53,41 +53,30 @@ impl DesiredState {
     pub(super) fn port_conflict(
         &self,
         machine: &str,
-        spec: &ServiceSpec,
+        service: &Service,
         reserved: &ReservedPort,
     ) -> Option<String> {
-        if reserved.machine == machine
-            && let Some(port) = claims_reserved(spec, reserved)
-        {
-            return Some(format!(
-                "Machine port {port} on {machine} is reserved for roddare itself"
-            ));
-        }
         let claims_ports_here = |other: &Service| {
-            other.machine.as_deref() == Some(machine)
-                || only_machine(&other.spec, &self.volumes) == Some(machine)
+            other.is_assigned_to(machine) || only_machine(other, &self.volumes) == Some(machine)
         };
-        spec.ports.iter().find_map(|port| {
-            let (holder, _) = self.services.iter().find(|(name, other)| {
-                **name != spec.name
+        service.spec().ports.iter().find_map(|port| {
+            if reserved.machine == machine
+                && reserved.port == port.port
+                && reserved.protocol == port.protocol
+            {
+                return Some(format!(
+                    "Machine port {port} on {machine} is reserved for roddare itself"
+                ));
+            }
+            let holder = self.services.values().find(|other| {
+                other.name() != service.name()
                     && claims_ports_here(other)
-                    && other
-                        .spec
-                        .ports
-                        .iter()
-                        .any(|p| p.port == port.port && p.protocol == port.protocol)
+                    && other.claims_port(port.port, port.protocol)
             })?;
             Some(format!(
-                "Machine port {port} on {machine} is already a Machine port of '{holder}'"
+                "Machine port {port} on {machine} is already a Machine port of '{}'",
+                holder.name()
             ))
         })
     }
-}
-
-/// The Machine port of `spec` that is the reserved one, if any. On which Machine
-/// is for the caller to compare.
-fn claims_reserved<'a>(spec: &'a ServiceSpec, reserved: &ReservedPort) -> Option<&'a MachinePort> {
-    spec.ports
-        .iter()
-        .find(|p| p.port == reserved.port && p.protocol == reserved.protocol)
 }

@@ -1,16 +1,13 @@
 //! Placement: which Machine takes which Service, and why a Service that no
 //! Machine can take is waiting.
 
-use super::{DesiredState, MachineRecord, ReservedPort, Secret, Volume};
-use crate::domain::{EnvValue, LabelConstraint, ServiceSpec};
+use super::{DesiredState, MachineRecord, ReservedPort, Secret, Service, Volume};
+use crate::domain::{EnvValue, LabelConstraint};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The first Secret a Service references that does not exist yet, if any.
-fn missing_secret<'a>(
-    spec: &'a ServiceSpec,
-    secrets: &BTreeMap<String, Secret>,
-) -> Option<&'a str> {
-    spec.env.values().find_map(|value| match value {
+fn missing_secret<'a>(service: &'a Service, secrets: &BTreeMap<String, Secret>) -> Option<&'a str> {
+    service.spec().env.values().find_map(|value| match value {
         EnvValue::Secret(reference) if !secrets.contains_key(&reference.secret) => {
             Some(reference.secret.as_str())
         }
@@ -22,20 +19,21 @@ fn missing_secret<'a>(
 /// the first one, since a declaration whose Volumes are on two Machines is
 /// refused.
 fn volume_machine<'a>(
-    spec: &'a ServiceSpec,
+    service: &'a Service,
     volumes: &'a BTreeMap<String, Volume>,
 ) -> Option<&'a str> {
-    let first = spec.mounts.first()?;
+    let first = service.spec().mounts.first()?;
     volumes.get(&first.volume).map(|v| v.machine.as_str())
 }
 
-/// The only Machine a declaration can ever run on, if there is just one: the
-/// operator named it, or it holds the Volumes the Service mounts.
+/// The only Machine a Service can ever run on, if there is just one: the
+/// operator named it, or it holds the Volumes it mounts.
 pub(super) fn only_machine<'a>(
-    spec: &'a ServiceSpec,
+    service: &'a Service,
     volumes: &'a BTreeMap<String, Volume>,
 ) -> Option<&'a str> {
-    spec.on.as_deref().or_else(|| volume_machine(spec, volumes))
+    let on = service.spec().on.as_deref();
+    on.or_else(|| volume_machine(service, volumes))
 }
 
 /// Whether a Machine can run containers: only Linux can. A Machine whose Keeper
@@ -71,13 +69,13 @@ impl Requirement<'_> {
     }
 
     /// What to tell the operator when no Machine is left that meets this one.
-    fn unmet_reason(&self, spec: &ServiceSpec) -> String {
+    fn unmet_reason(&self, service: &Service) -> String {
         match self {
             Requirement::HoldsVolume { volume, machine } => {
                 format!("no Machine named {machine} (Volume '{volume}' is on it)")
             }
             Requirement::Named(name) => format!("no Machine named {name}"),
-            Requirement::HasLabel(c) => match &spec.on {
+            Requirement::HasLabel(c) => match &service.spec().on {
                 Some(on) => format!("Machine {on} does not have label {}={}", c.key, c.value),
                 None => format!("no Machine with label {}={}", c.key, c.value),
             },
@@ -86,14 +84,15 @@ impl Requirement<'_> {
     }
 }
 
-/// Everything `spec` requires of a Machine, in the order a missing one is
+/// Everything a Service requires of a Machine, in the order a missing one is
 /// explained.
 fn requirements<'a>(
-    spec: &'a ServiceSpec,
+    service: &'a Service,
     volumes: &'a BTreeMap<String, Volume>,
 ) -> Vec<Requirement<'a>> {
+    let spec = service.spec();
     let mut requirements = Vec::new();
-    if let Some(machine) = volume_machine(spec, volumes) {
+    if let Some(machine) = volume_machine(service, volumes) {
         let volume = &spec.mounts[0].volume;
         requirements.push(Requirement::HoldsVolume { volume, machine });
     }
@@ -106,10 +105,10 @@ fn requirements<'a>(
 /// Does this Machine meet every requirement of the declaration?
 pub(super) fn machine_satisfies(
     machine: &MachineRecord,
-    spec: &ServiceSpec,
+    service: &Service,
     volumes: &BTreeMap<String, Volume>,
 ) -> bool {
-    requirements(spec, volumes)
+    requirements(service, volumes)
         .iter()
         .all(|requirement| requirement.is_met_by(machine))
 }
@@ -118,19 +117,19 @@ pub(super) fn machine_satisfies(
 /// Service that is waiting, so every candidate that meets the requirements is
 /// stale or blocked by a Machine port.
 pub(super) fn waiting_reason(
-    spec: &ServiceSpec,
+    service: &Service,
     desired: &DesiredState,
     live: &BTreeSet<String>,
     reserved: &ReservedPort,
 ) -> String {
-    if let Some(secret) = missing_secret(spec, &desired.secrets) {
+    if let Some(secret) = missing_secret(service, &desired.secrets) {
         return format!("no Secret named '{secret}'");
     }
     let mut candidates: Vec<&MachineRecord> = desired.machines.values().collect();
-    for requirement in requirements(spec, &desired.volumes) {
+    for requirement in requirements(service, &desired.volumes) {
         candidates.retain(|m| requirement.is_met_by(m));
         if candidates.is_empty() {
-            return requirement.unmet_reason(spec);
+            return requirement.unmet_reason(service);
         }
     }
     // Each Machine left standing has something in the way of its own: a Machine port
@@ -139,7 +138,7 @@ pub(super) fn waiting_reason(
     let mut reasons = Vec::new();
     let mut silent = Vec::new();
     for machine in candidates {
-        if let Some(conflict) = desired.port_conflict(&machine.name, spec, reserved) {
+        if let Some(conflict) = desired.port_conflict(&machine.name, service, reserved) {
             reasons.push(conflict);
         } else if !live.contains(&machine.name) {
             silent.push(machine.name.as_str());
@@ -152,22 +151,22 @@ pub(super) fn waiting_reason(
 }
 
 impl DesiredState {
-    /// Whether `machine` can take the Service `spec` declares: every Secret it
+    /// Whether `machine` can take `service`: every Secret it
     /// references exists, the Machine meets its requirements, and its Machine
     /// ports are free there. Whether the Machine is live is not asked: a Service
     /// stays on a stale one. [`waiting_reason`] explains a no.
     pub(super) fn can_host(
         &self,
         machine: &str,
-        spec: &ServiceSpec,
+        service: &Service,
         reserved: &ReservedPort,
     ) -> bool {
-        missing_secret(spec, &self.secrets).is_none()
+        missing_secret(service, &self.secrets).is_none()
             && self
                 .machines
                 .get(machine)
-                .is_some_and(|m| machine_satisfies(m, spec, &self.volumes))
-            && self.port_conflict(machine, spec, reserved).is_none()
+                .is_some_and(|m| machine_satisfies(m, service, &self.volumes))
+            && self.port_conflict(machine, service, reserved).is_none()
     }
 
     /// Place every Service that has no Machine yet on one of the `live` Machines: a
@@ -184,22 +183,22 @@ impl DesiredState {
     ) -> bool {
         let mut loads: BTreeMap<String, usize> =
             self.machines.keys().map(|m| (m.clone(), 0)).collect();
-        for machine in self.services.values().filter_map(|s| s.machine.as_ref()) {
-            *loads.entry(machine.clone()).or_default() += 1;
+        for machine in self.services.values().filter_map(Service::machine) {
+            *loads.entry(machine.to_string()).or_default() += 1;
         }
-        let waiting: Vec<ServiceSpec> = self
+        let waiting: Vec<Service> = self
             .services
             .values()
-            .filter(|s| s.machine.is_none())
-            .map(|s| s.spec.clone())
+            .filter(|s| s.machine().is_none())
+            .cloned()
             .collect();
 
         let mut placed = false;
-        for spec in waiting {
+        for service in waiting {
             // The first of equal loads, and `loads` is in name order.
             let Some((machine, load)) = loads
                 .iter_mut()
-                .filter(|(m, _)| live.contains(*m) && self.can_host(m, &spec, reserved))
+                .filter(|(m, _)| live.contains(*m) && self.can_host(m, &service, reserved))
                 .min_by_key(|(_, load)| **load)
             else {
                 // It stays unassigned; `service ls` explains why.
@@ -207,9 +206,9 @@ impl DesiredState {
             };
             *load += 1;
             self.services
-                .get_mut(&spec.name)
+                .get_mut(service.name())
                 .expect("the waiting Services come from here")
-                .machine = Some(machine.clone());
+                .assign(machine.clone());
             placed = true;
         }
         placed

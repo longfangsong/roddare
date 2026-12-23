@@ -1,8 +1,7 @@
 //! What the Desired state holds: a record of everything an operator declared and
-//! every Machine that joined. Only the Coordinator knows these; a Keeper sees
-//! the [`ServiceSpec`]s it is assigned.
+//! every Machine that joined, except for Services, which are in [`super::service`].
+//! Only the Coordinator knows these.
 
-use crate::domain::ServiceSpec;
 use roddare_sdk::VolumeState;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -63,15 +62,6 @@ impl std::fmt::Debug for Secret {
             .field("name", &self.name)
             .finish_non_exhaustive()
     }
-}
-
-/// A Service in the Desired state: its declaration plus where it is assigned.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Service {
-    pub spec: ServiceSpec,
-    /// The Machine this Service is assigned to; `None` while it waits to be placed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub machine: Option<String>,
 }
 
 /// A Machine in the Desired state.

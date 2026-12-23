@@ -46,14 +46,14 @@ pub fn dns_entries(desired: &DesiredState, observed: &ObservedState) -> Vec<DnsE
         .services
         .values()
         .filter_map(|svc| {
-            let machine = svc.machine.as_deref()?;
+            let machine = svc.machine()?;
             // Only resolve services whose Instance is actually running.
-            let report = observed.instances_of(machine).get(&svc.spec.name)?;
+            let report = observed.instances_of(machine).get(svc.name())?;
             if report.phase != InstancePhase::Running {
                 return None;
             }
             Some(DnsEntry {
-                name: svc.spec.name.clone(),
+                name: svc.name().to_string(),
                 ipv4: report.ipv4.clone()?,
                 ipv6: report.ipv6.clone(),
             })
@@ -71,8 +71,7 @@ pub fn unreported_services(desired: &DesiredState, observed: &ObservedState) -> 
         .services
         .iter()
         .filter(|(_, svc)| {
-            svc.machine
-                .as_deref()
+            svc.machine()
                 .is_some_and(|m| observed.last_heartbeat(m).is_none())
         })
         .map(|(name, _)| name.clone())

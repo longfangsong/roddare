@@ -129,7 +129,7 @@ async fn a_service_waits_until_its_machine_is_heard_from() {
         .await;
     assert_eq!(reply.unwrap().unwrap().services[0].name, "web");
     let saved = state_file::load(&path).await.unwrap();
-    assert_eq!(saved.services["web"].machine.as_deref(), Some("m1"));
+    assert_eq!(saved.services["web"].machine(), Some("m1"));
     std::fs::remove_file(&path).unwrap();
 }
 
@@ -163,7 +163,7 @@ async fn a_heartbeat_that_cannot_be_saved_places_nothing_and_the_next_one_retrie
     let reply = heartbeat().await.unwrap().unwrap();
     assert_eq!(reply.services[0].name, "web");
     let saved = state_file::load(&path).await.unwrap();
-    assert_eq!(saved.services["web"].machine.as_deref(), Some("m1"));
+    assert_eq!(saved.services["web"].machine(), Some("m1"));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
