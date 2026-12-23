@@ -3,7 +3,7 @@
 //! Instance alive through the restart policy in [`crate::domain::restart`].
 
 use super::{PortForwarding, SharedKeeperState, VolumeAssignment};
-use crate::domain::reconcile::{self, Decision};
+use crate::domain::instance_diff::{self, InstanceAction};
 use crate::domain::restart::{RestartAction, RestartTracker};
 use crate::domain::{InstancePhase, InstanceReport, ServiceSpec};
 use crate::infra::{container, network};
@@ -54,11 +54,11 @@ impl Keeper {
             }
         }
 
-        // The decision (domain), then its execution.
-        let decisions = reconcile::decide(&assigned, &observed);
-        for (svc_name, decision) in &decisions {
+        // What to do (domain), then doing it.
+        let actions = instance_diff::diff(&assigned, &observed);
+        for (svc_name, action) in &actions {
             // One Service that fails must not keep the others from being tended.
-            if let Err(e) = self.execute(svc_name, decision, shared, trackers).await {
+            if let Err(e) = self.execute(svc_name, action, shared, trackers).await {
                 eprintln!(
                     "roddare: cannot reconcile '{svc_name}' on {}: {e:#}",
                     self.machine
@@ -102,16 +102,16 @@ impl Keeper {
         Ok(())
     }
 
-    /// Carry out the decision about one Service.
+    /// Carry out the action for one Service.
     async fn execute(
         &self,
         svc_name: &str,
-        decision: &Decision,
+        action: &InstanceAction,
         shared: &SharedKeeperState,
         trackers: &mut HashMap<String, RestartTracker>,
     ) -> Result<()> {
-        match decision {
-            Decision::Remove => {
+        match action {
+            InstanceAction::Remove => {
                 eprintln!(
                     "roddare: removing Instance of '{svc_name}' from {}",
                     self.machine
@@ -120,7 +120,7 @@ impl Keeper {
                 crate::infra::logs::remove_instance_logs(&self.state_dir, svc_name)?;
                 trackers.remove(svc_name);
             }
-            Decision::Replace(spec) => {
+            InstanceAction::Replace(spec) => {
                 // The Service changed: replace the Instance (story 20).
                 eprintln!(
                     "roddare: replacing Instance of '{svc_name}' on {}",
@@ -130,8 +130,8 @@ impl Keeper {
                 trackers.remove(svc_name);
                 self.create_new_instance(spec, shared, trackers).await;
             }
-            Decision::Create(spec) => self.create_new_instance(spec, shared, trackers).await,
-            Decision::Keep => {
+            InstanceAction::Create(spec) => self.create_new_instance(spec, shared, trackers).await,
+            InstanceAction::Keep => {
                 self.tend_running_instance(svc_name, shared, trackers)
                     .await?;
             }
@@ -261,8 +261,7 @@ impl Keeper {
         match container::state(svc_name)? {
             container::ContainerState::Running => {
                 let tracker = trackers.entry(svc_name.to_string()).or_default();
-                let action = tracker.observe_running(Instant::now());
-                if action == RestartAction::Stable {
+                if tracker.observe_running(Instant::now()) {
                     eprintln!(
                         "roddare: Instance of '{svc_name}' on {} running stably; back-off reset",
                         self.machine
@@ -318,11 +317,8 @@ impl Keeper {
                             }
                             restarts
                         }
-                        RestartAction::WaitingBackoff { .. } => {
+                        RestartAction::Wait { .. } => {
                             trackers.get(svc_name).map(|t| t.restarts()).unwrap_or(0)
-                        }
-                        RestartAction::Stable | RestartAction::Running => {
-                            unreachable!("observe_exited never reports running actions")
                         }
                     }
                 };

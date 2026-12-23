@@ -413,12 +413,11 @@ fn label_changes_apply_and_reject_detected_labels() {
         Some("linux")
     );
 
-    // An unknown Machine reports "does not exist" rather than panicking.
-    assert!(
-        !state
-            .apply_label_changes("nope", BTreeMap::new(), vec![])
-            .unwrap()
-    );
+    // An unknown Machine is refused rather than panicking.
+    assert!(matches!(
+        state.apply_label_changes("nope", BTreeMap::new(), vec![]),
+        Err(Refusal::NotFound(_))
+    ));
 }
 
 #[test]
@@ -449,17 +448,20 @@ fn create_rejects_duplicates_and_update_clears_bad_assignment() {
         }],
         ..spec("web")
     };
-    assert!(state.update_service("web", gpu_only).unwrap());
+    state.update_service(gpu_only).unwrap();
     assert_eq!(state.services["web"].machine, None);
     place(&mut state);
     assert_eq!(state.services["web"].machine.as_deref(), Some("m2"));
 
     // An update that still fits keeps the assignment.
-    assert!(state.update_service("web", spec("web")).unwrap());
+    state.update_service(spec("web")).unwrap();
     assert_eq!(state.services["web"].machine.as_deref(), Some("m2"));
 
-    assert!(!state.delete_service("nope"));
-    assert!(state.delete_service("web"));
+    assert!(matches!(
+        state.delete_service("nope"),
+        Err(Refusal::NotFound(_))
+    ));
+    state.delete_service("web").unwrap();
 }
 
 #[test]
@@ -635,9 +637,9 @@ fn dns_entries_skip_running_instances_with_no_bridge_ip_yet() {
 #[test]
 fn joining_machines_are_handed_distinct_subnet_indices() {
     let mut state = DesiredState::default();
-    state.join_machine("m1".into(), BTreeMap::new());
-    state.join_machine("m2".into(), BTreeMap::new());
-    state.join_machine("m3".into(), BTreeMap::new());
+    state.join_machine("m1".into(), BTreeMap::new()).unwrap();
+    state.join_machine("m2".into(), BTreeMap::new()).unwrap();
+    state.join_machine("m3".into(), BTreeMap::new()).unwrap();
 
     let indices: Vec<Option<u8>> = ["m1", "m2", "m3"]
         .iter()
@@ -647,7 +649,7 @@ fn joining_machines_are_handed_distinct_subnet_indices() {
 
     // Rejoining keeps the index: a Keeper restart must not move its Instances
     // to another subnet and invalidate every DNS entry in the cluster.
-    state.join_machine("m2".into(), BTreeMap::new());
+    state.join_machine("m2".into(), BTreeMap::new()).unwrap();
     assert_eq!(state.machines["m2"].subnet_index, Some(2));
 }
 
@@ -657,7 +659,7 @@ fn routing_peers_list_every_other_machine_that_has_reported_an_ip() {
     // rather than being inserted directly.
     let mut desired = DesiredState::default();
     for name in ["m1", "m2", "m3"] {
-        desired.join_machine(name.into(), BTreeMap::new());
+        desired.join_machine(name.into(), BTreeMap::new()).unwrap();
     }
     let mut observed = ObservedState::default();
     let now = SystemTime::now();
@@ -894,7 +896,7 @@ fn updating_a_service_into_a_claimed_port_moves_it_off_that_machine() {
     // b now claims the port a already has on m1: b's assignment is cleared and
     // placement puts it on the other Machine.
     state
-        .update_service("b", with_ports(spec("b"), vec![port(3425)]))
+        .update_service(with_ports(spec("b"), vec![port(3425)]))
         .unwrap();
     assert_eq!(state.services["b"].machine, None);
     place(&mut state);
@@ -1078,7 +1080,7 @@ fn deleting_a_volume_in_use_is_refused_and_names_its_users() {
 
     // Removing the Service leaves the data (story 40): the Volume stays, and
     // can then be deleted on its own.
-    state.delete_service("web");
+    state.delete_service("web").unwrap();
     assert!(state.volumes.contains_key("data"));
     assert!(state.delete_volume("data").is_ok());
     assert!(state.volumes.is_empty());
@@ -1109,7 +1111,7 @@ fn access_keys_are_hashed_and_revocable() {
     state.create_access_key("laptop".into(), &key).unwrap();
     assert_eq!(state.verify_access_key(&key), Some("laptop"));
     assert!(state.create_access_key("laptop".into(), "x").is_err());
-    assert!(state.revoke_access_key("laptop"));
+    state.revoke_access_key("laptop").unwrap();
     assert_eq!(state.verify_access_key(&key), None);
 }
 
@@ -1258,7 +1260,7 @@ fn changing_a_declared_file_replaces_the_instance() {
         .unwrap();
     let before = state.services["web"].spec.spec_json();
     let changed = with_file(spec("web"), "/etc/app/config.yaml", "a: 2\n");
-    assert!(state.update_service("web", changed).unwrap());
+    state.update_service(changed).unwrap();
     assert_ne!(state.services["web"].spec.spec_json(), before);
 }
 
@@ -1303,7 +1305,9 @@ fn secrets_are_referenced_by_name_and_resolved_only_for_keepers() {
 
     // Replacing the Secret changes the resolved spec the Keeper receives, so
     // reconcile replaces the Instance and only the referencing Service.
-    assert!(state.update_secret("dynu-api-key", "new-key".into()));
+    state
+        .update_secret("dynu-api-key", "new-key".into())
+        .unwrap();
     let after = state.services_assigned_to("m1")[0].spec_json();
     assert_ne!(after, before);
     assert_eq!(
@@ -1352,7 +1356,7 @@ fn a_service_referencing_a_missing_secret_waits_until_it_exists() {
     assert_eq!(state.services["web"].machine.as_deref(), Some("m1"));
 
     // Removing it sends the Service back to waiting with the same reason.
-    assert!(state.delete_secret("missing"));
+    state.delete_secret("missing").unwrap();
     assert_eq!(state.services["web"].machine, None);
     assert_eq!(
         reason(&state.services["web"].spec, &state),
@@ -1377,8 +1381,11 @@ fn secrets_have_unique_usable_names_and_round_trip_persistence() {
             "secret name {bad:?} should be rejected"
         );
     }
-    assert!(state.update_secret("key", "v2".into()));
-    assert!(!state.update_secret("nope", "v".into()));
+    state.update_secret("key", "v2".into()).unwrap();
+    assert!(matches!(
+        state.update_secret("nope", "v".into()),
+        Err(Refusal::NotFound(_))
+    ));
     assert_eq!(state.secrets["key"].value, "v2");
 }
 
@@ -1701,7 +1708,7 @@ fn two_services_pinned_to_one_machine_port_are_refused_before_either_is_placed()
     let err = state.create_service(pinned("b")).unwrap_err();
     assert!(matches!(err, Refusal::Conflict(_)), "{err}");
     // Neither the holder itself nor a Service free to go elsewhere is in the way.
-    assert!(state.update_service("a", pinned("a")).unwrap());
+    state.update_service(pinned("a")).unwrap();
     let free = with_ports(spec("c"), vec![port(3425)]);
     state.create_service(free).unwrap();
 
@@ -1750,4 +1757,69 @@ fn only_what_was_never_reported_is_called_unreported() {
     assert_eq!(unreported_services(&state, &observed), ["on-m2"]);
     assert_eq!(unreported_subnets(&state, &observed, "m1"), [2]);
     assert!(unreported_subnets(&state, &observed, "m2").is_empty());
+}
+
+#[test]
+fn machine_and_access_key_names_fit_in_a_url_path() {
+    let mut state = DesiredState::default();
+    for good in ["m1", "node-1.lan", "Build_2"] {
+        state.join_machine(good.into(), BTreeMap::new()).unwrap();
+        state.create_access_key(good.into(), "secret").unwrap();
+    }
+    for bad in ["", " ", "a/b", "..", ".hidden", "a?b", "a b"] {
+        let refusals = [
+            state.join_machine(bad.into(), BTreeMap::new()),
+            state.create_access_key(bad.into(), "secret"),
+            state.create_volume("data".into(), bad.into()),
+        ];
+        for refusal in refusals {
+            assert!(matches!(refusal, Err(Refusal::Invalid(_))), "{bad:?}");
+        }
+    }
+    assert_eq!(state.machines.len(), 3);
+    assert_eq!(state.access_keys.len(), 3);
+    assert!(state.volumes.is_empty());
+}
+
+#[test]
+fn a_machine_the_cluster_already_has_rejoins_whatever_its_name() {
+    let mut state = state_with_machines(&["my machine"]);
+    state
+        .join_machine("my machine".into(), BTreeMap::new())
+        .unwrap();
+    assert_eq!(state.machines["my machine"].subnet_index, Some(1));
+}
+
+#[test]
+fn a_machine_that_no_subnet_is_left_for_is_refused() {
+    let mut state = DesiredState::default();
+    for n in 1..=254 {
+        state
+            .join_machine(format!("m{n}"), BTreeMap::new())
+            .unwrap();
+    }
+    let refusal = state.join_machine("one-too-many".into(), BTreeMap::new());
+    assert!(matches!(refusal, Err(Refusal::Conflict(_))), "{refusal:?}");
+    assert!(!state.machines.contains_key("one-too-many"));
+    // The ones that have a subnet still rejoin, and keep it.
+    state.join_machine("m7".into(), BTreeMap::new()).unwrap();
+    assert_eq!(state.machines["m7"].subnet_index, Some(7));
+}
+
+#[test]
+fn printing_the_desired_state_does_not_show_a_secret() {
+    let mut state = DesiredState::default();
+    state.create_secret("key".into(), "hunter2".into()).unwrap();
+    let printed = format!("{state:?}");
+    assert!(printed.contains("key"), "{printed}");
+    assert!(!printed.contains("hunter2"), "{printed}");
+}
+
+#[test]
+fn a_lan_address_is_kept_by_family_and_compared_by_value() {
+    let mut observed = ObservedState::default();
+    let ipv6 = || Some("2001:DB8::1".to_string());
+    observed.record_lan_addresses("m1".into(), ipv6(), ipv6());
+    assert_eq!(observed.lan_ipv4_of("m1"), None);
+    assert!(observed.has_lan_address("2001:db8::1".parse().unwrap()));
 }

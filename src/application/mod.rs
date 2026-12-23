@@ -5,7 +5,7 @@
 //!   the two states, manages concurrency and persistence around them, and
 //!   serves the HTTP/JSON API.
 //! - [`keeper`]: the Keeper role's application service — it heartbeats to the
-//!   Coordinator and executes reconciliation decisions against Docker.
+//!   Coordinator and uses runc to carry out the actions the domain decides on.
 //!
 //! Everything here is orchestration; all cluster rules live in `domain/`, and
 //! all container-runtime mechanisms (image pull, network setup, execution) live

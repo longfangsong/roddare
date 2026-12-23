@@ -111,7 +111,7 @@ _Avoid_: Token, account, user, role
 - Submitting a declaration file creates what is new and replaces what it declares, and touches nothing else
 - A declaration in a file is complete: a field the file leaves out is dropped from the **Desired state**, while an object the file leaves out is untouched
 - Removing a declaration from a file does not remove it from the cluster; removing a **Service**, **Task** or **Volume** is an explicit act
-- A declaration file takes effect as a whole: if one of its objects is rejected, nothing changes
+- A declaration file takes effect as a whole: if one of its objects is refused, nothing changes
 - The order of objects in a declaration file does not matter; a **Volume** it declares exists before the **Services** and **Tasks** that mount it
 - When a **Machine** fails, its non-pinned **Services** are started on other **Machines**, with no promised recovery time
 - A **Service** name is unique across the whole cluster and is the name other **Services** reach it by; a **Volume**, **Task** or **Secret** may carry the same name as a **Service**

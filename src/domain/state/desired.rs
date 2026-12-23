@@ -4,8 +4,8 @@
 //! state too live in [`super`].
 
 use super::placement::{
-    machine_satisfies, missing_secret, pin_of, validate_secret_name, validate_spec,
-    validate_volume_name,
+    machine_satisfies, missing_secret, pin_of, validate_access_key_name, validate_machine_name,
+    validate_secret_name, validate_spec, validate_volume_name,
 };
 use crate::domain::{
     AccessKeyRecord, EnvValue, MachinePort, MachineRecord, PortProtocol, Refusal, Secret, Service,
@@ -70,11 +70,7 @@ impl DesiredState {
     /// Create a named Access key. Only the SHA-256 hash of `secret` is kept.
     /// Names must be unique.
     pub fn create_access_key(&mut self, name: String, secret: &str) -> Result<(), Refusal> {
-        if name.trim().is_empty() {
-            return Err(Refusal::Invalid(
-                "Access key name must not be empty".to_string(),
-            ));
-        }
+        validate_access_key_name(&name).map_err(Refusal::Invalid)?;
         if self.access_keys.contains_key(&name) {
             return Err(Refusal::Conflict(format!(
                 "Access key '{name}' already exists"
@@ -90,9 +86,12 @@ impl DesiredState {
         Ok(())
     }
 
-    /// Revoke an Access key by name. Returns whether it existed.
-    pub fn revoke_access_key(&mut self, name: &str) -> bool {
-        self.access_keys.remove(name).is_some()
+    /// Revoke an Access key by name.
+    pub fn revoke_access_key(&mut self, name: &str) -> Result<(), Refusal> {
+        match self.access_keys.remove(name) {
+            Some(_) => Ok(()),
+            None => Err(Refusal::not_found("Access key", name)),
+        }
     }
 
     /// The name of the Access key matching `secret`, if any.
@@ -106,37 +105,40 @@ impl DesiredState {
 
     /// A Keeper joins under its Machine name. Rejoining under an existing
     /// name is the same Machine reconnecting; labels merge, so operator-set
-    /// ones survive a Keeper restart.
-    pub fn join_machine(&mut self, name: String, labels: BTreeMap<String, String>) {
-        let needs_index = match self.machines.get(&name) {
-            Some(m) => m.subnet_index.is_none(),
-            None => true,
-        };
-        // Computed before any mutable borrow of `machines` is live:
-        // `next_free_subnet_index` reads every Machine's index.
-        let index = if needs_index {
-            next_free_subnet_index(&self.machines)
-        } else {
-            None
-        };
-
-        // The entry is created under the Machine's own name; `or_insert_with`
-        // cannot see it, so the name is filled in here rather than left empty.
+    /// ones survive a Keeper restart. A Machine that no subnet is left for is
+    /// refused: no Instance could run on it.
+    pub fn join_machine(
+        &mut self,
+        name: String,
+        labels: BTreeMap<String, String>,
+    ) -> Result<(), Refusal> {
+        self.check_machine_name(&name)?;
+        let subnet_index = self
+            .machines
+            .get(&name)
+            .and_then(|m| m.subnet_index)
+            .or_else(|| next_free_subnet_index(&self.machines))
+            .ok_or_else(|| Refusal::Conflict(format!("no subnet is left for Machine '{name}'")))?;
         let machine = self
             .machines
             .entry(name.clone())
             .or_insert_with(|| MachineRecord {
-                name: String::new(),
+                name,
                 labels: BTreeMap::new(),
                 subnet_index: None,
             });
-        machine.name = name;
-        for (k, v) in labels {
-            machine.labels.insert(k, v);
+        machine.subnet_index = Some(subnet_index);
+        machine.labels.extend(labels);
+        Ok(())
+    }
+
+    /// Refuse a Machine name the cluster cannot use. One it already has is let
+    /// through, so that Machine can always rejoin.
+    fn check_machine_name(&self, name: &str) -> Result<(), Refusal> {
+        if self.machines.contains_key(name) {
+            return Ok(());
         }
-        if needs_index {
-            machine.subnet_index = index;
-        }
+        validate_machine_name(name).map_err(Refusal::Invalid)
     }
 
     /// Declare a Service. A duplicate name is rejected (story 19). The new
@@ -172,34 +174,28 @@ impl DesiredState {
         Ok(())
     }
 
-    /// Replace a Service's declaration. If the new constraints no longer fit
-    /// the current Machine, the assignment is cleared so the Service is
-    /// placed again (story 20). Returns whether the Service exists.
-    pub fn update_service(&mut self, name: &str, spec: ServiceSpec) -> Result<bool, Refusal> {
+    /// Replace the declaration of the Service `spec` names. If its Machine can
+    /// no longer take it, the assignment is cleared so the Service is placed
+    /// again (story 20).
+    pub fn update_service(&mut self, spec: ServiceSpec) -> Result<(), Refusal> {
         validate_spec(&spec, &self.volumes).map_err(Refusal::Invalid)?;
-        let Some(current) = self.services.get(name) else {
-            return Ok(false);
+        let Some(current) = self.services.get(&spec.name) else {
+            return Err(Refusal::not_found("service", &spec.name));
         };
-        let machine = current.machine.clone();
         self.check_pinned_ports(&spec)?;
-        // The current assignment survives only if the Machine still fits the
-        // new declaration — including its Machine ports, which another Service
-        // there may already claim — and every Secret it references exists.
-        let secrets_ok = missing_secret(&spec, &self.secrets).is_none();
-        let still_fits = machine.as_ref().is_none_or(|m| {
-            secrets_ok
-                && self
-                    .machines
-                    .get(m)
-                    .is_some_and(|machine| machine_satisfies(machine, &spec, &self.volumes))
-                && self.port_conflict(m, &spec).is_none()
-        });
-        let svc = self.services.get_mut(name).expect("looked up just above");
+        let still_fits = current
+            .machine
+            .as_deref()
+            .is_some_and(|machine| self.can_host(machine, &spec));
+        let svc = self
+            .services
+            .get_mut(&spec.name)
+            .expect("looked up just above");
         if !still_fits {
             svc.machine = None;
         }
         svc.spec = spec;
-        Ok(true)
+        Ok(())
     }
 
     /// Refuse a declaration pinned to a Machine where one of its Machine ports is
@@ -218,6 +214,19 @@ impl DesiredState {
             Some(conflict) => Err(Refusal::Conflict(conflict)),
             None => Ok(()),
         }
+    }
+
+    /// Whether `machine` can take the Service `spec` declares: every Secret it
+    /// references exists, the Machine meets its requirements, and its Machine
+    /// ports are free there. Whether the Machine is live is not asked: a Service
+    /// stays on a stale one. [`super::placement::waiting_reason`] explains a no.
+    pub(super) fn can_host(&self, machine: &str, spec: &ServiceSpec) -> bool {
+        missing_secret(spec, &self.secrets).is_none()
+            && self
+                .machines
+                .get(machine)
+                .is_some_and(|m| machine_satisfies(m, spec, &self.volumes))
+            && self.port_conflict(machine, spec).is_none()
     }
 
     /// What keeps `spec`'s Machine ports off `machine` right now, if anything.
@@ -261,11 +270,14 @@ impl DesiredState {
         })
     }
 
-    /// Remove a Service. Returns whether it existed. Its Instance is removed
-    /// by its Keeper at the next heartbeat, when it stops being assigned. Its
-    /// Volumes are untouched (story 40).
-    pub fn delete_service(&mut self, name: &str) -> bool {
-        self.services.remove(name).is_some()
+    /// Remove a Service. Its Instance is removed by its Keeper at the next
+    /// heartbeat, when it stops being assigned. Its Volumes are untouched
+    /// (story 40).
+    pub fn delete_service(&mut self, name: &str) -> Result<(), Refusal> {
+        match self.services.remove(name) {
+            Some(_) => Ok(()),
+            None => Err(Refusal::not_found("service", name)),
+        }
     }
 
     /// Declare a Volume on a Machine (story 38). The Machine need not have
@@ -277,6 +289,7 @@ impl DesiredState {
     /// new Volume's Services have written.
     pub fn create_volume(&mut self, name: String, machine: String) -> Result<(), Refusal> {
         validate_volume_name(&name).map_err(Refusal::Invalid)?;
+        self.check_machine_name(&machine)?;
         if self.volumes.contains_key(&name) {
             return Err(Refusal::Conflict(format!("volume '{name}' already exists")));
         }
@@ -290,7 +303,7 @@ impl DesiredState {
     /// Service. The data itself is deleted by the Volume's Keeper.
     pub fn delete_volume(&mut self, name: &str) -> Result<(), Refusal> {
         let Some(volume) = self.volumes.get(name) else {
-            return Err(Refusal::NotFound(format!("volume '{name}' does not exist")));
+            return Err(Refusal::not_found("volume", name));
         };
         let machine = volume.machine.clone();
         let users = self.volume_users(name);
@@ -361,27 +374,27 @@ impl DesiredState {
         Ok(())
     }
 
-    /// Replace a Secret's value. Returns whether the Secret existed.
-    pub fn update_secret(&mut self, name: &str, value: String) -> bool {
+    /// Replace a Secret's value.
+    pub fn update_secret(&mut self, name: &str, value: String) -> Result<(), Refusal> {
         let Some(secret) = self.secrets.get_mut(name) else {
-            return false;
+            return Err(Refusal::not_found("secret", name));
         };
         secret.value = value;
-        true
+        Ok(())
     }
 
     /// Remove a Secret. Services that referenced it wait until it exists again,
-    /// so their assignment is cleared. Returns whether the Secret existed.
-    pub fn delete_secret(&mut self, name: &str) -> bool {
+    /// so their assignment is cleared.
+    pub fn delete_secret(&mut self, name: &str) -> Result<(), Refusal> {
         if self.secrets.remove(name).is_none() {
-            return false;
+            return Err(Refusal::not_found("secret", name));
         }
         for svc in self.services.values_mut() {
             if spec_references_secret(&svc.spec, name) {
                 svc.machine = None;
             }
         }
-        true
+        Ok(())
     }
 
     /// The Services that reference one Secret, in name order.
@@ -394,14 +407,13 @@ impl DesiredState {
     }
 
     /// Add or remove operator-set labels on a Machine. `os` and `arch` are
-    /// detected by the Machine's Keeper and cannot be set by hand. Returns
-    /// whether the Machine exists.
+    /// detected by the Machine's Keeper and cannot be set by hand.
     pub fn apply_label_changes(
         &mut self,
         name: &str,
         add: BTreeMap<String, String>,
         remove: Vec<String>,
-    ) -> Result<bool, Refusal> {
+    ) -> Result<(), Refusal> {
         let mut rejected = Vec::new();
         for key in add.keys().chain(remove.iter()) {
             if key == "os" || key == "arch" {
@@ -415,7 +427,7 @@ impl DesiredState {
             )));
         }
         let Some(machine) = self.machines.get_mut(name) else {
-            return Ok(false);
+            return Err(Refusal::machine_not_joined(name));
         };
         for (k, v) in add {
             machine.labels.insert(k, v);
@@ -423,7 +435,7 @@ impl DesiredState {
         for k in remove {
             machine.labels.remove(&k);
         }
-        Ok(true)
+        Ok(())
     }
 
     /// Merge the labels a Keeper detects (`os`, `arch`) into its Machine.
@@ -492,12 +504,6 @@ impl DesiredState {
 
         // Volumes before Services, so a Service may mount one the file declares.
         for volume in &volumes {
-            if volume.machine.trim().is_empty() {
-                return Err(Refusal::Invalid(format!(
-                    "volume '{}' needs a Machine",
-                    volume.name
-                )));
-            }
             match working.volumes.get(&volume.name) {
                 Some(current) if current.machine == volume.machine => {}
                 Some(current) => {
@@ -516,7 +522,7 @@ impl DesiredState {
             match working.services.get(&service.name) {
                 Some(current) if current.spec == *service => {}
                 Some(_) => {
-                    working.update_service(&service.name, service.clone())?;
+                    working.update_service(service.clone())?;
                     change.insert(Declaration::Service(service.clone()).label());
                 }
                 None => {
@@ -539,7 +545,9 @@ impl DesiredState {
         let (volumes, services) = split_declarations(declarations).map_err(Refusal::Invalid)?;
         let mut working = self.clone();
         for service in &services {
-            working.delete_service(&service.name);
+            if working.services.contains_key(&service.name) {
+                working.delete_service(&service.name)?;
+            }
         }
         for volume in &volumes {
             if working.volumes.contains_key(&volume.name) {
