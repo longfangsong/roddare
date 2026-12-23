@@ -3,11 +3,9 @@
 
 use anyhow::{Context, Result, bail};
 use axum::serve::Listener;
-use roddare_wire::pem;
 use rustls::ServerConfig;
-use rustls::pki_types::{
-    CertificateDer, PrivateKeyDer, PrivatePkcs1KeyDer, PrivatePkcs8KeyDer, PrivateSec1KeyDer,
-};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::time::Duration;
@@ -30,28 +28,14 @@ pub struct TlsListener {
 
 impl TlsListener {
     pub fn new(inner: TcpListener, cert_path: &Path, key_path: &Path) -> Result<Self> {
-        let cert_pem = std::fs::read_to_string(cert_path)
+        let certs = CertificateDer::pem_file_iter(cert_path)
+            .and_then(|certs| certs.collect::<Result<Vec<_>, _>>())
             .with_context(|| format!("reading TLS certificate {}", cert_path.display()))?;
-        let key_pem = std::fs::read_to_string(key_path)
-            .with_context(|| format!("reading TLS key {}", key_path.display()))?;
-
-        let certs: Vec<CertificateDer<'static>> = pem::blocks(&cert_pem, "CERTIFICATE")
-            .into_iter()
-            .map(CertificateDer::from)
-            .collect();
         if certs.is_empty() {
             bail!("no CERTIFICATE block in {}", cert_path.display());
         }
-
-        let key = if let Some(bytes) = pem::blocks(&key_pem, "PRIVATE KEY").into_iter().next() {
-            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(bytes))
-        } else if let Some(bytes) = pem::blocks(&key_pem, "RSA PRIVATE KEY").into_iter().next() {
-            PrivateKeyDer::Pkcs1(PrivatePkcs1KeyDer::from(bytes))
-        } else if let Some(bytes) = pem::blocks(&key_pem, "EC PRIVATE KEY").into_iter().next() {
-            PrivateKeyDer::Sec1(PrivateSec1KeyDer::from(bytes))
-        } else {
-            bail!("no private key block in {}", key_path.display());
-        };
+        let key = PrivateKeyDer::from_pem_file(key_path)
+            .with_context(|| format!("reading TLS key {}", key_path.display()))?;
 
         let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let config = ServerConfig::builder_with_provider(provider)

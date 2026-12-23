@@ -7,6 +7,7 @@ edition = "2024"
 anyhow = "1.0.105"
 bytes = "1"
 clap = { version = "4.6.10", features = ["derive", "env"] }
+hickory-resolver = { version = "0.26.4", default-features = false, features = ["system-config", "tokio"] }
 http = "1"
 http-body = "1"
 http-body-util = "0.1"
@@ -15,7 +16,6 @@ hyper-util = { version = "0.1", features = ["tokio", "client-legacy", "http1", "
 instant-acme = "0.8.6"
 reqwest = { version = "0.13.5", features = ["json"] }
 roddare-sdk = { path = "../roddare-sdk" }
-roddare-wire = { path = "../roddare-wire" }
 rustls = "0.23"
 sanitise-file-name = "1.0.0"
 serde = { version = "1.0.230", features = ["derive"] }

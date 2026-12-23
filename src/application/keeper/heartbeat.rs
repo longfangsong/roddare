@@ -4,8 +4,8 @@
 use super::{Config, KeeperState, MachineNetwork, SharedKeeperState, VolumeAssignment};
 use crate::domain::{DnsEntry, InstanceReport, RoutingPeer, ServiceSpec};
 use crate::infra::dns;
+use crate::infra::private_file::write_private;
 use anyhow::{Context, Result};
-use roddare_wire::private_file::write_private;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;

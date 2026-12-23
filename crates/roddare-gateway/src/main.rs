@@ -12,6 +12,7 @@ mod certs;
 mod config;
 mod dns;
 mod domain;
+mod private_file;
 mod propagation;
 mod runtime;
 

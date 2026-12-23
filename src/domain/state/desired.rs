@@ -11,9 +11,9 @@ use crate::domain::{
     AccessKeyRecord, EnvValue, MachinePort, MachineRecord, PortProtocol, Refusal, Secret, Service,
     ServiceSpec, Volume,
 };
+use crate::infra::private_file::write_private;
 use anyhow::{Context, Result};
 use roddare_sdk::{Declaration, DeclarationDiff, VolumeRequest};
-use roddare_wire::private_file::write_private;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
