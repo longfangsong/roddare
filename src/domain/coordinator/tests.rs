@@ -993,7 +993,20 @@ fn a_service_must_mount_a_declared_volume_at_a_usable_path() {
         .to_string();
     assert!(err.contains("no Volume named 'nope'"), "{err}");
 
-    for bad in ["config", "/", "/proc", "/dev/null", "/sys/fs", "/etc/hosts"] {
+    for bad in [
+        "config",
+        "/",
+        "//",
+        "/a/../proc",
+        "//proc",
+        "/a/./b",
+        "/proc",
+        "/dev/null",
+        "/sys/fs",
+        "/etc/hosts",
+        "/etc",
+        "/etc/",
+    ] {
         let err = state
             .create_service(with_mount(spec("a"), "data", bad), &elsewhere())
             .unwrap_err()
@@ -1011,6 +1024,56 @@ fn a_service_must_mount_a_declared_volume_at_a_usable_path() {
             .to_string()
             .contains("mounted twice")
     );
+}
+
+#[test]
+fn a_volume_never_hides_one_declared_before_it() {
+    let mut state = state_with_volume(&["m1"], "outer", "m1");
+    state.create_volume("inner".into(), "m1".into()).unwrap();
+    let mounts = |a: &str, b: &str| with_mount(with_mount(spec("a"), "outer", a), "inner", b);
+    for (first, second) in [
+        ("/data", "/data"),
+        ("/data", "/data/"),
+        ("/data/", "/data"),
+        ("/data/sub", "/data"),
+    ] {
+        let err = validate_spec(&mounts(first, second))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("would hide Volume 'outer'"), "{err}");
+    }
+    for (first, second) in [("/data", "/data/sub"), ("/data", "/data2"), ("/a/", "/b")] {
+        validate_spec(&mounts(first, second)).unwrap();
+    }
+}
+
+#[test]
+fn a_service_name_leaves_room_in_the_host_name() {
+    validate_spec(&spec(&"x".repeat(56))).unwrap();
+    assert!(validate_spec(&spec(&"x".repeat(57))).is_err());
+}
+
+#[test]
+fn environment_variables_are_ones_a_process_can_have() {
+    let with_env = |key: &str, value: &str| {
+        let mut spec = spec("a");
+        spec.env.insert(key.into(), EnvValue::Literal(value.into()));
+        spec
+    };
+    validate_spec(&with_env("A", "b=c d")).unwrap();
+    for (key, value) in [("", "v"), ("A=B", "v"), ("A\0", "v"), ("A", "v\0")] {
+        let refusal = validate_spec(&with_env(key, value));
+        assert!(refusal.is_err(), "{key:?}={value:?}");
+    }
+
+    let mut state = DesiredState::default();
+    let err = state
+        .create_secret("key".into(), "hunter2\0".into())
+        .unwrap_err()
+        .to_string();
+    assert!(!err.contains("hunter2"), "{err}");
+    state.create_secret("key".into(), "v".into()).unwrap();
+    assert!(state.update_secret("key", "v\0".into()).is_err());
 }
 
 #[test]

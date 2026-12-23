@@ -4,7 +4,7 @@
 //! the observed state too live in [`super::service_status`] and
 //! [`super::addressing`].
 
-use super::validation::{validate_dotted_name, validate_name, validate_spec};
+use super::validation::{validate_dotted_name, validate_env_value, validate_name, validate_spec};
 use super::{
     AccessKeyHash, AccessKeyRecord, MachineRecord, Refusal, ReservedPort, Secret, Service, Volume,
 };
@@ -292,6 +292,7 @@ impl DesiredState {
     /// but never returned by an API view.
     pub fn create_secret(&mut self, name: String, value: String) -> Result<(), Refusal> {
         validate_name("secret", &name)?;
+        validate_env_value(&format!("secret '{name}'"), &value)?;
         if self.secrets.contains_key(&name) {
             return Err(Refusal::Conflict(format!("secret '{name}' already exists")));
         }
@@ -301,6 +302,7 @@ impl DesiredState {
 
     /// Replace a Secret's value.
     pub fn update_secret(&mut self, name: &str, value: String) -> Result<(), Refusal> {
+        validate_env_value(&format!("secret '{name}'"), &value)?;
         let Some(secret) = self.secrets.get_mut(name) else {
             return Err(Refusal::not_found("secret", name));
         };

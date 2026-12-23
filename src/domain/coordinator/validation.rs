@@ -14,6 +14,10 @@ const RESERVED_PATHS: &[&str] = &["/proc", "/dev", "/sys", "/etc/resolv.conf", "
 /// state and in every heartbeat, so it stays small (PRD 0006).
 pub const MAX_DECLARED_FILE_BYTES: usize = 65536;
 
+/// The longest Service name: the Instance's host name is `roddare-<name>`, and Linux
+/// allows 64 bytes.
+const MAX_SERVICE_NAME_BYTES: usize = 56;
+
 fn invalid<T>(message: String) -> Result<T, Refusal> {
     Err(Refusal::Invalid(message))
 }
@@ -63,6 +67,11 @@ pub fn validate_spec(spec: &ServiceSpec) -> Result<(), Refusal> {
 
 fn validate_service_name(name: &str) -> Result<(), Refusal> {
     validate_name("service", name)?;
+    if name.len() > MAX_SERVICE_NAME_BYTES {
+        return invalid(format!(
+            "service name {name:?} is too long: the limit is {MAX_SERVICE_NAME_BYTES} characters"
+        ));
+    }
     if name.eq_ignore_ascii_case(roddare_sdk::COORDINATOR_NAME) {
         return invalid(format!(
             "service name {name:?} is reserved for the Coordinator"
@@ -84,11 +93,30 @@ fn validate_capabilities(capabilities: &[String]) -> Result<(), Refusal> {
 
 fn validate_env(env: &BTreeMap<String, EnvValue>) -> Result<(), Refusal> {
     for (key, value) in env {
-        if let EnvValue::Secret(reference) = value {
-            validate_name("secret", &reference.secret).map_err(|e| {
-                Refusal::Invalid(format!("environment variable {key:?} references an {e}"))
-            })?;
+        if key.is_empty() || key.contains(['=', '\0']) {
+            return invalid(format!(
+                "invalid environment variable name {key:?}: it must not be empty or contain = or a NUL byte"
+            ));
         }
+        match value {
+            EnvValue::Secret(reference) => {
+                validate_name("secret", &reference.secret).map_err(|e| {
+                    Refusal::Invalid(format!("environment variable {key:?} references an {e}"))
+                })?
+            }
+            EnvValue::Literal(value) => {
+                validate_env_value(&format!("environment variable {key:?}"), value)?
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Refuse a value no environment variable can hold. `what` it belongs to is named,
+/// not the value: it may be a Secret's.
+pub fn validate_env_value(what: &str, value: &str) -> Result<(), Refusal> {
+    if value.contains('\0') {
+        return invalid(format!("the value of {what} must not contain a NUL byte"));
     }
     Ok(())
 }
@@ -112,15 +140,20 @@ fn validate_ports(ports: &[MachinePort]) -> Result<(), Refusal> {
 
 fn validate_mounts(mounts: &[Mount]) -> Result<(), Refusal> {
     for (i, mount) in mounts.iter().enumerate() {
-        let path = mount.path.as_str();
-        if !path.starts_with('/') || path == "/" {
+        let path = mounted_at(mount);
+        validate_path(&format!("mount path of Volume '{}'", mount.volume), path)?;
+        if let Some(reserved) = RESERVED_PATHS.iter().find(|r| paths_overlap(r, path)) {
             return invalid(format!(
-                "mount path {path:?} of Volume '{}' must be an absolute path other than /",
-                mount.volume
+                "mount path {path:?} overlaps {reserved}, which roddare mounts itself"
             ));
         }
-        if RESERVED_PATHS.iter().any(|r| is_within(r, path)) {
-            return invalid(format!("mount path {path:?} is mounted by roddare itself"));
+        // Mounts are made in the order they are declared, so a Volume inside an
+        // earlier one is fine and the other way round is not.
+        if let Some(hidden) = mounts[..i].iter().find(|m| is_within(path, mounted_at(m))) {
+            return invalid(format!(
+                "mount path {path:?} of Volume '{}' would hide Volume '{}' at {:?}, declared before it",
+                mount.volume, hidden.volume, hidden.path
+            ));
         }
         if mounts[..i].iter().any(|m| m.volume == mount.volume) {
             return invalid(format!("Volume '{}' is mounted twice", mount.volume));
@@ -135,19 +168,7 @@ fn validate_mounts(mounts: &[Mount]) -> Result<(), Refusal> {
 fn validate_files(files: &[DeclaredFile], mounts: &[Mount]) -> Result<(), Refusal> {
     for (i, file) in files.iter().enumerate() {
         let path = file.path.as_str();
-        if !path.starts_with('/') || path == "/" || path.ends_with('/') {
-            return invalid(format!(
-                "Declared File path {path:?} must be an absolute path other than /, not ending in /"
-            ));
-        }
-        if path
-            .split('/')
-            .any(|segment| segment == "." || segment == "..")
-        {
-            return invalid(format!(
-                "Declared File path {path:?} must not contain . or .. segments"
-            ));
-        }
+        validate_path("Declared File path", path)?;
         if RESERVED_PATHS.iter().any(|r| paths_overlap(r, path)) {
             return invalid(format!(
                 "Declared File path {path:?} is mounted by roddare itself"
@@ -161,7 +182,7 @@ fn validate_files(files: &[DeclaredFile], mounts: &[Mount]) -> Result<(), Refusa
                 "Declared File path {path:?} overlaps another Declared File"
             ));
         }
-        if let Some(mount) = mounts.iter().find(|m| paths_overlap(&m.path, path)) {
+        if let Some(mount) = mounts.iter().find(|m| paths_overlap(mounted_at(m), path)) {
             return invalid(format!(
                 "Declared File path {path:?} overlaps Volume '{}' mounted at {:?}",
                 mount.volume, mount.path
@@ -175,6 +196,26 @@ fn validate_files(files: &[DeclaredFile], mounts: &[Mount]) -> Result<(), Refusa
         }
     }
     Ok(())
+}
+
+/// Where a Volume is mounted. A directory may be written with a `/` at the end.
+fn mounted_at(mount: &Mount) -> &str {
+    mount.path.strip_suffix('/').unwrap_or(&mount.path)
+}
+
+/// Refuse a path that is not written out plainly. The rules about which paths
+/// collide compare them as text, so one path must have one spelling.
+fn validate_path(what: &str, path: &str) -> Result<(), Refusal> {
+    let plain = |segment: &str| !matches!(segment, "" | "." | "..") && !segment.contains('\0');
+    if path
+        .strip_prefix('/')
+        .is_some_and(|rest| rest.split('/').all(plain))
+    {
+        return Ok(());
+    }
+    invalid(format!(
+        "{what} {path:?} must be an absolute path other than /, without empty, . or .. segments"
+    ))
 }
 
 /// Whether `child` is `parent` or lies under it: `/config/app.yaml` is within
