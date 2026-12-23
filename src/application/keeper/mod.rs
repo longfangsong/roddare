@@ -6,8 +6,8 @@
 //! [`super::coordinator`]: it owns concurrency and talks to the outside world
 //! (the Coordinator over HTTP; the Machine's image store, network stack and
 //! runc via [`crate::infra`]), while every decision lives in the domain — what
-//! differs between assignment and reality in [`crate::domain::instance_diff`],
-//! when an exited Instance comes back in [`crate::domain::restart`].
+//! differs between assignment and reality in [`crate::domain::keeper::instance_diff`],
+//! when an exited Instance comes back in [`crate::domain::keeper::restart`].
 //!
 //! When the Coordinator is unreachable the Keeper changes nothing: running
 //! Instances keep running and keep being restarted as before (ADR 0003).
@@ -34,7 +34,7 @@ mod stream;
 pub use heartbeat::{HeartbeatRequest, HeartbeatResponse, JoinRequest};
 pub use stream::{CoordinatorMessage, ExecOutputStream, KeeperMessage};
 
-use crate::domain::restart::RestartTracker;
+use crate::domain::keeper::restart::RestartTracker;
 use crate::domain::{InstanceReport, RoutingPeer, ServiceSpec};
 use crate::infra::utils::create_private_dir;
 use crate::infra::{dns, network};

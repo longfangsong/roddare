@@ -7,7 +7,8 @@ use crate::application::keeper::{
     CoordinatorMessage, ExecOutputStream, HeartbeatRequest, HeartbeatResponse, JoinRequest,
     KeeperMessage,
 };
-use crate::domain::{Refusal, ServiceSpec};
+use crate::domain::ServiceSpec;
+use crate::domain::coordinator::Refusal;
 use axum::extract::{ConnectInfo, Path, Query, Request, State};
 use axum::http::StatusCode;
 use axum::middleware::{self, Next};

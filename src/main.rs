@@ -10,6 +10,7 @@ mod domain;
 mod infra;
 
 use anyhow::{Context, Result, bail};
+use application::coordinator::state_file;
 use clap::{Parser, Subcommand};
 use domain::{
     DeclaredFile, EnvValue, LabelConstraint, MachinePort, Mount, PortBind, PortProtocol, SecretRef,
@@ -607,26 +608,22 @@ async fn cmd_init(
     tls_cert: Option<PathBuf>,
     tls_key: Option<PathBuf>,
 ) -> Result<()> {
-    let mut desired = domain::load(&state_path).await?;
+    let mut desired = state_file::load(&state_path).await?;
     if desired.access_keys.is_empty() {
-        let key = domain::random_secret().map_err(anyhow::Error::msg)?;
+        let key = infra::random::random_token()?;
         desired.create_access_key("default".to_string(), &key)?;
-        domain::save_atomic(&state_path, &desired).await?;
+        state_file::save(&state_path, &desired).await?;
         println!("Access key 'default': {key}");
     }
 
     let external_addr: SocketAddr = listen
         .parse()
         .with_context(|| format!("invalid listen address {listen}"))?;
-    desired.set_coordinator_listener(domain::CoordinatorListener {
-        machine: name.clone(),
-        port: external_addr.port(),
-    });
-
     let coord = Arc::new(application::coordinator::CoordinatorAppService::new(
         state_path.clone(),
         desired,
         name.clone(),
+        external_addr.port(),
     ));
     let app = application::coordinator::router(coord.clone());
     let tls_cert_for_keeper = tls_cert.clone();

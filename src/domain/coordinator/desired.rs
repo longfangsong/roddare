@@ -1,29 +1,25 @@
 //! The Desired state: what the cluster is asked to maintain, the rules over it
 //! that concern declarations alone (service validation, label changes, subnet
-//! indices), and its persistence on disk. Questions that need the observed
-//! state too live in [`super`].
+//! indices). It serialises to the Coordinator's state file. Questions that need
+//! the observed state too live in [`super`].
 
-use super::placement::{
-    machine_satisfies, missing_secret, pin_of, validate_access_key_name, validate_machine_name,
-    validate_secret_name, validate_spec, validate_volume_name,
+use super::placement::{machine_satisfies, missing_secret, pin_of};
+use super::validation::{
+    validate_access_key_name, validate_machine_name, validate_secret_name, validate_spec,
+    validate_volume_name,
 };
-use crate::domain::{
-    AccessKeyRecord, EnvValue, MachinePort, MachineRecord, PortProtocol, Refusal, Secret, Service,
-    ServiceSpec, Volume,
-};
-use crate::infra::private_file::write_private;
-use anyhow::{Context, Result};
+use super::{AccessKeyHash, AccessKeyRecord, MachineRecord, Refusal, Secret, Service, Volume};
+use crate::domain::{EnvValue, MachinePort, PortProtocol, ServiceSpec};
 use roddare_sdk::{Declaration, DeclarationDiff, VolumeRequest};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
 
-/// Where the Coordinator accepts operators and Keepers: one TCP port of its own
-/// Machine, which no Service there may claim as a Machine port.
+/// A port of one Machine that no Service may claim as a Machine port.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CoordinatorListener {
+pub struct ReservedPort {
     pub machine: String,
     pub port: u16,
+    pub protocol: PortProtocol,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -47,27 +43,22 @@ pub struct DesiredState {
     /// Access keys: name and the SHA-256 hash of the secret (PRD 0003).
     #[serde(default)]
     pub access_keys: BTreeMap<String, AccessKeyRecord>,
-    /// Given at every start by the operator's `--listen`, so never saved.
-    #[serde(skip)]
-    pub coordinator_listener: Option<CoordinatorListener>,
 }
 
 impl DesiredState {
-    /// Record where the Coordinator listens. A Service whose Machine port was
-    /// placed there first loses its Machine: forwarding that port would cut off
-    /// every Keeper.
-    pub fn set_coordinator_listener(&mut self, listener: CoordinatorListener) {
+    /// Take its Machine from every Service that was placed on a port that is
+    /// reserved now, so that it is placed again somewhere else.
+    pub fn withdraw_from_reserved_port(&mut self, reserved: &ReservedPort) {
         for svc in self.services.values_mut() {
-            if svc.machine.as_ref() == Some(&listener.machine)
-                && claims_listener(&svc.spec, &listener).is_some()
+            if svc.machine.as_ref() == Some(&reserved.machine)
+                && claims_reserved(&svc.spec, reserved).is_some()
             {
                 svc.machine = None;
             }
         }
-        self.coordinator_listener = Some(listener);
     }
 
-    /// Create a named Access key. Only the SHA-256 hash of `secret` is kept.
+    /// Create a named Access key. Only the hash of `secret` is kept.
     /// Names must be unique.
     pub fn create_access_key(&mut self, name: String, secret: &str) -> Result<(), Refusal> {
         validate_access_key_name(&name).map_err(Refusal::Invalid)?;
@@ -80,7 +71,7 @@ impl DesiredState {
             name.clone(),
             AccessKeyRecord {
                 name,
-                hash: hash_access_key(secret),
+                hash: AccessKeyHash::of(secret),
             },
         );
         Ok(())
@@ -96,10 +87,9 @@ impl DesiredState {
 
     /// The name of the Access key matching `secret`, if any.
     pub fn verify_access_key(&self, secret: &str) -> Option<&str> {
-        let hash = hash_access_key(secret);
         self.access_keys
             .values()
-            .find(|k| k.hash == hash)
+            .find(|k| k.hash.matches(secret))
             .map(|k| k.name.as_str())
     }
 
@@ -144,7 +134,11 @@ impl DesiredState {
     /// Declare a Service. A duplicate name is rejected (story 19). The new
     /// Service starts unassigned; `place_unassigned_services` gives it a
     /// Machine if one qualifies.
-    pub fn create_service(&mut self, spec: ServiceSpec) -> Result<(), Refusal> {
+    pub fn create_service(
+        &mut self,
+        spec: ServiceSpec,
+        reserved: &ReservedPort,
+    ) -> Result<(), Refusal> {
         validate_spec(&spec, &self.volumes).map_err(Refusal::Invalid)?;
         // Services find each other by DNS name, which has no case: two names
         // that differ only in case would be one name.
@@ -162,7 +156,7 @@ impl DesiredState {
                 )
             }));
         }
-        self.check_pinned_ports(&spec)?;
+        self.check_pinned_ports(&spec, reserved)?;
         let name = spec.name.clone();
         self.services.insert(
             name,
@@ -177,16 +171,20 @@ impl DesiredState {
     /// Replace the declaration of the Service `spec` names. If its Machine can
     /// no longer take it, the assignment is cleared so the Service is placed
     /// again (story 20).
-    pub fn update_service(&mut self, spec: ServiceSpec) -> Result<(), Refusal> {
+    pub fn update_service(
+        &mut self,
+        spec: ServiceSpec,
+        reserved: &ReservedPort,
+    ) -> Result<(), Refusal> {
         validate_spec(&spec, &self.volumes).map_err(Refusal::Invalid)?;
         let Some(current) = self.services.get(&spec.name) else {
             return Err(Refusal::not_found("service", &spec.name));
         };
-        self.check_pinned_ports(&spec)?;
+        self.check_pinned_ports(&spec, reserved)?;
         let still_fits = current
             .machine
             .as_deref()
-            .is_some_and(|machine| self.can_host(machine, &spec));
+            .is_some_and(|machine| self.can_host(machine, &spec, reserved));
         let svc = self
             .services
             .get_mut(&spec.name)
@@ -202,11 +200,15 @@ impl DesiredState {
     /// spoken for. That is knowable at submission, so it is refused rather than
     /// left to wait. A Service pinned there claims its ports even while it has
     /// no Machine: the two can never run together.
-    fn check_pinned_ports(&self, spec: &ServiceSpec) -> Result<(), Refusal> {
+    fn check_pinned_ports(
+        &self,
+        spec: &ServiceSpec,
+        reserved: &ReservedPort,
+    ) -> Result<(), Refusal> {
         let Some(machine) = pin_of(spec, &self.volumes) else {
             return Ok(());
         };
-        let conflict = self.port_conflict_with(machine, spec, |other| {
+        let conflict = self.port_conflict_with(machine, spec, reserved, |other| {
             other.machine.as_deref() == Some(machine)
                 || pin_of(&other.spec, &self.volumes) == Some(machine)
         });
@@ -220,13 +222,18 @@ impl DesiredState {
     /// references exists, the Machine meets its requirements, and its Machine
     /// ports are free there. Whether the Machine is live is not asked: a Service
     /// stays on a stale one. [`super::placement::waiting_reason`] explains a no.
-    pub(super) fn can_host(&self, machine: &str, spec: &ServiceSpec) -> bool {
+    pub(super) fn can_host(
+        &self,
+        machine: &str,
+        spec: &ServiceSpec,
+        reserved: &ReservedPort,
+    ) -> bool {
         missing_secret(spec, &self.secrets).is_none()
             && self
                 .machines
                 .get(machine)
                 .is_some_and(|m| machine_satisfies(m, spec, &self.volumes))
-            && self.port_conflict(machine, spec).is_none()
+            && self.port_conflict(machine, spec, reserved).is_none()
     }
 
     /// What keeps `spec`'s Machine ports off `machine` right now, if anything.
@@ -234,8 +241,13 @@ impl DesiredState {
     /// A Machine port is claimed by its port number and protocol, per Machine:
     /// the same number may be published on two different Machines, and TCP and
     /// UDP on one number do not collide (PRD 0002).
-    pub(super) fn port_conflict(&self, machine: &str, spec: &ServiceSpec) -> Option<String> {
-        self.port_conflict_with(machine, spec, |other| {
+    pub(super) fn port_conflict(
+        &self,
+        machine: &str,
+        spec: &ServiceSpec,
+        reserved: &ReservedPort,
+    ) -> Option<String> {
+        self.port_conflict_with(machine, spec, reserved, |other| {
             other.machine.as_deref() == Some(machine)
         })
     }
@@ -244,14 +256,14 @@ impl DesiredState {
         &self,
         machine: &str,
         spec: &ServiceSpec,
+        reserved: &ReservedPort,
         claims: impl Fn(&Service) -> bool,
     ) -> Option<String> {
-        if let Some(listener) = &self.coordinator_listener
-            && listener.machine == machine
-            && let Some(port) = claims_listener(spec, listener)
+        if reserved.machine == machine
+            && let Some(port) = claims_reserved(spec, reserved)
         {
             return Some(format!(
-                "Machine port {port} on {machine} is where the Coordinator listens"
+                "Machine port {port} on {machine} is reserved for roddare itself"
             ));
         }
         spec.ports.iter().find_map(|port| {
@@ -496,6 +508,7 @@ impl DesiredState {
     pub fn apply_declarations(
         &mut self,
         declarations: Vec<Declaration>,
+        reserved: &ReservedPort,
     ) -> Result<DeclarationDiff, Refusal> {
         let (volumes, services) = split_declarations(declarations).map_err(Refusal::Invalid)?;
         let mut working = self.clone();
@@ -522,11 +535,11 @@ impl DesiredState {
             match working.services.get(&service.name) {
                 Some(current) if current.spec == *service => {}
                 Some(_) => {
-                    working.update_service(service.clone())?;
+                    working.update_service(service.clone(), reserved)?;
                     change.insert(Declaration::Service(service.clone()).label());
                 }
                 None => {
-                    working.create_service(service.clone())?;
+                    working.create_service(service.clone(), reserved)?;
                     add.insert(Declaration::Service(service.clone()).label());
                 }
             }
@@ -617,14 +630,12 @@ fn spec_references_secret(spec: &ServiceSpec, name: &str) -> bool {
         .any(|value| matches!(value, EnvValue::Secret(reference) if reference.secret == name))
 }
 
-/// The Machine port of `spec` that is the Coordinator's own port, if any.
-fn claims_listener<'a>(
-    spec: &'a ServiceSpec,
-    listener: &CoordinatorListener,
-) -> Option<&'a MachinePort> {
+/// The Machine port of `spec` that is the reserved one, if any. On which Machine
+/// is for the caller to compare.
+fn claims_reserved<'a>(spec: &'a ServiceSpec, reserved: &ReservedPort) -> Option<&'a MachinePort> {
     spec.ports
         .iter()
-        .find(|p| p.port == listener.port && p.protocol == PortProtocol::Tcp)
+        .find(|p| p.port == reserved.port && p.protocol == reserved.protocol)
 }
 
 /// The lowest subnet index (1–254) no Machine holds yet, or `None` when the
@@ -633,42 +644,4 @@ fn claims_listener<'a>(
 fn next_free_subnet_index(machines: &BTreeMap<String, MachineRecord>) -> Option<u8> {
     let taken: BTreeSet<u8> = machines.values().filter_map(|m| m.subnet_index).collect();
     (1..=254u8).find(|i| !taken.contains(i))
-}
-
-/// Load the state file; a missing file means an empty cluster. A corrupt file
-/// is an error rather than a silent reset: losing the Desired state is only
-/// ever an explicit act.
-pub async fn load(path: &Path) -> Result<DesiredState> {
-    match tokio::fs::read(path).await {
-        Ok(bytes) => serde_json::from_slice(&bytes)
-            .with_context(|| format!("state file {} is corrupt", path.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(DesiredState::default()),
-        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
-    }
-}
-
-/// Write the state file whole, readable by its owner only: it holds the Secrets.
-pub async fn save_atomic(path: &Path, state: &DesiredState) -> Result<()> {
-    let json = serde_json::to_string_pretty(state)?;
-    let path = path.to_path_buf();
-    tokio::task::spawn_blocking(move || {
-        write_private(&path, json.as_bytes()).with_context(|| format!("writing {}", path.display()))
-    })
-    .await?
-}
-
-/// SHA-256 of an Access key secret, as lowercase hex.
-pub fn hash_access_key(secret: &str) -> String {
-    use sha2::{Digest, Sha256};
-    hex::encode(Sha256::digest(secret.as_bytes()))
-}
-
-/// A random Access key secret: 32 bytes from the OS, as lowercase hex.
-pub fn random_secret() -> Result<String, String> {
-    use std::io::Read;
-    let mut bytes = [0u8; 32];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut bytes))
-        .map_err(|e| format!("reading /dev/urandom: {e}"))?;
-    Ok(hex::encode(bytes))
 }

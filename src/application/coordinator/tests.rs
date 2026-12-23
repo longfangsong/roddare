@@ -39,6 +39,7 @@ async fn the_status_code_says_whose_mistake_it_is() {
         path.clone(),
         DesiredState::default(),
         "m1".to_string(),
+        7777,
     ));
     join_live(&app, "m1").await;
     let client = serve(&app).await;
@@ -80,7 +81,12 @@ async fn a_freed_machine_port_goes_to_the_service_waiting_for_it() {
         "roddare-coord-freed-port-test-{}.json",
         std::process::id()
     ));
-    let app = CoordinatorAppService::new(path.clone(), DesiredState::default(), "m1".to_string());
+    let app = CoordinatorAppService::new(
+        path.clone(),
+        DesiredState::default(),
+        "m1".to_string(),
+        7777,
+    );
     join_live(&app, "m1").await;
     app.create_service(service("first", Some(80)))
         .await
@@ -96,7 +102,7 @@ async fn a_freed_machine_port_goes_to_the_service_waiting_for_it() {
 #[tokio::test]
 async fn a_change_that_cannot_be_saved_did_not_happen() {
     let path = std::env::temp_dir().join("roddare-no-such-directory/state.json");
-    let app = CoordinatorAppService::new(path, DesiredState::default(), "m1".to_string());
+    let app = CoordinatorAppService::new(path, DesiredState::default(), "m1".to_string(), 7777);
     assert!(app.create_service(service("web", None)).await.is_err());
     assert!(app.list_services().await.is_empty());
 }
@@ -107,7 +113,12 @@ async fn a_service_waits_until_its_machine_is_heard_from() {
         "roddare-coord-first-heartbeat-test-{}.json",
         std::process::id()
     ));
-    let app = CoordinatorAppService::new(path.clone(), DesiredState::default(), "m1".to_string());
+    let app = CoordinatorAppService::new(
+        path.clone(),
+        DesiredState::default(),
+        "m1".to_string(),
+        7777,
+    );
     app.join("m1".to_string(), BTreeMap::new(), None, None)
         .await
         .unwrap();
@@ -117,7 +128,7 @@ async fn a_service_waits_until_its_machine_is_heard_from() {
         .handle_heartbeat("m1".into(), BTreeMap::new(), vec![], None, None, vec![])
         .await;
     assert_eq!(reply.unwrap().unwrap().services[0].name, "web");
-    let saved = crate::domain::load(&path).await.unwrap();
+    let saved = state_file::load(&path).await.unwrap();
     assert_eq!(saved.services["web"].machine.as_deref(), Some("m1"));
     std::fs::remove_file(&path).unwrap();
 }
@@ -130,7 +141,12 @@ async fn a_heartbeat_that_cannot_be_saved_places_nothing_and_the_next_one_retrie
     ));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("state.json");
-    let app = CoordinatorAppService::new(path.clone(), DesiredState::default(), "m1".to_string());
+    let app = CoordinatorAppService::new(
+        path.clone(),
+        DesiredState::default(),
+        "m1".to_string(),
+        7777,
+    );
     app.join("m1".to_string(), BTreeMap::new(), None, None)
         .await
         .unwrap();
@@ -146,7 +162,7 @@ async fn a_heartbeat_that_cannot_be_saved_places_nothing_and_the_next_one_retrie
     std::fs::create_dir_all(&dir).unwrap();
     let reply = heartbeat().await.unwrap().unwrap();
     assert_eq!(reply.services[0].name, "web");
-    let saved = crate::domain::load(&path).await.unwrap();
+    let saved = state_file::load(&path).await.unwrap();
     assert_eq!(saved.services["web"].machine.as_deref(), Some("m1"));
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -155,7 +171,7 @@ async fn a_heartbeat_that_cannot_be_saved_places_nothing_and_the_next_one_retrie
 async fn in_cluster_sources_include_subnets_and_joined_lan_addresses() {
     let path = std::env::temp_dir().join(format!("roddare-coord-test-{}.json", std::process::id()));
     let desired = DesiredState::default();
-    let app = CoordinatorAppService::new(path, desired, "m1".to_string());
+    let app = CoordinatorAppService::new(path, desired, "m1".to_string(), 7777);
     app.join("m1".to_string(), BTreeMap::new(), None, None)
         .await
         .unwrap();
@@ -198,7 +214,7 @@ async fn only_a_machines_own_subnet_is_in_cluster() {
         "roddare-coord-subnet-test-{}.json",
         std::process::id()
     ));
-    let app = CoordinatorAppService::new(path, DesiredState::default(), "m1".to_string());
+    let app = CoordinatorAppService::new(path, DesiredState::default(), "m1".to_string(), 7777);
     for n in 1..=10 {
         app.join(format!("m{n}"), BTreeMap::new(), None, None)
             .await
@@ -221,14 +237,19 @@ async fn the_local_keeper_key_works_without_any_access_key_and_is_never_saved() 
         "roddare-coord-local-key-test-{}.json",
         std::process::id()
     ));
-    let app = CoordinatorAppService::new(path.clone(), DesiredState::default(), "m1".to_string());
+    let app = CoordinatorAppService::new(
+        path.clone(),
+        DesiredState::default(),
+        "m1".to_string(),
+        7777,
+    );
     let key = app.issue_local_keeper_key().unwrap();
     assert!(app.verify_access_key(&key).await);
     assert!(!app.verify_access_key("something else").await);
     app.join("m1".to_string(), BTreeMap::new(), None, None)
         .await
         .unwrap();
-    let saved = crate::domain::load(&path).await.unwrap();
+    let saved = state_file::load(&path).await.unwrap();
     assert!(saved.access_keys.is_empty());
     std::fs::remove_file(&path).unwrap();
 }
@@ -239,7 +260,7 @@ async fn a_reported_loopback_or_link_local_address_is_not_trusted() {
         "roddare-coord-loopback-test-{}.json",
         std::process::id()
     ));
-    let app = CoordinatorAppService::new(path, DesiredState::default(), "m1".to_string());
+    let app = CoordinatorAppService::new(path, DesiredState::default(), "m1".to_string(), 7777);
     for (ipv4, ipv6) in [("127.0.0.1", "::1"), ("169.254.1.1", "fe80::1")] {
         let (v4, v6) = (Some(ipv4.to_string()), Some(ipv6.to_string()));
         app.join("m1".to_string(), BTreeMap::new(), v4.clone(), v6.clone())
@@ -262,7 +283,12 @@ async fn exec_requests_use_the_keeper_stream_and_stream_their_output() {
         std::process::id()
     ));
     let desired = DesiredState::default();
-    let app = Arc::new(CoordinatorAppService::new(path, desired, "m1".to_string()));
+    let app = Arc::new(CoordinatorAppService::new(
+        path,
+        desired,
+        "m1".to_string(),
+        7777,
+    ));
     join_live(&app, "m1").await;
     let spec = ServiceSpec {
         name: "web".to_string(),
@@ -338,6 +364,7 @@ async fn log_requests_use_the_keeper_stream_and_tail_lines() {
         path,
         DesiredState::default(),
         "m1".to_string(),
+        7777,
     ));
     join_live(&app, "m1").await;
     let spec = ServiceSpec {
@@ -402,6 +429,7 @@ async fn exec_stream_round_trips_stdin_output_tty_and_exit_code() {
         path,
         DesiredState::default(),
         "m1".to_string(),
+        7777,
     ));
     join_live(&app, "m1").await;
     let spec = ServiceSpec {
@@ -512,7 +540,7 @@ async fn heartbeat_dns_entries_include_the_reserved_coordinator_name() {
         std::process::id()
     ));
     let desired = DesiredState::default();
-    let app = CoordinatorAppService::new(path, desired, "m1".to_string());
+    let app = CoordinatorAppService::new(path, desired, "m1".to_string(), 7777);
     app.join("m1".to_string(), BTreeMap::new(), None, None)
         .await
         .unwrap();
@@ -543,7 +571,12 @@ async fn a_removed_volume_is_handed_to_its_keeper_until_it_confirms() {
         "roddare-coord-removed-volume-test-{}.json",
         std::process::id()
     ));
-    let app = CoordinatorAppService::new(path.clone(), DesiredState::default(), "m1".to_string());
+    let app = CoordinatorAppService::new(
+        path.clone(),
+        DesiredState::default(),
+        "m1".to_string(),
+        7777,
+    );
     app.join("m1".to_string(), BTreeMap::new(), None, None)
         .await
         .unwrap();
@@ -555,8 +588,9 @@ async fn a_removed_volume_is_handed_to_its_keeper_until_it_confirms() {
     // The removal survives a Coordinator restart: it is on disk.
     let app = CoordinatorAppService::new(
         path.clone(),
-        crate::domain::load(&path).await.unwrap(),
+        state_file::load(&path).await.unwrap(),
         "m1".to_string(),
+        7777,
     );
     let heartbeat = async |deleted: Vec<String>| {
         app.handle_heartbeat("m1".into(), BTreeMap::new(), vec![], None, None, deleted)
@@ -575,7 +609,7 @@ async fn a_removed_volume_is_handed_to_its_keeper_until_it_confirms() {
             .removed_volumes
             .is_empty()
     );
-    let saved = crate::domain::load(&path).await.unwrap();
+    let saved = state_file::load(&path).await.unwrap();
     assert!(saved.removed_volumes.is_empty());
     std::fs::remove_file(&path).unwrap();
 }
@@ -586,7 +620,7 @@ async fn a_declaration_file_previews_applies_exports_and_deletes() {
         "roddare-coord-declarations-test-{}.json",
         std::process::id()
     ));
-    let app = CoordinatorAppService::new(path, DesiredState::default(), "m1".to_string());
+    let app = CoordinatorAppService::new(path, DesiredState::default(), "m1".to_string(), 7777);
     app.join("m1".to_string(), BTreeMap::new(), None, None)
         .await
         .unwrap();

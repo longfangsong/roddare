@@ -1,76 +1,14 @@
-//! The cluster's core nouns: what an operator declares and what the Keeper
-//! observes. Pure domain vocabulary — no HTTP shapes, no views. The wire
-//! protocols live with the application services that speak them
-//! (`application/keeper/`, `application/coordinator/`).
+//! The vocabulary the Coordinator and the Keepers share: what an operator
+//! declares, what a Keeper observes, and how Machines find each other. No HTTP
+//! shapes, no views. The wire protocols live with the application services that
+//! speak them (`application/keeper/`, `application/coordinator/`).
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 
 pub use roddare_sdk::{
     DeclaredFile, EnvValue, LabelConstraint, MachinePort, Mount, PortBind, PortProtocol, SecretRef,
     ServiceSpec,
 };
-
-/// An Access key as stored in the Desired state: its name and the SHA-256 hash
-/// of its secret. The secret itself is shown once at creation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AccessKeyRecord {
-    pub name: String,
-    pub hash: String,
-}
-
-/// A named body of data on one Machine's local disk, existing independently of
-/// whatever uses it.
-///
-/// A Service that mounts it is a **Pinned Service**: it only ever runs on this
-/// Volume's Machine, and the data outlives the Service.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Volume {
-    pub name: String,
-    /// The Machine whose disk holds the data.
-    pub machine: String,
-}
-
-/// A sensitive value managed apart from Service declarations and referenced by
-/// name. The value is stored by the Coordinator so it can reach Keepers, but is
-/// never returned by an API endpoint.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Secret {
-    pub name: String,
-    pub value: String,
-}
-
-/// Without the value, so that printing the Desired state cannot leak it.
-impl std::fmt::Debug for Secret {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Secret")
-            .field("name", &self.name)
-            .finish_non_exhaustive()
-    }
-}
-
-/// A Service in the Desired state: its declaration plus where it is assigned.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Service {
-    pub spec: ServiceSpec,
-    /// The Machine this Service is assigned to; `None` while it waits to be placed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub machine: Option<String>,
-}
-
-/// A Machine in the Desired state.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct MachineRecord {
-    pub name: String,
-    /// Detected labels (`os`, `arch`) plus operator-set ones.
-    pub labels: BTreeMap<String, String>,
-    /// The Machine's slice of the cluster subnet space: its Instances live on
-    /// `10.<subnet_index>.0/24` (ADR 0006). Assigned by the Coordinator when
-    /// the Machine joins and kept for its lifetime, so a rejoining Keeper gets
-    /// the same addresses back. `None` only before the first join completes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub subnet_index: Option<u8>,
-}
 
 /// One DNS entry: a Service name mapped to the addresses its Instance listens
 /// on. Dual-stack: every Instance has an IPv4 bridge address, and a dual-stack

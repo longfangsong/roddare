@@ -213,7 +213,7 @@ pub async fn pull(image_ref: &str, store_dir: &Path) -> Result<Image> {
     let dir = image_dir(store_dir, digest);
     // Layers are staged in a temporary directory beside the final one and only
     // renamed into place once every layer has extracted successfully — the same
-    // write-then-rename discipline `save_atomic` uses for the Desired state. An
+    // write-then-rename discipline `private_file` uses for the Desired state. An
     // interrupted pull therefore leaves at most an incomplete staging directory,
     // which `find_for_reference` never returns; it is cleared when this image is
     // pulled again.
@@ -446,7 +446,7 @@ fn image_dir(store_dir: &Path, digest: &str) -> PathBuf {
 /// The staging directory for one image directory: a dot-prefixed sibling that
 /// [`find_for_reference`] never returns, so an extraction in progress (or left
 /// behind by an interrupted pull) is invisible to later pulls until it is
-/// renamed into place. Mirrors the `.name.tmp` convention `save_atomic` uses
+/// renamed into place. Mirrors the `.name.tmp` convention `private_file` uses
 /// for the Desired state file.
 fn staging_dir(dir: &Path) -> PathBuf {
     let mut tmp = dir.to_path_buf();

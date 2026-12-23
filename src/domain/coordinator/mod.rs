@@ -1,15 +1,13 @@
-//! The Desired state and the Observed state: what the cluster is asked to
-//! maintain, what Keepers report, how it persists, and the rules over it
-//! (validation, placement, labels).
+//! The Coordinator's rules: what the cluster is asked to maintain, what Keepers
+//! report, and which Machine runs which Service. No HTTP, no axum.
 //!
-//! Pure domain logic — no HTTP, no axum. The two states live in their own
-//! files:
-//!
-//! - [`desired`]: the operator's declarations, the rules over them, and their
-//!   persistence on disk;
+//! - [`model`]: the records the Desired state holds;
+//! - [`desired`]: the operator's declarations and the rules over them;
 //! - [`observed`]: what Keepers last reported — in memory only, rebuilt from
 //!   heartbeats after a Coordinator restart (ADR 0003);
-//! - [`placement`]: which Machine takes which Service, and why one waits.
+//! - [`placement`]: which Machine takes which Service, and why one waits;
+//! - [`validation`]: what a declaration must look like to be taken;
+//! - [`refusal`]: why the cluster refuses an operation.
 //!
 //! Questions that read both states together live at the bottom of this file:
 //! they belong to neither state alone (which Machine a Service is assigned to
@@ -17,14 +15,17 @@
 //! state), so neither type owns them.
 
 mod desired;
+mod model;
 mod observed;
 mod placement;
+mod refusal;
+mod validation;
 
-pub use desired::{
-    CoordinatorListener, DesiredState, hash_access_key, load, random_secret, save_atomic,
-};
+pub use desired::{DesiredState, ReservedPort};
+pub use model::{AccessKeyHash, AccessKeyRecord, MachineRecord, Secret, Service, Volume};
 pub use observed::ObservedState;
 pub use placement::place_unassigned_services;
+pub use refusal::Refusal;
 
 use crate::domain::{DnsEntry, InstancePhase, RoutingPeer};
 use placement::waiting_reason;
@@ -55,13 +56,14 @@ pub enum ServiceStatus {
 pub fn service_status(
     desired: &DesiredState,
     observed: &ObservedState,
+    reserved: &ReservedPort,
     name: &str,
     now: SystemTime,
 ) -> Option<ServiceStatus> {
     let svc = desired.services.get(name)?;
     Some(match &svc.machine {
         None => ServiceStatus::Waiting {
-            reason: waiting_reason(&svc.spec, desired, &observed.live_machines(now)),
+            reason: waiting_reason(&svc.spec, desired, &observed.live_machines(now), reserved),
         },
         Some(m) if observed.machine_is_stale(m, now) => ServiceStatus::Unknown,
         Some(m) => match observed.instances_of(m).get(name) {

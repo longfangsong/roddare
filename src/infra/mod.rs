@@ -9,6 +9,7 @@
 //! - [`logs`]: per-Instance log capture and rotation.
 //! - [`dns`]: the in-Machine responder for `*.roddare` names.
 //! - [`private_file`]: files only their owner may read.
+//! - [`random`]: tokens nobody can guess.
 //!
 //! This layer holds *mechanism*, not *policy*. It answers "how do I get this
 //! image onto disk / how do I wire up a veth pair / how do I exec runc", never
@@ -29,5 +30,6 @@ pub mod image;
 pub mod logs;
 pub mod network;
 pub mod private_file;
+pub mod random;
 pub mod tls;
 pub mod utils;

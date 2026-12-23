@@ -3,7 +3,7 @@
 //!
 //! This is *mechanism*: it answers "how do I run this rootfs as an isolated
 //! process on this Machine", never "should this Instance be running" — that
-//! decision lives in [`crate::domain::restart`] and is orchestrated by
+//! decision lives in [`crate::domain::keeper::restart`] and is orchestrated by
 //! [`crate::application::keeper`].
 //!
 //! runc is invoked as an external binary rather than embedded as a library.
