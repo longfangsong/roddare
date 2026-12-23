@@ -90,7 +90,7 @@ impl DesiredState {
     pub fn revoke_access_key(&mut self, name: &str) -> Result<(), Refusal> {
         match self.access_keys.remove(name) {
             Some(_) => Ok(()),
-            None => Err(Refusal::does_not_exist("Access key", name)),
+            None => Err(Refusal::not_found("Access key", name)),
         }
     }
 
@@ -180,7 +180,7 @@ impl DesiredState {
     pub fn update_service(&mut self, spec: ServiceSpec) -> Result<(), Refusal> {
         validate_spec(&spec, &self.volumes).map_err(Refusal::Invalid)?;
         let Some(current) = self.services.get(&spec.name) else {
-            return Err(Refusal::does_not_exist("service", &spec.name));
+            return Err(Refusal::not_found("service", &spec.name));
         };
         self.check_pinned_ports(&spec)?;
         let still_fits = current
@@ -276,7 +276,7 @@ impl DesiredState {
     pub fn delete_service(&mut self, name: &str) -> Result<(), Refusal> {
         match self.services.remove(name) {
             Some(_) => Ok(()),
-            None => Err(Refusal::does_not_exist("service", name)),
+            None => Err(Refusal::not_found("service", name)),
         }
     }
 
@@ -303,7 +303,7 @@ impl DesiredState {
     /// Service. The data itself is deleted by the Volume's Keeper.
     pub fn delete_volume(&mut self, name: &str) -> Result<(), Refusal> {
         let Some(volume) = self.volumes.get(name) else {
-            return Err(Refusal::does_not_exist("volume", name));
+            return Err(Refusal::not_found("volume", name));
         };
         let machine = volume.machine.clone();
         let users = self.volume_users(name);
@@ -377,7 +377,7 @@ impl DesiredState {
     /// Replace a Secret's value.
     pub fn update_secret(&mut self, name: &str, value: String) -> Result<(), Refusal> {
         let Some(secret) = self.secrets.get_mut(name) else {
-            return Err(Refusal::does_not_exist("secret", name));
+            return Err(Refusal::not_found("secret", name));
         };
         secret.value = value;
         Ok(())
@@ -387,7 +387,7 @@ impl DesiredState {
     /// so their assignment is cleared.
     pub fn delete_secret(&mut self, name: &str) -> Result<(), Refusal> {
         if self.secrets.remove(name).is_none() {
-            return Err(Refusal::does_not_exist("secret", name));
+            return Err(Refusal::not_found("secret", name));
         }
         for svc in self.services.values_mut() {
             if spec_references_secret(&svc.spec, name) {
@@ -427,7 +427,7 @@ impl DesiredState {
             )));
         }
         let Some(machine) = self.machines.get_mut(name) else {
-            return Err(Refusal::has_not_joined(name));
+            return Err(Refusal::machine_not_joined(name));
         };
         for (k, v) in add {
             machine.labels.insert(k, v);

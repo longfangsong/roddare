@@ -309,7 +309,7 @@ impl CoordinatorAppService {
         let service = desired
             .services
             .get(name)
-            .ok_or_else(|| Refusal::does_not_exist("service", name))?;
+            .ok_or_else(|| Refusal::not_found("service", name))?;
         service.machine.clone().ok_or_else(|| {
             Refusal::Conflict(format!("service '{name}' is not assigned to a Machine"))
         })
@@ -469,7 +469,7 @@ impl CoordinatorAppService {
     pub async fn get_secret(&self, name: String) -> Result<SecretView, AppError> {
         let desired = self.desired.lock().await;
         if !desired.secrets.contains_key(&name) {
-            return Err(Refusal::does_not_exist("secret", &name).into());
+            return Err(Refusal::not_found("secret", &name).into());
         }
         Ok(secret_view(&name, &desired))
     }
@@ -514,7 +514,7 @@ impl CoordinatorAppService {
     pub async fn get_service(&self, name: String) -> Result<ServiceView, AppError> {
         let desired = self.desired.lock().await;
         if !desired.services.contains_key(&name) {
-            return Err(Refusal::does_not_exist("service", &name).into());
+            return Err(Refusal::not_found("service", &name).into());
         }
         let observed = self.observed.lock().await;
         Ok(self.service_view(&name, &desired, &observed))

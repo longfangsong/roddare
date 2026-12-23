@@ -15,12 +15,12 @@ pub enum Refusal {
 
 impl Refusal {
     /// The cluster has no `kind` called `name`.
-    pub fn does_not_exist(kind: &str, name: &str) -> Refusal {
+    pub fn not_found(kind: &str, name: &str) -> Refusal {
         Refusal::NotFound(format!("{kind} '{name}' does not exist"))
     }
 
     /// No Keeper has joined under this Machine name.
-    pub fn has_not_joined(machine: &str) -> Refusal {
+    pub fn machine_not_joined(machine: &str) -> Refusal {
         Refusal::NotFound(format!("Machine '{machine}' has not joined"))
     }
 }
