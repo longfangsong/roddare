@@ -6,7 +6,7 @@ use super::SharedKeeperState;
 use super::reconcile::Keeper;
 use crate::domain::restart::RestartTracker;
 use crate::domain::{DeclaredFile, InstancePhase, Mount, ServiceSpec};
-use crate::infra::{container, network};
+use crate::infra::{container, image, network};
 use anyhow::{Context, Result, bail};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -190,7 +190,7 @@ impl Keeper {
             // starts with: a Service that ships default files at that path
             // expects them, and after this first mount the data is the
             // Volume's, not the image's.
-            let source = rootfs.join(mount.path.trim_start_matches('/'));
+            let source = image::resolve_in_rootfs(rootfs, Path::new(&mount.path))?;
             if source.is_dir() {
                 let status = Command::new("cp")
                     .arg("-a")

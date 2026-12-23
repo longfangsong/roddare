@@ -1,7 +1,7 @@
 //! Talking to the Coordinator: the heartbeat and join wire shapes, and the
 //! loop that sends them (ADR 0001 — Keepers initiate all communication).
 
-use super::{Config, MachineNetwork, SharedKeeperState};
+use super::{Config, MachineNetwork, SharedKeeperState, VolumeAssignment};
 use crate::domain::{DnsEntry, InstanceReport, RoutingPeer, ServiceSpec};
 use crate::infra::dns;
 use anyhow::Result;
@@ -17,10 +17,17 @@ pub(super) async fn heartbeat_once(
     lan_ipv6: Option<&str>,
     dns_entries: &dns::Entries,
 ) {
-    let reports = shared.lock().await.instances.values().cloned().collect();
+    let (reports, deleted_volumes) = {
+        let state = shared.lock().await;
+        (
+            state.instances.values().cloned().collect(),
+            state.deleted_volumes.clone(),
+        )
+    };
     let body = HeartbeatRequest {
         labels: detected.clone(),
         instances: reports,
+        deleted_volumes,
         lan_ipv4: Some(lan_ipv4.to_string()),
         lan_ipv6: lan_ipv6.map(str::to_string),
     };
@@ -50,6 +57,7 @@ pub(super) async fn heartbeat_once(
                 subnet_index,
                 peers,
                 volumes,
+                removed_volumes,
             }) => {
                 // Replace the responder's mapping in one go: it is sent in full
                 // every heartbeat, so a missed response is harmless (ADR 0001).
@@ -63,7 +71,10 @@ pub(super) async fn heartbeat_once(
                     .collect();
                 let mut state = shared.lock().await;
                 state.assigned = services;
-                state.volumes = volumes;
+                state.volumes = VolumeAssignment {
+                    declared: volumes,
+                    removed: removed_volumes,
+                };
                 // The subnet index arrives with every heartbeat but is assigned
                 // once at join, so this only ever fills in the first time; the
                 // peer list does change as Machines join and report IPs.
@@ -135,6 +146,10 @@ pub struct HeartbeatRequest {
     /// labels are not sent here, so they survive across heartbeats.
     pub labels: BTreeMap<String, String>,
     pub instances: Vec<InstanceReport>,
+    /// The removed Volumes whose data this Machine no longer has, so the
+    /// Coordinator can stop asking for their deletion.
+    #[serde(default)]
+    pub deleted_volumes: Vec<String>,
     /// This Machine's IPv4 LAN address, as detected by its Keeper.
     #[serde(default)]
     pub lan_ipv4: Option<String>,
@@ -180,4 +195,9 @@ pub struct HeartbeatResponse {
     /// heartbeat, like the assignment.
     #[serde(default)]
     pub volumes: Vec<String>,
+    /// The Volumes the operator removed from this Machine: the Keeper deletes
+    /// their data. Repeated until the Keeper confirms, so a missed response or
+    /// a Machine that was down is harmless.
+    #[serde(default)]
+    pub removed_volumes: Vec<String>,
 }

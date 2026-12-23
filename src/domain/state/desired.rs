@@ -53,6 +53,11 @@ pub struct DesiredState {
     /// Service mounting one is what makes it a Pinned Service.
     #[serde(default)]
     pub volumes: BTreeMap<String, Volume>,
+    /// Volumes the operator removed whose data still has to be deleted, by
+    /// Machine. A Keeper deletes only what is listed here, so a Coordinator
+    /// that lost its state cannot make it delete data by omission (ADR 0003).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub removed_volumes: BTreeMap<String, BTreeSet<String>>,
     /// Secrets: named values referenced from Service declarations. The value is
     /// kept by the Coordinator so Keepers can receive it, but is never returned
     /// by the API.
@@ -217,11 +222,16 @@ impl DesiredState {
     /// Declare a Volume on a Machine (story 38). The Machine need not have
     /// joined yet: the Volume waits for its Keeper, like a Service does for its
     /// Machine.
+    ///
+    /// Declaring a removed Volume again on the same Machine cancels a deletion
+    /// its Keeper has not confirmed: deleting afterwards could take data the
+    /// new Volume's Services have written.
     pub fn create_volume(&mut self, name: String, machine: String) -> Result<(), String> {
         validate_volume_name(&name)?;
         if self.volumes.contains_key(&name) {
             return Err(format!("volume '{name}' already exists"));
         }
+        self.forget_volume_removals(&machine, std::slice::from_ref(&name));
         self.volumes.insert(name.clone(), Volume { name, machine });
         Ok(())
     }
@@ -230,9 +240,10 @@ impl DesiredState {
     /// still mounts is refused: the data loss would be invisible to that
     /// Service. The data itself is deleted by the Volume's Keeper.
     pub fn delete_volume(&mut self, name: &str) -> Result<(), String> {
-        if !self.volumes.contains_key(name) {
+        let Some(volume) = self.volumes.get(name) else {
             return Err(format!("volume '{name}' does not exist"));
-        }
+        };
+        let machine = volume.machine.clone();
         let users = self.volume_users(name);
         if !users.is_empty() {
             return Err(format!(
@@ -241,7 +252,34 @@ impl DesiredState {
             ));
         }
         self.volumes.remove(name);
+        self.removed_volumes
+            .entry(machine)
+            .or_default()
+            .insert(name.to_string());
         Ok(())
+    }
+
+    /// The removed Volumes whose data one Machine still has to delete.
+    pub fn removed_volumes_on(&self, machine: &str) -> Vec<String> {
+        self.removed_volumes
+            .get(machine)
+            .map(|names| names.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Stop asking one Machine to delete these Volumes' data. Returns whether
+    /// any deletion was outstanding.
+    pub fn forget_volume_removals(&mut self, machine: &str, names: &[String]) -> bool {
+        let Some(outstanding) = self.removed_volumes.get_mut(machine) else {
+            return false;
+        };
+        let before = outstanding.len();
+        outstanding.retain(|name| !names.contains(name));
+        let changed = outstanding.len() != before;
+        if outstanding.is_empty() {
+            self.removed_volumes.remove(machine);
+        }
+        changed
     }
 
     /// The Services that mount one Volume (story 44: `volume ls` shows them).
@@ -407,13 +445,11 @@ impl DesiredState {
             }
             match working.volumes.get(&volume.name) {
                 Some(current) if current.machine == volume.machine => {}
-                Some(_) => {
-                    working
-                        .volumes
-                        .get_mut(&volume.name)
-                        .expect("looked up just above")
-                        .machine = volume.machine.clone();
-                    change.insert(Declaration::Volume(volume.clone()).label());
+                Some(current) => {
+                    return Err(format!(
+                        "volume '{}' is on {} and its data does not move; delete it before declaring it on {}",
+                        volume.name, current.machine, volume.machine
+                    ));
                 }
                 None => {
                     working.create_volume(volume.name.clone(), volume.machine.clone())?;

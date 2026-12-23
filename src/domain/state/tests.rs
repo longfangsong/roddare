@@ -48,6 +48,7 @@ fn sample_state() -> DesiredState {
         services,
         machines,
         volumes: BTreeMap::new(),
+        removed_volumes: BTreeMap::new(),
         secrets: BTreeMap::new(),
         access_keys: BTreeMap::new(),
     }
@@ -152,6 +153,7 @@ fn state_with_machines(names: &[&str]) -> DesiredState {
     DesiredState {
         services: BTreeMap::new(),
         volumes: BTreeMap::new(),
+        removed_volumes: BTreeMap::new(),
         secrets: BTreeMap::new(),
         access_keys: BTreeMap::new(),
         machines: names
@@ -183,6 +185,7 @@ fn least_loaded_qualifying_machine_wins() {
     let mut state = DesiredState {
         services: BTreeMap::new(),
         volumes: BTreeMap::new(),
+        removed_volumes: BTreeMap::new(),
         secrets: BTreeMap::new(),
         access_keys: BTreeMap::new(),
         machines: [
@@ -1411,6 +1414,47 @@ fn apply_creates_and_replaces_and_never_removes() {
     assert!(state.services.contains_key("outside"));
     assert!(state.volumes.contains_key("data"));
     assert_eq!(state.services["web"].machine.as_deref(), Some("m1"));
+}
+
+#[test]
+fn declaring_a_removed_volume_again_cancels_the_deletion_of_its_data() {
+    let mut state = state_with_volume(&["m1", "m2"], "data", "m1");
+    state.delete_volume("data").unwrap();
+    assert_eq!(state.removed_volumes_on("m1"), ["data"]);
+
+    // On another Machine it is different data: the old data still goes.
+    state.create_volume("data".into(), "m2".into()).unwrap();
+    assert_eq!(state.removed_volumes_on("m1"), ["data"]);
+    assert!(state.removed_volumes_on("m2").is_empty());
+
+    state.delete_volume("data").unwrap();
+    state.create_volume("data".into(), "m1".into()).unwrap();
+    assert!(state.removed_volumes_on("m1").is_empty());
+    assert_eq!(state.removed_volumes_on("m2"), ["data"]);
+}
+
+#[test]
+fn a_file_cannot_move_a_volume_to_another_machine() {
+    let mut state = state_with_machines(&["m1", "m2"]);
+    state
+        .apply_declarations(vec![
+            volume_declaration("data", "m1"),
+            Declaration::Service(mounted("db", "data")),
+        ])
+        .unwrap();
+    let before = state.clone();
+
+    let err = state
+        .apply_declarations(vec![
+            service_declaration("web"),
+            volume_declaration("data", "m2"),
+        ])
+        .unwrap_err();
+    assert!(
+        err.contains("'data'") && err.contains("m1") && err.contains("m2"),
+        "{err}"
+    );
+    assert_eq!(state, before);
 }
 
 #[test]

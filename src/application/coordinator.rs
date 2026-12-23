@@ -269,16 +269,21 @@ impl CoordinatorAppService {
         instances: Vec<InstanceReport>,
         lan_ipv4: Option<String>,
         lan_ipv6: Option<String>,
+        deleted_volumes: Vec<String>,
     ) -> Result<Option<HeartbeatReply>> {
         let mut desired = self.desired.lock().await;
         if !desired.merge_detected_labels(&name, labels) {
             return Ok(None);
         }
+        if desired.forget_volume_removals(&name, &deleted_volumes) {
+            self.save(&desired).await?;
+        }
         let services = desired.services_assigned_to(&name);
         let subnet_index = desired.machines.get(&name).and_then(|m| m.subnet_index);
-        // The Volumes whose data lives on this Machine: its Keeper keeps a
-        // directory for each and deletes the ones that stop being declared.
+        // The Volumes whose data lives on this Machine, and the ones whose data
+        // its Keeper is to delete.
         let volumes = desired.volume_names_on(&name);
+        let removed_volumes = desired.removed_volumes_on(&name);
 
         let now = SystemTime::now();
         let mut observed = self.observed.lock().await;
@@ -306,6 +311,7 @@ impl CoordinatorAppService {
             subnet_index,
             peers,
             volumes,
+            removed_volumes,
         }))
     }
 
@@ -931,6 +937,8 @@ pub struct HeartbeatReply {
     /// The Volumes whose data lives on this Machine: their Keeper keeps a
     /// directory for each of them.
     pub volumes: Vec<String>,
+    /// The Volumes removed from this Machine whose data is still to be deleted.
+    pub removed_volumes: Vec<String>,
 }
 
 // ---- HTTP layer -------------------------------------------------------------
@@ -1059,7 +1067,14 @@ async fn handle_heartbeat(
     Json(req): Json<HeartbeatRequest>,
 ) -> Result<Json<HeartbeatResponse>, ApiError> {
     let reply = match c
-        .handle_heartbeat(name, req.labels, req.instances, req.lan_ipv4, req.lan_ipv6)
+        .handle_heartbeat(
+            name,
+            req.labels,
+            req.instances,
+            req.lan_ipv4,
+            req.lan_ipv6,
+            req.deleted_volumes,
+        )
         .await?
     {
         Some(r) => r,
@@ -1071,6 +1086,7 @@ async fn handle_heartbeat(
         subnet_index: reply.subnet_index,
         peers: reply.peers,
         volumes: reply.volumes,
+        removed_volumes: reply.removed_volumes,
     }))
 }
 
@@ -1575,7 +1591,10 @@ async fn export_desired_state(State(c): State<CoordinatorAppServiceRef>) -> Resp
 /// the conflicts the cluster already knows about (`409`).
 fn declaration_error(e: anyhow::Error) -> ApiError {
     let message = format!("{e:#}");
-    if message.contains("is used by") || message.contains("already a Machine port") {
+    if message.contains("is used by")
+        || message.contains("already a Machine port")
+        || message.contains("its data does not move")
+    {
         ApiError::new(StatusCode::CONFLICT, message)
     } else {
         ApiError::bad_request(message)
@@ -1949,6 +1968,7 @@ mod tests {
                 Vec::new(),
                 None,
                 Some("fe00::1".to_string()),
+                Vec::new(),
             )
             .await
             .unwrap()
@@ -1960,6 +1980,50 @@ mod tests {
             .expect("coordinator entry");
         assert_eq!(entry.ipv4, "10.1.0.1");
         assert_eq!(entry.ipv6.as_deref(), Some("fe00:1::1"));
+    }
+
+    #[tokio::test]
+    async fn a_removed_volume_is_handed_to_its_keeper_until_it_confirms() {
+        let path = std::env::temp_dir().join(format!(
+            "roddare-coord-removed-volume-test-{}.json",
+            std::process::id()
+        ));
+        let app =
+            CoordinatorAppService::new(path.clone(), DesiredState::default(), "m1".to_string());
+        app.join("m1".to_string(), BTreeMap::new(), None, None)
+            .await
+            .unwrap();
+        app.create_volume("data".to_string(), "m1".to_string())
+            .await
+            .unwrap();
+        app.delete_volume("data".to_string()).await.unwrap();
+
+        // The removal survives a Coordinator restart: it is on disk.
+        let app = CoordinatorAppService::new(
+            path.clone(),
+            crate::domain::load(&path).await.unwrap(),
+            "m1".to_string(),
+        );
+        let heartbeat = async |deleted: Vec<String>| {
+            app.handle_heartbeat("m1".into(), BTreeMap::new(), vec![], None, None, deleted)
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        for _ in 0..2 {
+            let reply = heartbeat(vec![]).await;
+            assert!(reply.volumes.is_empty());
+            assert_eq!(reply.removed_volumes, ["data"]);
+        }
+        assert!(
+            heartbeat(vec!["data".into()])
+                .await
+                .removed_volumes
+                .is_empty()
+        );
+        let saved = crate::domain::load(&path).await.unwrap();
+        assert!(saved.removed_volumes.is_empty());
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[tokio::test]

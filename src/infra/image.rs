@@ -232,44 +232,27 @@ pub async fn pull(image_ref: &str, store_dir: &Path) -> Result<Image> {
     let config = ImageConfig::parse(&image_data.config.data)
         .with_context(|| format!("reading the config of '{image_ref}'"))?;
 
-    // Verify each layer against the digest its manifest descriptor promises,
-    // before unpacking anything from it. The pull implementation downloads
-    // layers concurrently and returns them in completion order, so pairing by
-    // index would compare the wrong bytes; match on size instead, which is
-    // unique per layer in practice and cheap to check.
-    let descriptors: Vec<&oci_distribution::manifest::OciDescriptor> = image_data
+    // Verify and order every layer before unpacking anything: the pull
+    // implementation downloads layers concurrently and returns them in
+    // completion order, while the rootfs is only right when a later layer
+    // overwrites an earlier one.
+    let manifest = image_data
         .manifest
         .as_ref()
-        .map(|m| m.layers.iter().collect())
-        .unwrap_or_default();
+        .context("registry returned no manifest")?;
+    let digests: Vec<&str> = manifest.layers.iter().map(|d| d.digest.as_str()).collect();
+    let received: Vec<&[u8]> = image_data.layers.iter().map(|l| &l.data[..]).collect();
+    let layers = layers_in_manifest_order(&digests, &received)
+        .with_context(|| format!("verifying the layers of '{image_ref}'"))?;
 
-    for (i, layer) in image_data.layers.iter().enumerate() {
-        let expected = descriptors
-            .iter()
-            .find(|d| d.size as usize == layer.data.len())
-            .map(|d| d.digest.clone());
-        match expected {
-            Some(digest) => verify_layer(&layer.data, &digest).with_context(|| {
-                format!("verifying layer {}/{}", i + 1, image_data.layers.len())
-            })?,
-            // No descriptor matched by size (should not happen): fall back to
-            // hashing the bytes we received. Weaker — it only catches corruption
-            // if something re-hashes later — but never a false rejection.
-            None => {
-                eprintln!(
-                    "roddare: WARNING: no manifest descriptor matches layer {} by size; skipping digest verification",
-                    i + 1
-                );
-            }
-        }
-
+    for (i, layer) in layers.iter().enumerate() {
         eprintln!(
             "roddare: extracting layer {}/{} of '{image_ref}'",
             i + 1,
-            image_data.layers.len()
+            layers.len()
         );
-        extract_layer(&layer.data, &tmp.join("rootfs"))
-            .with_context(|| format!("extracting layer {}/{}", i + 1, image_data.layers.len()))?;
+        extract_layer(layer, &tmp.join("rootfs"))
+            .with_context(|| format!("extracting layer {}/{}", i + 1, layers.len()))?;
     }
 
     // If this digest was already published while we were downloading — a
@@ -392,7 +375,9 @@ fn group_id(rootfs: &Path, name: &str) -> Result<u32> {
 /// Non-empty, non-comment lines of `<rootfs>/etc/<file>`; empty when the image
 /// has no such file.
 fn etc_lines(rootfs: &Path, file: &str) -> Vec<String> {
-    let Ok(text) = std::fs::read_to_string(rootfs.join("etc").join(file)) else {
+    let Ok(text) = resolve_in_rootfs(rootfs, &Path::new("etc").join(file))
+        .and_then(|path| Ok(std::fs::read_to_string(path)?))
+    else {
         return Vec::new();
     };
     text.lines()
@@ -473,17 +458,27 @@ fn staging_dir(dir: &Path) -> PathBuf {
     tmp
 }
 
-/// Check that `data` hashes to the algorithm:hex value in `digest`.
-fn verify_layer(data: &[u8], digest: &str) -> Result<()> {
-    let (algo, expected) = digest.split_once(':').context("layer digest missing ':'")?;
-    if algo != "sha256" {
-        bail!("unsupported layer digest algorithm '{algo}'");
-    }
-    let got = hex::encode(Sha256::digest(data));
-    if got != expected {
-        bail!("layer digest mismatch: manifest says {digest}, bytes hash to {algo}:{got}");
-    }
-    Ok(())
+/// The received layers in the order the manifest lists them, each matched to its
+/// descriptor by the hash of its bytes. A digest no received layer hashes to is
+/// an error: that layer is corrupt or missing.
+fn layers_in_manifest_order<'a>(digests: &[&str], layers: &[&'a [u8]]) -> Result<Vec<&'a [u8]>> {
+    let by_digest: BTreeMap<String, &'a [u8]> = layers
+        .iter()
+        .map(|data| (hex::encode(Sha256::digest(data)), *data))
+        .collect();
+    digests
+        .iter()
+        .map(|digest| {
+            let (algo, expected) = digest.split_once(':').context("layer digest missing ':'")?;
+            if algo != "sha256" {
+                bail!("unsupported layer digest algorithm '{algo}'");
+            }
+            by_digest
+                .get(expected)
+                .copied()
+                .with_context(|| format!("no received layer matches the manifest digest {digest}"))
+        })
+        .collect()
 }
 
 /// Extract one gzipped tar layer into `target`, in place.
@@ -497,8 +492,8 @@ fn extract_layer(data: &[u8], target: &Path) -> Result<()> {
         let mut entry = entry?;
         let path = entry.path()?.to_path_buf();
 
-        // Refuse anything that could write outside the rootfs: absolute paths,
-        // parent traversal, and drive-letter-style components.
+        // Refuse absolute paths, parent traversal, and drive-letter-style
+        // components.
         let safe_path = sanitize_entry_path(&path)?;
         // An entry naming the archive root itself (`.` or `./`, which real
         // layers carry): the rootfs directory is already there, so there is
@@ -506,10 +501,9 @@ fn extract_layer(data: &[u8], target: &Path) -> Result<()> {
         if safe_path.as_os_str().is_empty() {
             continue;
         }
-        let dest = target.join(&safe_path);
-
-        if let Some(parent) = safe_path.parent() {
-            std::fs::create_dir_all(target.join(parent))?;
+        let dest = entry_location(target, &safe_path)?;
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
         }
 
         // Hard links point at another path *inside the same layer*. `unpack`
@@ -531,30 +525,95 @@ fn extract_layer(data: &[u8], target: &Path) -> Result<()> {
                     if link_source.as_os_str().is_empty() {
                         bail!("hard link to the archive root: {}", safe_path.display());
                     }
+                    let link_source = entry_location(target, &link_source)?;
                     std::fs::remove_file(&dest).ok();
-                    std::fs::hard_link(target.join(&link_source), &dest).with_context(|| {
+                    std::fs::hard_link(&link_source, &dest).with_context(|| {
                         format!(
                             "creating hard link {} -> {}",
                             dest.display(),
-                            target.join(&link_source).display()
+                            link_source.display()
                         )
                     })?;
                 }
                 _ => {
                     // Symlinks are kept verbatim (they may legitimately point at
-                    // absolute paths like /etc/alternatives); the traversal guard
-                    // on *entry paths* is what protects the rootfs, not link targets.
+                    // absolute paths like /etc/alternatives); `entry_location`
+                    // resolves them inside the rootfs when a later entry goes
+                    // through one.
                     std::fs::remove_file(&dest).ok();
                     std::os::unix::fs::symlink(&link_target, &dest)
                         .with_context(|| format!("creating symlink {}", dest.display()))?;
                 }
             }
         } else {
+            // An entry replaces a symlink of its own name. Unpacking a directory
+            // over the link would change the mode of whatever the link names on
+            // the host.
+            if dest.is_symlink() {
+                std::fs::remove_file(&dest)?;
+            }
             entry.unpack(&dest)?;
         }
     }
 
     Ok(())
+}
+
+/// Where a sanitized, non-empty entry path lives on the host: its parent
+/// resolved inside the rootfs, its last component kept as it is, because an
+/// entry replaces a symlink of its own name rather than following it.
+fn entry_location(rootfs: &Path, path: &Path) -> Result<PathBuf> {
+    let name = path.file_name().context("entry path has no file name")?;
+    let parent = path.parent().unwrap_or(Path::new(""));
+    Ok(resolve_in_rootfs(rootfs, parent)?.join(name))
+}
+
+/// Resolve `path` the way a process whose root is `rootfs` would: an absolute
+/// symlink target starts again at the rootfs and `..` stops there. Joining the
+/// path and letting the host resolve it would follow an image's symlink out of
+/// the rootfs, as root. Components that do not exist are kept as written.
+///
+/// Only for a rootfs nothing else is writing to: the answer is a path, so a
+/// symlink swapped in afterwards would be followed.
+pub fn resolve_in_rootfs(rootfs: &Path, path: &Path) -> Result<PathBuf> {
+    /// The kernel's own limit on symlinks followed in one lookup.
+    const MAX_SYMLINKS: usize = 40;
+
+    let parts = |p: &Path| -> Vec<std::ffi::OsString> {
+        p.components()
+            .rev()
+            .filter_map(|c| match c {
+                Component::Normal(_) | Component::ParentDir => Some(c.as_os_str().to_owned()),
+                _ => None,
+            })
+            .collect()
+    };
+    // Still to walk, next component last.
+    let mut pending = parts(path);
+    let mut inside = PathBuf::new();
+    let mut followed = 0;
+    while let Some(part) = pending.pop() {
+        if part == ".." {
+            inside.pop();
+            continue;
+        }
+        let next = inside.join(&part);
+        match std::fs::read_link(rootfs.join(&next)) {
+            Ok(link) => {
+                followed += 1;
+                if followed > MAX_SYMLINKS {
+                    bail!("too many symlinks resolving {}", path.display());
+                }
+                if link.is_absolute() {
+                    inside = PathBuf::new();
+                }
+                pending.extend(parts(&link));
+            }
+            // Not a symlink, or not there.
+            Err(_) => inside = next,
+        }
+    }
+    Ok(rootfs.join(inside))
 }
 
 /// Validate a tar entry path and return it relative to the rootfs.
@@ -606,25 +665,8 @@ mod tests {
     }
 
     #[test]
-    fn verify_layer_accepts_matching_digest() {
-        let data = b"hello layer";
-        let digest = format!("sha256:{}", hex::encode(Sha256::digest(data)));
-        assert!(verify_layer(data, &digest).is_ok());
-    }
-
-    #[test]
-    fn verify_layer_rejects_mismatch() {
-        let err = verify_layer(
-            b"hello",
-            "sha256:0000000000000000000000000000000000000000000000000000000000000000",
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("digest mismatch"));
-    }
-
-    #[test]
-    fn verify_layer_rejects_unknown_algorithm() {
-        let err = verify_layer(b"x", "sha512:abc").unwrap_err();
+    fn an_unknown_layer_digest_algorithm_is_rejected() {
+        let err = layers_in_manifest_order(&["sha512:abc"], &[b"x"]).unwrap_err();
         assert!(
             err.to_string()
                 .contains("unsupported layer digest algorithm")
@@ -713,6 +755,102 @@ mod tests {
             b"hi".to_vec()
         );
         std::fs::remove_dir_all(&target).unwrap();
+    }
+
+    /// One gzipped tar layer made of `(path, kind, content)` entries; for a link
+    /// the content is its target.
+    fn layer(entries: &[(&str, tar::EntryType, &str)]) -> Vec<u8> {
+        let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        let mut builder = tar::Builder::new(gz);
+        for (path, kind, content) in entries {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(*kind);
+            header.set_mode(if kind.is_dir() { 0o755 } else { 0o644 });
+            if kind.is_symlink() || kind.is_hard_link() {
+                header.set_size(0);
+                builder.append_link(&mut header, path, content).unwrap();
+            } else {
+                header.set_size(content.len() as u64);
+                builder
+                    .append_data(&mut header, path, content.as_bytes())
+                    .unwrap();
+            }
+        }
+        builder.into_inner().unwrap().finish().unwrap()
+    }
+
+    fn sha256(data: &[u8]) -> String {
+        format!("sha256:{}", hex::encode(Sha256::digest(data)))
+    }
+
+    #[test]
+    fn layers_follow_the_manifest_whatever_order_they_arrived_in() {
+        // Same length on purpose: size cannot tell these layers apart.
+        let (base, top) = (b"base".as_slice(), b"top!".as_slice());
+        let digests = [sha256(base), sha256(top), sha256(base)];
+        let digests: Vec<&str> = digests.iter().map(String::as_str).collect();
+        assert_eq!(
+            layers_in_manifest_order(&digests, &[top, base, base]).unwrap(),
+            vec![base, top, base]
+        );
+    }
+
+    #[test]
+    fn a_layer_the_manifest_does_not_describe_fails_the_pull() {
+        let digest = sha256(b"expected");
+        let err = layers_in_manifest_order(&[&digest], &[b"tampered"]).unwrap_err();
+        assert!(err.to_string().contains(&digest), "{err}");
+    }
+
+    #[test]
+    fn extraction_never_leaves_the_rootfs_through_a_symlink() {
+        use tar::EntryType::{Directory, Link, Regular, Symlink};
+        let base = temp_store("extract-symlink");
+        let (rootfs, host) = (base.join("rootfs"), base.join("host"));
+        std::fs::create_dir_all(&rootfs).unwrap();
+        std::fs::create_dir_all(&host).unwrap();
+        std::fs::write(host.join("secret"), "host").unwrap();
+        let host_path = host.to_str().unwrap();
+
+        let links = layer(&[
+            ("absolute", Symlink, host_path),
+            ("relative", Symlink, "../host"),
+            ("dir", Symlink, host_path),
+        ]);
+        extract_layer(&links, &rootfs).unwrap();
+        let writes = layer(&[
+            ("absolute/one", Regular, "image"),
+            ("relative/two", Regular, "image"),
+            // A directory entry replaces the symlink instead of following it.
+            ("dir", Directory, ""),
+            ("dir/three", Regular, "image"),
+        ]);
+        extract_layer(&writes, &rootfs).unwrap();
+        // A hard link source is resolved inside the rootfs too, where there is
+        // no such file.
+        let link = layer(&[("stolen", Link, "absolute/secret")]);
+        assert!(extract_layer(&link, &rootfs).is_err());
+
+        let names: Vec<_> = std::fs::read_dir(&host)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["secret"]);
+        // The writes landed where the container sees them.
+        let inside = rootfs.join(host_path.trim_start_matches('/')).join("one");
+        assert_eq!(std::fs::read(inside).unwrap(), b"image");
+        assert_eq!(std::fs::read(rootfs.join("host/two")).unwrap(), b"image");
+        assert_eq!(std::fs::read(rootfs.join("dir/three")).unwrap(), b"image");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_symlink_loop_is_an_error() {
+        let rootfs = temp_store("symlink-loop");
+        std::os::unix::fs::symlink("b", rootfs.join("a")).unwrap();
+        std::os::unix::fs::symlink("a", rootfs.join("b")).unwrap();
+        assert!(resolve_in_rootfs(&rootfs, Path::new("a/file")).is_err());
+        std::fs::remove_dir_all(&rootfs).unwrap();
     }
 
     #[test]

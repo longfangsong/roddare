@@ -84,14 +84,25 @@ pub(super) fn build_http(cfg: &Config) -> Result<reqwest::Client> {
 struct KeeperState {
     /// Services assigned by the Coordinator, from the last heartbeat.
     assigned: Vec<ServiceSpec>,
-    /// The Volumes whose data lives on this Machine, from the last heartbeat.
-    volumes: Vec<String>,
+    /// The Volumes this Machine holds or must delete, from the last heartbeat.
+    volumes: VolumeAssignment,
+    /// The removed Volumes whose data is gone; sent at the next heartbeat.
+    deleted_volumes: Vec<String>,
     /// What each Instance is doing right now; sent at the next heartbeat.
     instances: HashMap<String, InstanceReport>,
     /// This Machine's subnet index and the peers to route to, both learned from
     /// the first heartbeat response (ADR 0006). `None` until one arrives: before
     /// that the Keeper does not know which subnet its Instances belong on.
     network: Option<MachineNetwork>,
+}
+
+/// What the Coordinator says about the Volumes on this Machine.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct VolumeAssignment {
+    /// Volumes whose data lives here.
+    declared: Vec<String>,
+    /// Volumes the operator removed, whose data is to be deleted.
+    removed: Vec<String>,
 }
 
 /// The networking facts a Keeper learns from the Coordinator rather than
@@ -232,8 +243,8 @@ pub async fn run(cfg: Config) -> Result<()> {
     // Instance IPv6, ports). Reconciling them only when this differs keeps a
     // steady cluster off nft entirely (PRD 0002).
     let mut applied_ports: Option<BTreeMap<String, network::PortForward>> = None;
-    // The Volume names this Machine was last asked to keep directories for.
-    let mut applied_volumes: Option<Vec<String>> = None;
+    // The Volumes this Machine's directories were last brought in line with.
+    let mut applied_volumes: Option<VolumeAssignment> = None;
     let mut dns_started = false;
     loop {
         if !first_heartbeat_done {
