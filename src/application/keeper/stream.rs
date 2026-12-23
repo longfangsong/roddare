@@ -407,14 +407,9 @@ mod tests {
             DesiredState::default(),
             "m1".to_string(),
         ));
-        app.join(
-            "m1".to_string(),
-            BTreeMap::new(),
-            Some("127.0.0.1".to_string()),
-            None,
-        )
-        .await
-        .unwrap();
+        app.join("m1".to_string(), BTreeMap::new(), None, None)
+            .await
+            .unwrap();
         let spec = ServiceSpec {
             name: "web".to_string(),
             image: "nginx:alpine".to_string(),
@@ -444,20 +439,12 @@ mod tests {
             coordinator: format!("http://{addr}"),
             labels: BTreeMap::new(),
             state_dir: std::env::temp_dir(),
-            access_key: None,
+            access_key: Some(app.issue_local_keeper_key().unwrap()),
             coordinator_cert: None,
         };
         let http = super::super::build_http(&cfg).unwrap();
-        let stream_cfg = Config {
-            machine: cfg.machine.clone(),
-            coordinator: cfg.coordinator.clone(),
-            labels: BTreeMap::new(),
-            state_dir: cfg.state_dir.clone(),
-            access_key: cfg.access_key.clone(),
-            coordinator_cert: cfg.coordinator_cert.clone(),
-        };
         let stream_task = tokio::spawn(async move {
-            let _ = run_stream(&http, &stream_cfg).await;
+            let _ = run_stream(&http, &cfg).await;
         });
 
         let result = tokio::time::timeout(Duration::from_secs(5), async {

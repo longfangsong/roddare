@@ -411,7 +411,6 @@ async fn main() -> Result<()> {
                 listen,
                 state,
                 parse_key_values(&labels)?,
-                cli.access_key.clone(),
                 cli.coordinator_cert.clone(),
                 tls_cert,
                 tls_key,
@@ -604,23 +603,18 @@ async fn cmd_init(
     listen: String,
     state_path: PathBuf,
     labels: BTreeMap<String, String>,
-    access_key: Option<String>,
     coordinator_cert: Option<PathBuf>,
     tls_cert: Option<PathBuf>,
     tls_key: Option<PathBuf>,
 ) -> Result<()> {
     let mut desired = domain::load(&state_path).await?;
-    let initial_key = if desired.access_keys.is_empty() {
+    if desired.access_keys.is_empty() {
         let key = desired
             .create_access_key("default".to_string())
             .map_err(anyhow::Error::msg)?;
         domain::save_atomic(&state_path, &desired).await?;
         println!("Access key 'default': {key}");
-        Some(key)
-    } else {
-        None
-    };
-    let keeper_key = access_key.or(initial_key);
+    }
 
     let coord = Arc::new(application::coordinator::CoordinatorAppService::new(
         state_path.clone(),
@@ -674,7 +668,6 @@ async fn cmd_init(
                 if !bound_v4
                     && let Some(ipv4) = coord.own_lan_ipv4().await
                     && let Ok(ipv4) = ipv4.parse::<std::net::Ipv4Addr>()
-                    && ipv4 != std::net::Ipv4Addr::LOCALHOST
                 {
                     let addr = SocketAddr::new(std::net::IpAddr::V4(ipv4), port);
                     if let Ok(listener) = tokio::net::TcpListener::bind(addr).await {
@@ -718,9 +711,12 @@ async fn cmd_init(
             loop {
                 if let Some(index) = coord.own_subnet_index().await {
                     if !bound_v4 {
-                        let addr: SocketAddr = format!("10.{index}.0.1:{COORDINATOR_PORT}")
-                            .parse()
-                            .expect("bridge gateway address");
+                        let addr: SocketAddr = format!(
+                            "{}:{COORDINATOR_PORT}",
+                            infra::network::gateway_ipv4_for(index)
+                        )
+                        .parse()
+                        .expect("bridge gateway address");
                         if let Ok(listener) = tokio::net::TcpListener::bind(addr).await {
                             eprintln!("roddare: Coordinator internal listener on http://{addr}");
                             spawn_internal_listener(router.clone(), listener);
@@ -771,7 +767,7 @@ async fn cmd_init(
         coordinator: keeper_url,
         labels,
         state_dir: default_state_dir(),
-        access_key: keeper_key,
+        access_key: Some(coord.issue_local_keeper_key()?),
         coordinator_cert: keeper_cert,
     });
     // SIGTERM/SIGINT shut the process down cleanly. Instances keep running

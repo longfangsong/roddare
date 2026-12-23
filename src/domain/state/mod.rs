@@ -20,7 +20,9 @@ mod desired;
 mod observed;
 mod placement;
 
-pub use desired::{DesiredState, LabelChangeError, load, save_atomic};
+pub use desired::{
+    DesiredState, LabelChangeError, hash_access_key, load, random_secret, save_atomic,
+};
 pub use observed::ObservedState;
 pub use placement::place_unassigned_services;
 
@@ -79,16 +81,6 @@ pub fn restart_count(desired: &DesiredState, observed: &ObservedState, name: &st
         .map(|r| r.restart_count)
 }
 
-/// The exit code of the last Instance of one Service that exited, if known.
-pub fn last_exit_code(desired: &DesiredState, observed: &ObservedState, name: &str) -> Option<i64> {
-    let svc = desired.services.get(name)?;
-    let machine = svc.machine.as_ref()?;
-    observed
-        .instances_of(machine)
-        .get(name)
-        .and_then(|r| r.last_exit_code)
-}
-
 /// A human-readable explanation of why an Instance exited, for `service show`.
 pub fn exit_reason(code: i64) -> String {
     if (129..=192).contains(&code) {
@@ -138,13 +130,20 @@ fn signal_name(signal: i64) -> Option<&'static str> {
     })
 }
 
-/// Readable exit reason of the last Instance of one Service that exited.
+/// Why one Service's Instance is not running or was restarted: the error that
+/// kept it from starting, or else how the last one exited.
 pub fn last_exit_reason(
     desired: &DesiredState,
     observed: &ObservedState,
     name: &str,
 ) -> Option<String> {
-    last_exit_code(desired, observed, name).map(exit_reason)
+    let svc = desired.services.get(name)?;
+    let report = observed.instances_of(svc.machine.as_ref()?).get(name)?;
+    report
+        .start_error
+        .as_ref()
+        .map(|e| format!("could not start: {e}"))
+        .or_else(|| report.last_exit_code.map(exit_reason))
 }
 
 /// The other Machines `for_machine` must route to, each with the LAN address

@@ -38,7 +38,7 @@ use crate::domain::restart::RestartTracker;
 use crate::domain::{InstanceReport, RoutingPeer, ServiceSpec};
 use crate::infra::{dns, network};
 use anyhow::{Context, Result};
-use heartbeat::{format_labels, heartbeat_once, join};
+use heartbeat::{accept_assignment, format_labels, heartbeat_once, join, load_assignment};
 use reconcile::Keeper;
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv6Addr};
@@ -48,6 +48,7 @@ use std::time::Duration;
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(3);
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(1);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct Config {
     pub machine: String,
@@ -69,7 +70,9 @@ pub struct Config {
 /// Build the HTTP client the Keeper uses to talk to the Coordinator, trusting
 /// an operator-provided certificate if one was configured.
 pub(super) fn build_http(cfg: &Config) -> Result<reqwest::Client> {
-    let mut builder = reqwest::Client::builder();
+    // A Coordinator host that is down answers nothing at all; do not wait out the
+    // kernel's own connect timeout, which is minutes.
+    let mut builder = reqwest::Client::builder().connect_timeout(CONNECT_TIMEOUT);
     if let Some(path) = &cfg.coordinator_cert {
         let pem = std::fs::read(path)
             .with_context(|| format!("reading Coordinator certificate {}", path.display()))?;
@@ -82,6 +85,11 @@ pub(super) fn build_http(cfg: &Config) -> Result<reqwest::Client> {
 
 #[derive(Default)]
 struct KeeperState {
+    /// Whether an assignment has arrived. An empty one is an answer — "run
+    /// nothing" — so emptiness cannot stand in for this.
+    assignment_received: bool,
+    /// The assignment as last written to disk, to write it only when it changes.
+    saved_assignment: String,
     /// Services assigned by the Coordinator, from the last heartbeat.
     assigned: Vec<ServiceSpec>,
     /// The Volumes this Machine holds or must delete, from the last heartbeat.
@@ -117,6 +125,8 @@ struct MachineNetwork {
 type SharedKeeperState = Arc<tokio::sync::Mutex<KeeperState>>;
 
 /// Runs forever: joins, then heartbeats and reconciles until the process dies.
+/// A Coordinator that cannot be reached or refuses the join is retried; the
+/// Instances meanwhile follow the last assignment this Machine received.
 pub async fn run(cfg: Config) -> Result<()> {
     // Labels detected from the Machine itself. There is no daemon to ask any
     // more; `os` comes from the kernel type via uname.
@@ -125,6 +135,7 @@ pub async fn run(cfg: Config) -> Result<()> {
     detected.insert("arch".to_string(), detect_arch());
 
     let http = build_http(&cfg)?;
+    let cfg = Arc::new(cfg);
 
     // Detect this Machine's LAN addresses so peers can route to its subnets (ADR
     // 0006, ADR 0013) and the Coordinator recognises its heartbeats as
@@ -132,24 +143,13 @@ pub async fn run(cfg: Config) -> Result<()> {
     // stable non-temporary addresses and prefers a ULA. Both are detected once
     // at startup: the operator guarantees stable LAN addresses, and drift
     // handling is backlog.
-    let lan_ipv4 = detect_lan_ipv4().await.unwrap_or_else(|| {
+    let lan_ipv4 = detect_lan_ipv4().await;
+    if lan_ipv4.is_none() {
         eprintln!(
             "roddare: WARNING: could not detect LAN address; peers cannot route to this Machine"
         );
-        String::from("127.0.0.1")
-    });
+    }
     let lan_ipv6 = detect_lan_ipv6();
-
-    join(&http, &cfg, &detected, &lan_ipv4, lan_ipv6.as_deref()).await?;
-
-    eprintln!(
-        "roddare: Keeper for Machine '{}' joined {} (labels: {}, lan_ipv4: {}, lan_ipv6: {})",
-        cfg.machine,
-        cfg.coordinator,
-        format_labels(&detected),
-        lan_ipv4,
-        lan_ipv6.as_deref().unwrap_or("-")
-    );
 
     let shared: SharedKeeperState = Arc::new(tokio::sync::Mutex::new(KeeperState::default()));
     // The cluster DNS mapping, written by the heartbeat task and read by the DNS
@@ -157,31 +157,77 @@ pub async fn run(cfg: Config) -> Result<()> {
     // synchronous read inside its packet handler.
     let dns_entries: dns::Entries = Default::default();
 
+    let mut joined = join(
+        &http,
+        &cfg,
+        &detected,
+        lan_ipv4.as_deref(),
+        lan_ipv6.as_deref(),
+    )
+    .await;
+    match &joined {
+        Ok(()) => eprintln!(
+            "roddare: Keeper for Machine '{}' joined {} (labels: {}, lan_ipv4: {}, lan_ipv6: {})",
+            cfg.machine,
+            cfg.coordinator,
+            format_labels(&detected),
+            lan_ipv4.as_deref().unwrap_or("-"),
+            lan_ipv6.as_deref().unwrap_or("-")
+        ),
+        Err(e) => {
+            eprintln!(
+                "roddare: could not join {}: {e:#}; retrying",
+                cfg.coordinator
+            );
+            // The Instances this Machine ran last are what it should run until
+            // the Coordinator says otherwise (ADR 0003).
+            match load_assignment(&cfg.state_dir) {
+                Ok(Some(assignment)) => {
+                    eprintln!("roddare: following the last assignment received");
+                    accept_assignment(&mut *shared.lock().await, &dns_entries, assignment);
+                }
+                Ok(None) => {}
+                Err(e) => eprintln!("roddare: cannot use the last assignment: {e:#}"),
+            }
+        }
+    }
+
     // Heartbeat task. It runs independently of reconciliation so a slow image
     // pull does not make the Machine look stale.
     {
         let http = http.clone();
-        let cfg = Config {
-            machine: cfg.machine.clone(),
-            coordinator: cfg.coordinator.clone(),
-            labels: BTreeMap::new(),
-            state_dir: cfg.state_dir.clone(),
-            access_key: cfg.access_key.clone(),
-            coordinator_cert: cfg.coordinator_cert.clone(),
-        };
+        let cfg = cfg.clone();
         let detected = detected.clone();
         let shared = shared.clone();
         let lan_ipv4 = lan_ipv4.clone();
         let lan_ipv6 = lan_ipv6.clone();
         let dns_entries = dns_entries.clone();
         tokio::spawn(async move {
+            while joined.is_err() {
+                tokio::time::sleep(HEARTBEAT_INTERVAL).await;
+                joined = join(
+                    &http,
+                    &cfg,
+                    &detected,
+                    lan_ipv4.as_deref(),
+                    lan_ipv6.as_deref(),
+                )
+                .await;
+                match &joined {
+                    Ok(()) => eprintln!("roddare: joined {}", cfg.coordinator),
+                    Err(e) => eprintln!(
+                        "roddare: could not join {}: {e:#}; retrying",
+                        cfg.coordinator
+                    ),
+                }
+            }
             loop {
                 heartbeat_once(
                     &http,
                     &cfg,
                     &detected,
                     &shared,
-                    &lan_ipv4,
+                    lan_ipv4.as_deref(),
                     lan_ipv6.as_deref(),
                     &dns_entries,
                 )
@@ -196,14 +242,7 @@ pub async fn run(cfg: Config) -> Result<()> {
     // Machine's assignment and observed state flowing independently.
     {
         let http = http.clone();
-        let cfg = Config {
-            machine: cfg.machine.clone(),
-            coordinator: cfg.coordinator.clone(),
-            labels: BTreeMap::new(),
-            state_dir: cfg.state_dir.clone(),
-            access_key: cfg.access_key.clone(),
-            coordinator_cert: cfg.coordinator_cert.clone(),
-        };
+        let cfg = cfg.clone();
         tokio::spawn(async move {
             loop {
                 if let Err(e) = stream::run_stream(&http, &cfg).await {
@@ -218,11 +257,8 @@ pub async fn run(cfg: Config) -> Result<()> {
     }
 
     // Reconciliation loop (ADR 0002): close the gap between assignment and reality.
-    // Wait for the first heartbeat to complete before reconciling, so we don't
-    // mistake "no assignment yet" for "everything is unassigned" and remove
-    // containers that are actually ours. A Machine with zero assigned Services
-    // legitimately has an empty assignment; the flag below distinguishes
-    // "haven't heard yet" from "heard: run nothing".
+    // Nothing is reconciled before an assignment is known: "not heard yet" is not
+    // "everything is unassigned", which would remove Instances that are ours.
     let keeper = Keeper {
         machine: cfg.machine.clone(),
         state_dir: cfg.state_dir.clone(),
@@ -234,7 +270,6 @@ pub async fn run(cfg: Config) -> Result<()> {
     // applies the network as soon as that arrives, and again whenever the peer
     // list changes.
     let mut trackers: HashMap<String, RestartTracker> = HashMap::new();
-    let mut first_heartbeat_done = false;
     // What the host's routing table and NAT rules were last built from. Reconcile
     // only touches them when this differs from what the Coordinator now says, so
     // a steady cluster runs no nft commands at all.
@@ -247,17 +282,9 @@ pub async fn run(cfg: Config) -> Result<()> {
     let mut applied_volumes: Option<VolumeAssignment> = None;
     let mut dns_started = false;
     loop {
-        if !first_heartbeat_done {
-            let heard = {
-                let state = shared.lock().await;
-                !state.assigned.is_empty() || !state.instances.is_empty()
-            };
-            if !heard {
-                // Could still be the initial state; check again next tick.
-                tokio::time::sleep(RECONCILE_INTERVAL).await;
-                continue;
-            }
-            first_heartbeat_done = true;
+        if !shared.lock().await.assignment_received {
+            tokio::time::sleep(RECONCILE_INTERVAL).await;
+            continue;
         }
         if let Err(e) = keeper.apply_network(&shared, &mut applied_network).await {
             eprintln!("roddare: network error on {}: {e:#}", keeper.machine);

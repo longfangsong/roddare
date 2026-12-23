@@ -17,7 +17,7 @@ pub(super) struct Keeper {
     pub(super) state_dir: PathBuf,
     /// This Machine's reported IPv4 LAN address, used to recognise peers on the
     /// same host (the two-Machine e2e cluster).
-    pub(super) lan_ipv4: String,
+    pub(super) lan_ipv4: Option<String>,
     /// Whether this Machine has an IPv6 LAN address (ADR 0013). An IPv4-only
     /// Machine degrades cleanly: no IPv6 bridge address, routes, ports or AAAA.
     pub(super) ipv6: bool,
@@ -37,41 +37,18 @@ impl Keeper {
         // What we observe: every Service this Machine has a record for, with
         // the spec JSON stamped when its Instance was created. The records live
         // in the state dir, so a restarted Keeper adopts existing Instances
-        // instead of recreating them (ADR 0003) — same principle as the old
-        // Docker label scan, different source of truth.
+        // instead of recreating them (ADR 0003).
         let observed = self.observed_specs()?;
 
         // The decision (domain), then its execution.
         let decisions = reconcile::decide(&assigned, &observed);
         for (svc_name, decision) in &decisions {
-            match decision {
-                Decision::Remove => {
-                    eprintln!(
-                        "roddare: removing Instance of '{svc_name}' from {}",
-                        self.machine
-                    );
-                    self.remove_instance(svc_name)?;
-                    crate::infra::logs::remove_instance_logs(&self.state_dir, svc_name)?;
-                    trackers.remove(svc_name);
-                }
-                Decision::Replace(spec) => {
-                    // The Service changed: replace the Instance (story 20).
-                    eprintln!(
-                        "roddare: replacing Instance of '{svc_name}' on {}",
-                        self.machine
-                    );
-                    let _ = self.remove_instance(svc_name);
-                    trackers.remove(svc_name);
-                    self.create_instance(spec, shared, trackers).await?;
-                }
-                Decision::Create(spec) => {
-                    self.create_instance(spec, shared, trackers).await?;
-                }
-                // Keep: act on its state below.
-                Decision::Keep => {
-                    self.tend_running_instance(svc_name, shared, trackers)
-                        .await?;
-                }
+            // One Service that fails must not keep the others from being tended.
+            if let Err(e) = self.execute(svc_name, decision, shared, trackers).await {
+                eprintln!(
+                    "roddare: cannot reconcile '{svc_name}' on {}: {e:#}",
+                    self.machine
+                );
             }
         }
 
@@ -87,12 +64,15 @@ impl Keeper {
             }
         }
 
-        // Drop reports of Services no longer assigned.
+        // Forget Services no longer assigned: their reports, and the back-off of
+        // one that never got an Instance to remove.
+        let is_assigned = |name: &str| assigned.iter().any(|spec| spec.name == name);
         shared
             .lock()
             .await
             .instances
-            .retain(|name, _| observed.contains_key(name.as_str()));
+            .retain(|name, _| is_assigned(name));
+        trackers.retain(|name, _| is_assigned(name));
 
         // Machine ports follow the Instances that now exist: an Instance that
         // was just created has an address and its ports open; one that was
@@ -101,6 +81,82 @@ impl Keeper {
             eprintln!("roddare: Machine port error on {}: {e:#}", self.machine);
         }
         Ok(())
+    }
+
+    /// Carry out the decision about one Service.
+    async fn execute(
+        &self,
+        svc_name: &str,
+        decision: &Decision,
+        shared: &SharedKeeperState,
+        trackers: &mut HashMap<String, RestartTracker>,
+    ) -> Result<()> {
+        match decision {
+            Decision::Remove => {
+                eprintln!(
+                    "roddare: removing Instance of '{svc_name}' from {}",
+                    self.machine
+                );
+                self.remove_instance(svc_name)?;
+                crate::infra::logs::remove_instance_logs(&self.state_dir, svc_name)?;
+                trackers.remove(svc_name);
+            }
+            Decision::Replace(spec) => {
+                // The Service changed: replace the Instance (story 20).
+                eprintln!(
+                    "roddare: replacing Instance of '{svc_name}' on {}",
+                    self.machine
+                );
+                let _ = self.remove_instance(svc_name);
+                trackers.remove(svc_name);
+                self.create_new_instance(spec, shared, trackers).await;
+            }
+            Decision::Create(spec) => self.create_new_instance(spec, shared, trackers).await,
+            Decision::Keep => {
+                self.tend_running_instance(svc_name, shared, trackers)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Create the Instance of a Service that has none, unless an earlier failure
+    /// is still backing off. A failure is reported to the operator and retried
+    /// with the same back-off as a restart (ADR 0002).
+    async fn create_new_instance(
+        &self,
+        spec: &ServiceSpec,
+        shared: &SharedKeeperState,
+        trackers: &mut HashMap<String, RestartTracker>,
+    ) {
+        let tracker = trackers.entry(spec.name.clone()).or_default();
+        if tracker.is_backing_off(Instant::now()) {
+            return;
+        }
+        let Err(e) = self.create_instance(spec, shared, trackers).await else {
+            return;
+        };
+        let delay = trackers
+            .entry(spec.name.clone())
+            .or_default()
+            .record_create_failed(Instant::now());
+        eprintln!(
+            "roddare: could not create Instance of '{}' on {}: {e:#}; next attempt in {}s",
+            spec.name,
+            self.machine,
+            delay.as_secs()
+        );
+        // Leave nothing half-made: without a spec stamp it would read as an
+        // Instance to replace, which starts over without the back-off.
+        if let Err(e) = self.remove_instance(&spec.name) {
+            eprintln!(
+                "roddare: could not clean up Instance of '{}' on {}: {e:#}",
+                spec.name, self.machine
+            );
+        }
+        self.report(shared, &spec.name, InstancePhase::Exited, 0, None)
+            .await;
+        set_start_error(shared, &spec.name, Some(format!("{e:#}"))).await;
     }
 
     /// Bring this Machine's Volume directories in line with what the Coordinator
@@ -191,7 +247,7 @@ impl Keeper {
                     shared,
                     svc_name,
                     InstancePhase::Running,
-                    tracker.attempts(),
+                    tracker.restarts(),
                     None,
                 )
                 .await;
@@ -208,34 +264,39 @@ impl Keeper {
                     .join(svc_name)
                     .join("exit-code");
                 let last_exit_code = container::read_exit_code(&exit_code_path);
-                let attempts = {
+                let mut start_error = None;
+                let restarts = {
                     let tracker = trackers.entry(svc_name.to_string()).or_default();
                     match tracker.observe_exited(Instant::now()) {
                         RestartAction::Restart => {
                             eprintln!(
                                 "roddare: restarting Instance of '{svc_name}' on {} (attempt {})",
                                 self.machine,
-                                tracker.attempts() + 1
+                                tracker.restarts() + 1
                             );
                             // runc has no in-place restart of a stopped container's
                             // init process; remove and create anew. The network
                             // namespace and address are reused, so callers' DNS
                             // entries do not flap.
                             tracker.record_restart();
-                            let attempts = tracker.attempts();
+                            let restarts = tracker.restarts();
                             let spec = self.assigned_spec(svc_name, shared).await;
                             if let Some(spec) = spec {
                                 container::remove(svc_name)?;
                                 // create_instance takes &mut trackers; the
                                 // entry borrow above must end first.
-                                self.create_instance(&spec, shared, trackers).await?;
+                                start_error = self
+                                    .create_instance(&spec, shared, trackers)
+                                    .await
+                                    .err()
+                                    .map(|e| format!("{e:#}"));
                             }
-                            attempts
+                            restarts
                         }
                         RestartAction::WaitingBackoff { .. } => {
-                            trackers.get(svc_name).map(|t| t.attempts()).unwrap_or(0)
+                            trackers.get(svc_name).map(|t| t.restarts()).unwrap_or(0)
                         }
-                        RestartAction::Stable | RestartAction::RunningUnstable => {
+                        RestartAction::Stable | RestartAction::Running => {
                             unreachable!("observe_exited never reports running actions")
                         }
                     }
@@ -244,10 +305,17 @@ impl Keeper {
                     shared,
                     svc_name,
                     InstancePhase::Exited,
-                    attempts,
+                    restarts,
                     last_exit_code,
                 )
                 .await;
+                if let Some(e) = start_error {
+                    eprintln!(
+                        "roddare: could not restart Instance of '{svc_name}' on {}: {e}",
+                        self.machine
+                    );
+                    set_start_error(shared, svc_name, Some(e)).await;
+                }
             }
         }
         Ok(())
@@ -290,6 +358,8 @@ impl Keeper {
         // so `service show` can still explain why it restarted.
         let last_exit_code =
             last_exit_code.or_else(|| s.instances.get(service).and_then(|r| r.last_exit_code));
+        // A start error stays until an Instance is created.
+        let start_error = s.instances.get(service).and_then(|r| r.start_error.clone());
         s.instances.insert(
             service.to_string(),
             InstanceReport {
@@ -297,10 +367,22 @@ impl Keeper {
                 phase,
                 restart_count,
                 last_exit_code,
+                start_error,
                 ipv4,
                 ipv6,
             },
         );
+    }
+}
+
+/// Record why one Service's Instance could not start, or that it has.
+pub(super) async fn set_start_error(
+    shared: &SharedKeeperState,
+    service: &str,
+    error: Option<String>,
+) {
+    if let Some(report) = shared.lock().await.instances.get_mut(service) {
+        report.start_error = error;
     }
 }
 
@@ -348,6 +430,52 @@ fn sync_volume_dirs(store: &Path, declared: &[String], removed: &[String]) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_service_that_cannot_start_is_reported_and_does_not_stop_the_others() {
+        let state_dir = std::env::temp_dir().join(format!("roddare-pass-{}", std::process::id()));
+        let keeper = Keeper {
+            machine: "m1".to_string(),
+            state_dir: state_dir.clone(),
+            lan_ipv4: None,
+            ipv6: false,
+        };
+        let shared = SharedKeeperState::default();
+        // Not image references at all, so nothing is fetched.
+        let names = ["unit-test-bad-a", "unit-test-bad-b"];
+        shared.lock().await.assigned = names
+            .iter()
+            .map(|name| {
+                serde_json::from_value(serde_json::json!({"name": name, "image": "NOT AN IMAGE"}))
+                    .unwrap()
+            })
+            .collect();
+        let mut trackers = HashMap::new();
+        for _ in 0..2 {
+            // Nothing is forwarded already, so the pass leaves the firewall alone.
+            keeper
+                .reconcile(&shared, &mut trackers, &mut Some(BTreeMap::new()))
+                .await
+                .unwrap();
+            let state = shared.lock().await;
+            for name in names {
+                let report = &state.instances[name];
+                assert_eq!(report.phase, InstancePhase::Exited);
+                assert!(report.start_error.is_some(), "{report:?}");
+                // The second pass is inside the back-off and tried nothing.
+                assert!(trackers[name].is_backing_off(Instant::now()));
+            }
+        }
+        // Removed and declared again, a Service starts without the old back-off.
+        shared.lock().await.assigned.clear();
+        keeper
+            .reconcile(&shared, &mut trackers, &mut Some(BTreeMap::new()))
+            .await
+            .unwrap();
+        assert!(trackers.is_empty());
+        assert!(shared.lock().await.instances.is_empty());
+        std::fs::remove_dir_all(&state_dir).ok();
+    }
 
     #[test]
     fn only_an_explicitly_removed_volume_loses_its_data() {

@@ -21,6 +21,7 @@ use crate::domain::{MachinePort, PortBind, RoutingPeer};
 use anyhow::{Context, Result, bail};
 use std::collections::BTreeMap;
 use std::io::Write;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -57,6 +58,20 @@ pub const SUBNET_IPV4_BASE: &str = "10";
 /// The cluster-wide IPv6 subnet space: Machine `index` owns
 /// `fe00:<index>::/64` (ADR 0013), mirroring the IPv4 per-Machine /24.
 pub const SUBNET_IPV6_BASE: &str = "fe00";
+
+/// Whether `addr` is in Machine `index`'s own /24 or /64. Compared with the
+/// gateway the Machine really gets: the index is written into the IPv6 prefix as
+/// its decimal digits, so Machine 10 owns `fe00:10::/64`, whose hextet is 0x10.
+pub fn subnet_contains(index: u8, addr: IpAddr) -> bool {
+    match addr {
+        IpAddr::V4(addr) => gateway_ipv4_for(index)
+            .parse::<Ipv4Addr>()
+            .is_ok_and(|gateway| gateway.octets()[..3] == addr.octets()[..3]),
+        IpAddr::V6(addr) => gateway_ipv6_for(index)
+            .parse::<Ipv6Addr>()
+            .is_ok_and(|gateway| gateway.segments()[..4] == addr.segments()[..4]),
+    }
+}
 
 /// The bridge subnet prefix for one Machine, without the prefix length:
 /// index 1 → `10.1.0`, index 2 → `10.2.0`.
