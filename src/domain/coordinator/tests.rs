@@ -1795,6 +1795,23 @@ fn a_service_free_to_go_elsewhere_leaves_the_port_of_a_waiting_pinned_one() {
 }
 
 #[test]
+fn a_waiting_reason_names_what_is_in_the_way_on_every_machine() {
+    let mut state = state_with_machines(&["m1", "m2", "m3"]);
+    let mut holder = with_ports(spec("holder"), vec![port(3425)]);
+    holder.on = Some("m1".into());
+    state.create_service(holder, &elsewhere()).unwrap();
+    place(&mut state);
+    let web = with_ports(spec("web"), vec![port(3425)]);
+    let live = BTreeSet::from(["m1".to_string()]);
+    let reason = waiting_reason(&web, &state, &live, &elsewhere());
+    assert!(
+        reason.contains("on m1 is already a Machine port of 'holder'"),
+        "{reason}"
+    );
+    assert!(reason.ends_with("; no heartbeat from m2, m3"), "{reason}");
+}
+
+#[test]
 fn no_service_takes_a_reserved_port() {
     let mut state = state_with_machines(&["m1", "m2"]);
     let reserved = ReservedPort {

@@ -131,19 +131,22 @@ pub fn waiting_reason(
             return requirement.unmet_reason(spec);
         }
     }
-    // The requirements left something standing: what is in the way is a Machine port
-    // that is taken, or that the Machine is not there to take the Service.
-    for machine in &candidates {
+    // Each Machine left standing has something in the way of its own: a Machine port
+    // that is taken, or that it is not there to take the Service. All are named,
+    // since any one of them going away is enough.
+    let mut reasons = Vec::new();
+    let mut silent = Vec::new();
+    for machine in candidates {
         if let Some(conflict) = desired.port_conflict(&machine.name, spec, reserved) {
-            return conflict;
+            reasons.push(conflict);
+        } else if !live.contains(&machine.name) {
+            silent.push(machine.name.as_str());
         }
     }
-    let names: Vec<&str> = candidates
-        .iter()
-        .filter(|m| !live.contains(&m.name))
-        .map(|m| m.name.as_str())
-        .collect();
-    format!("no heartbeat from {}", names.join(", "))
+    if !silent.is_empty() {
+        reasons.push(format!("no heartbeat from {}", silent.join(", ")));
+    }
+    reasons.join("; ")
 }
 
 /// Place every Service that has no Machine yet on one of the `live` Machines: a
