@@ -4,7 +4,7 @@
 use crate::domain::InstanceReport;
 use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant};
 
 /// A Machine whose heartbeat is older than this is `stale`: it is given no new
 /// Service, and what its Instances are doing is unknown. The Services it already
@@ -16,32 +16,30 @@ const STALE_AFTER: Duration = Duration::from_secs(10);
 /// Coordinator restart (ADR 0003).
 #[derive(Debug, Default)]
 pub struct ObservedState {
-    /// Read by the questions the `coordinator` module answers over both states (DNS
-    /// entries, routing peers), so the field is visible to the parent module.
-    pub(super) machines: HashMap<String, MachineObservation>,
+    machines: HashMap<String, MachineObservation>,
 }
 
 #[derive(Debug, Default)]
-pub(super) struct MachineObservation {
-    pub(super) last_heartbeat: Option<SystemTime>,
-    pub(super) instances: HashMap<String, InstanceReport>,
+struct MachineObservation {
+    /// On the monotonic clock: were the system clock set back, a Machine that has
+    /// gone silent would count as live until the clock caught up.
+    last_heartbeat: Option<Instant>,
+    instances: HashMap<String, InstanceReport>,
     /// The Machine's IPv4 LAN address as reported by its Keeper. Peers route
     /// to this address to reach the Machine's IPv4 subnet (ADR 0006).
-    pub(super) lan_ipv4: Option<Ipv4Addr>,
+    lan_ipv4: Option<Ipv4Addr>,
     /// The Machine's IPv6 LAN address, when the Machine has one (ADR 0013).
-    pub(super) lan_ipv6: Option<Ipv6Addr>,
+    lan_ipv6: Option<Ipv6Addr>,
 }
 
 impl MachineObservation {
     /// Take the reported LAN addresses, keeping the known one where a family is
-    /// absent or unusable.
-    fn set_lan_addresses(&mut self, lan_ipv4: Option<String>, lan_ipv6: Option<String>) {
-        let ipv4 = lan_ipv4.and_then(|a| a.parse::<Ipv4Addr>().ok());
-        if let Some(ipv4) = ipv4.filter(|&a| is_lan_address(a.into())) {
+    /// absent or cannot be a LAN address.
+    fn update_lan_addresses(&mut self, lan_ipv4: Option<Ipv4Addr>, lan_ipv6: Option<Ipv6Addr>) {
+        if let Some(ipv4) = lan_ipv4.filter(|&a| is_lan_address(a.into())) {
             self.lan_ipv4 = Some(ipv4);
         }
-        let ipv6 = lan_ipv6.and_then(|a| a.parse::<Ipv6Addr>().ok());
-        if let Some(ipv6) = ipv6.filter(|&a| is_lan_address(a.into())) {
+        if let Some(ipv6) = lan_ipv6.filter(|&a| is_lan_address(a.into())) {
             self.lan_ipv6 = Some(ipv6);
         }
     }
@@ -63,9 +61,9 @@ impl ObservedState {
         &mut self,
         machine: String,
         instances: Vec<InstanceReport>,
-        lan_ipv4: Option<String>,
-        lan_ipv6: Option<String>,
-        now: SystemTime,
+        lan_ipv4: Option<Ipv4Addr>,
+        lan_ipv6: Option<Ipv6Addr>,
+        now: Instant,
     ) {
         let observation = self.machines.entry(machine).or_default();
         observation.last_heartbeat = Some(now);
@@ -73,18 +71,18 @@ impl ObservedState {
             .into_iter()
             .map(|r| (r.service.clone(), r))
             .collect();
-        observation.set_lan_addresses(lan_ipv4, lan_ipv6);
+        observation.update_lan_addresses(lan_ipv4, lan_ipv6);
     }
 
     /// Record a Machine's LAN addresses at join time, before its first heartbeat.
     pub fn record_lan_addresses(
         &mut self,
         machine: String,
-        lan_ipv4: Option<String>,
-        lan_ipv6: Option<String>,
+        lan_ipv4: Option<Ipv4Addr>,
+        lan_ipv6: Option<Ipv6Addr>,
     ) {
         let observation = self.machines.entry(machine).or_default();
-        observation.set_lan_addresses(lan_ipv4, lan_ipv6);
+        observation.update_lan_addresses(lan_ipv4, lan_ipv6);
     }
 
     /// Whether any joined Machine has reported this LAN address (either family).
@@ -95,7 +93,7 @@ impl ObservedState {
         })
     }
 
-    pub fn last_heartbeat(&self, machine: &str) -> Option<SystemTime> {
+    pub fn last_heartbeat(&self, machine: &str) -> Option<Instant> {
         self.machines.get(machine)?.last_heartbeat
     }
 
@@ -118,15 +116,15 @@ impl ObservedState {
 
     /// Whether one Machine is `stale`: its last heartbeat is older than
     /// [`STALE_AFTER`], or it has never been heard from.
-    pub fn machine_is_stale(&self, machine: &str, now: SystemTime) -> bool {
+    pub fn machine_is_stale(&self, machine: &str, now: Instant) -> bool {
         match self.last_heartbeat(machine) {
-            Some(t) => now.duration_since(t).unwrap_or_default() > STALE_AFTER,
+            Some(t) => now.duration_since(t) > STALE_AFTER,
             None => true,
         }
     }
 
     /// The Machines that are not stale.
-    pub fn live_machines(&self, now: SystemTime) -> BTreeSet<String> {
+    pub fn live_machines(&self, now: Instant) -> BTreeSet<String> {
         self.machines
             .keys()
             .filter(|machine| !self.machine_is_stale(machine, now))
@@ -135,9 +133,8 @@ impl ObservedState {
     }
 
     /// Seconds since one Machine's last heartbeat, for display.
-    pub fn heartbeat_age_secs(&self, machine: &str, now: SystemTime) -> Option<u64> {
+    pub fn heartbeat_age_secs(&self, machine: &str, now: Instant) -> Option<u64> {
         self.last_heartbeat(machine)
-            .and_then(|t| now.duration_since(t).ok())
-            .map(|d| d.as_secs())
+            .map(|t| now.duration_since(t).as_secs())
     }
 }

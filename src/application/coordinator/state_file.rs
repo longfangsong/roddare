@@ -35,29 +35,32 @@ mod tests {
     use roddare_sdk::VolumeState;
     use std::collections::BTreeMap;
 
+    /// Only placement assigns a Machine; reading one from a file is the other way
+    /// to a Service that has one.
+    fn assigned_to_m1(spec: ServiceSpec) -> Service {
+        serde_json::from_value(serde_json::json!({ "spec": spec, "machine": "m1" })).unwrap()
+    }
+
     fn sample_state() -> DesiredState {
         let mut services = BTreeMap::new();
         services.insert(
             "web".to_string(),
-            Service {
-                spec: ServiceSpec {
-                    files: Vec::new(),
-                    cap_add: Vec::new(),
-                    mounts: Vec::new(),
-                    ports: Vec::new(),
-                    name: "web".into(),
-                    image: "nginx:alpine".into(),
-                    user: None,
-                    command: Some(vec!["nginx".into(), "-g".into(), "daemon off;".into()]),
-                    env: [("PORT".to_string(), "80".into())].into(),
-                    on: None,
-                    constraints: vec![LabelConstraint {
-                        key: "gpu".into(),
-                        value: "true".into(),
-                    }],
-                },
-                machine: Some("m1".into()),
-            },
+            assigned_to_m1(ServiceSpec {
+                files: Vec::new(),
+                cap_add: Vec::new(),
+                mounts: Vec::new(),
+                ports: Vec::new(),
+                name: "web".into(),
+                image: "nginx:alpine".into(),
+                user: None,
+                command: Some(vec!["nginx".into(), "-g".into(), "daemon off;".into()]),
+                env: [("PORT".to_string(), "80".into())].into(),
+                on: None,
+                constraints: vec![LabelConstraint {
+                    key: "gpu".into(),
+                    value: "true".into(),
+                }],
+            }),
         );
         let mut machines = BTreeMap::new();
         machines.insert(

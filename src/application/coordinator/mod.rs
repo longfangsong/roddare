@@ -44,10 +44,10 @@ use roddare_sdk::{
     render_declarations,
 };
 use std::collections::BTreeMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
-use std::time::SystemTime;
+use std::time::Instant;
 use streams::{ExecEvent, KeeperStreams};
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -179,21 +179,13 @@ impl CoordinatorAppService {
     }
 
     /// This Machine's IPv4 LAN address, once its Keeper has reported it.
-    pub async fn own_lan_ipv4(&self) -> Option<String> {
-        self.observed
-            .lock()
-            .await
-            .lan_ipv4_of(&self.own_machine)
-            .map(|a| a.to_string())
+    pub async fn own_lan_ipv4(&self) -> Option<Ipv4Addr> {
+        self.observed.lock().await.lan_ipv4_of(&self.own_machine)
     }
 
     /// This Machine's IPv6 LAN address, once its Keeper has reported it.
-    pub async fn own_lan_ipv6(&self) -> Option<String> {
-        self.observed
-            .lock()
-            .await
-            .lan_ipv6_of(&self.own_machine)
-            .map(|a| a.to_string())
+    pub async fn own_lan_ipv6(&self) -> Option<Ipv6Addr> {
+        self.observed.lock().await.lan_ipv6_of(&self.own_machine)
     }
 
     pub async fn list_access_keys(&self) -> Vec<AccessKeyView> {
@@ -230,10 +222,10 @@ impl CoordinatorAppService {
         operation: impl FnOnce(&mut DesiredState) -> Result<T, Refusal>,
     ) -> Result<T, AppError> {
         let mut desired = self.desired.lock().await;
-        let live = self.observed.lock().await.live_machines(SystemTime::now());
+        let live = self.observed.lock().await.live_machines(Instant::now());
         let mut working = desired.clone();
         let result = operation(&mut working)?;
-        coordinator::place_unassigned_services(&mut working, &live, &self.reserved_port);
+        working.place_unassigned_services(&live, &self.reserved_port);
         self.save(&working).await?;
         *desired = working;
         Ok(result)
@@ -246,8 +238,8 @@ impl CoordinatorAppService {
         &self,
         name: String,
         labels: BTreeMap<String, String>,
-        lan_ipv4: Option<String>,
-        lan_ipv6: Option<String>,
+        lan_ipv4: Option<Ipv4Addr>,
+        lan_ipv6: Option<Ipv6Addr>,
     ) -> Result<(), AppError> {
         self.change(|desired| desired.join_machine(name.clone(), labels))
             .await?;
@@ -269,8 +261,8 @@ impl CoordinatorAppService {
         name: String,
         labels: BTreeMap<String, String>,
         instances: Vec<InstanceReport>,
-        lan_ipv4: Option<String>,
-        lan_ipv6: Option<String>,
+        lan_ipv4: Option<Ipv4Addr>,
+        lan_ipv6: Option<Ipv6Addr>,
         deleted_volumes: Vec<String>,
     ) -> Result<Option<HeartbeatReply>> {
         let mut desired = self.desired.lock().await;
@@ -278,15 +270,12 @@ impl CoordinatorAppService {
         if !working.merge_detected_labels(&name, labels) {
             return Ok(None);
         }
-        let now = SystemTime::now();
+        let now = Instant::now();
         let mut observed = self.observed.lock().await;
         observed.record_heartbeat(name.clone(), instances, lan_ipv4, lan_ipv6, now);
         let deleted = working.confirm_volume_deletions(&name, &deleted_volumes);
-        let placed = coordinator::place_unassigned_services(
-            &mut working,
-            &observed.live_machines(now),
-            &self.reserved_port,
-        );
+        let placed =
+            working.place_unassigned_services(&observed.live_machines(now), &self.reserved_port);
         if deleted || placed {
             self.save(&working).await?;
         }
@@ -339,7 +328,7 @@ impl CoordinatorAppService {
             .services
             .get(name)
             .ok_or_else(|| Refusal::not_found("service", name))?;
-        service.machine.clone().ok_or_else(|| {
+        service.machine().map(str::to_string).ok_or_else(|| {
             Refusal::Conflict(format!("service '{name}' is not assigned to a Machine"))
         })
     }
@@ -555,7 +544,7 @@ impl CoordinatorAppService {
     pub async fn list_machines(&self) -> Vec<MachineView> {
         let desired = self.desired.lock().await;
         let observed = self.observed.lock().await;
-        let now = SystemTime::now();
+        let now = Instant::now();
         desired
             .machines
             .keys()
@@ -587,26 +576,21 @@ impl CoordinatorAppService {
         desired: &DesiredState,
         observed: &ObservedState,
     ) -> ServiceView {
-        let spec = &desired.services[name].spec;
-        let state = match coordinator::service_status(
-            desired,
-            observed,
-            &self.reserved_port,
-            name,
-            SystemTime::now(),
-        ) {
-            Some(ServiceStatus::Waiting { reason }) => ServiceStateView::Waiting { reason },
-            Some(ServiceStatus::Unknown) => ServiceStateView::Unknown,
-            Some(ServiceStatus::Starting) => ServiceStateView::Starting,
-            Some(ServiceStatus::Pulling) => ServiceStateView::Pulling,
-            Some(ServiceStatus::Running) => ServiceStateView::Running,
-            Some(ServiceStatus::Restarting { .. }) => ServiceStateView::Restarting {
-                last_exit_reason: coordinator::last_exit_reason(desired, observed, name),
+        let service = &desired.services[name];
+        let spec = service.spec();
+        let last_exit_reason = service.last_exit_reason(observed);
+        let state = match service.status(desired, observed, &self.reserved_port, Instant::now()) {
+            ServiceStatus::Waiting { reason } => ServiceStateView::Waiting { reason },
+            ServiceStatus::Unknown => ServiceStateView::Unknown,
+            ServiceStatus::Starting => ServiceStateView::Starting,
+            ServiceStatus::Pulling => ServiceStateView::Pulling,
+            ServiceStatus::Running => ServiceStateView::Running,
+            ServiceStatus::Restarting => ServiceStateView::Restarting {
+                last_exit_reason: last_exit_reason.clone(),
             },
-            None => ServiceStateView::Starting, // unreachable: name comes from the state
         };
         // The count outlives the exit: it stays visible while the Instance runs.
-        let restarts = coordinator::restart_count(desired, observed, name).unwrap_or(0);
+        let restarts = service.restart_count(observed).unwrap_or(0);
         ServiceView {
             name: spec.name.clone(),
             image: spec.image.clone(),
@@ -619,10 +603,10 @@ impl CoordinatorAppService {
             mounts: spec.mounts.clone(),
             files: spec.files.clone(),
             cap_add: spec.cap_add.clone(),
-            machine: desired.services[name].machine.clone(),
+            machine: service.machine().map(str::to_string),
             state,
             restarts,
-            last_exit_reason: coordinator::last_exit_reason(desired, observed, name),
+            last_exit_reason,
         }
     }
 }

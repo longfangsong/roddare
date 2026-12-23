@@ -1,26 +1,17 @@
 //! The Desired state: what the cluster is asked to maintain, the rules over it
 //! that concern declarations alone (service validation, label changes, subnet
 //! indices). It serialises to the Coordinator's state file. Questions that need
-//! the observed state too live in [`super`].
+//! the observed state too live in [`super::service`] and
+//! [`super::addressing`].
 
-use super::placement::{machine_satisfies, missing_secret, pin_of};
-use super::validation::{
-    validate_access_key_name, validate_machine_name, validate_secret_name, validate_spec,
-    validate_volume_name,
+use super::validation::{validate_dotted_name, validate_env_value, validate_name};
+use super::{
+    AccessKeyHash, AccessKeyRecord, MachineRecord, Refusal, ReservedPort, Secret, Service, Volume,
 };
-use super::{AccessKeyHash, AccessKeyRecord, MachineRecord, Refusal, Secret, Service, Volume};
-use crate::domain::{EnvValue, MachinePort, PortProtocol, ServiceSpec};
+use crate::domain::{EnvValue, ServiceSpec};
 use roddare_sdk::{Declaration, DeclarationDiff, VolumeRequest, VolumeState};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-
-/// A port of one Machine that no Service may claim as a Machine port.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReservedPort {
-    pub machine: String,
-    pub port: u16,
-    pub protocol: PortProtocol,
-}
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DesiredState {
@@ -41,22 +32,10 @@ pub struct DesiredState {
 }
 
 impl DesiredState {
-    /// Take its Machine from every Service that was placed on a port that is
-    /// reserved now, so that it is placed again somewhere else.
-    pub fn withdraw_from_reserved_port(&mut self, reserved: &ReservedPort) {
-        for svc in self.services.values_mut() {
-            if svc.machine.as_ref() == Some(&reserved.machine)
-                && claims_reserved(&svc.spec, reserved).is_some()
-            {
-                svc.machine = None;
-            }
-        }
-    }
-
     /// Create a named Access key. Only the hash of `secret` is kept.
     /// Names must be unique.
     pub fn create_access_key(&mut self, name: String, secret: &str) -> Result<(), Refusal> {
-        validate_access_key_name(&name).map_err(Refusal::Invalid)?;
+        validate_dotted_name("Access key", &name)?;
         if self.access_keys.contains_key(&name) {
             return Err(Refusal::Conflict(format!(
                 "Access key '{name}' already exists"
@@ -123,7 +102,7 @@ impl DesiredState {
         if self.machines.contains_key(name) {
             return Ok(());
         }
-        validate_machine_name(name).map_err(Refusal::Invalid)
+        validate_dotted_name("Machine", name)
     }
 
     /// Declare a Service. A duplicate name is rejected (story 19). The new
@@ -134,149 +113,49 @@ impl DesiredState {
         spec: ServiceSpec,
         reserved: &ReservedPort,
     ) -> Result<(), Refusal> {
-        validate_spec(&spec, &self.volumes).map_err(Refusal::Invalid)?;
+        let service = Service::declare(spec)?;
+        self.check_mounted_volumes(&service)?;
         // Services find each other by DNS name, which has no case: two names
         // that differ only in case would be one name.
         if let Some(existing) = self
             .services
             .keys()
-            .find(|name| name.eq_ignore_ascii_case(&spec.name))
+            .find(|name| name.eq_ignore_ascii_case(service.name()))
         {
-            return Err(Refusal::Conflict(if *existing == spec.name {
+            return Err(Refusal::Conflict(if existing == service.name() {
                 format!("service '{existing}' already exists")
             } else {
                 format!(
                     "service '{}' differs from service '{existing}' only in case",
-                    spec.name
+                    service.name()
                 )
             }));
         }
-        self.check_mounted_volumes(&spec)?;
-        self.check_pinned_ports(&spec, reserved)?;
-        let name = spec.name.clone();
-        self.services.insert(
-            name,
-            Service {
-                spec,
-                machine: None,
-            },
-        );
+        self.check_pinned_ports(&service, reserved)?;
+        self.services.insert(service.name().to_string(), service);
         Ok(())
     }
 
-    /// Replace the declaration of the Service `spec` names. If its Machine can
-    /// no longer take it, the assignment is cleared so the Service is placed
-    /// again (story 20).
+    /// Replace the Service `spec` names. It stays on its Machine if that can still
+    /// take it, and is placed again otherwise (story 20).
     pub fn update_service(
         &mut self,
         spec: ServiceSpec,
         reserved: &ReservedPort,
     ) -> Result<(), Refusal> {
-        validate_spec(&spec, &self.volumes).map_err(Refusal::Invalid)?;
-        let Some(current) = self.services.get(&spec.name) else {
-            return Err(Refusal::not_found("service", &spec.name));
+        let mut service = Service::declare(spec)?;
+        self.check_mounted_volumes(&service)?;
+        let Some(current) = self.services.get(service.name()) else {
+            return Err(Refusal::not_found("service", service.name()));
         };
-        self.check_mounted_volumes(&spec)?;
-        self.check_pinned_ports(&spec, reserved)?;
-        let still_fits = current
-            .machine
-            .as_deref()
-            .is_some_and(|machine| self.can_host(machine, &spec, reserved));
-        let svc = self
-            .services
-            .get_mut(&spec.name)
-            .expect("looked up just above");
-        if !still_fits {
-            svc.machine = None;
-        }
-        svc.spec = spec;
-        Ok(())
-    }
-
-    /// Refuse a declaration pinned to a Machine where one of its Machine ports is
-    /// spoken for. That is knowable at submission, so it is refused rather than
-    /// left to wait. A Service pinned there claims its ports even while it has
-    /// no Machine: the two can never run together.
-    fn check_pinned_ports(
-        &self,
-        spec: &ServiceSpec,
-        reserved: &ReservedPort,
-    ) -> Result<(), Refusal> {
-        let Some(machine) = pin_of(spec, &self.volumes) else {
-            return Ok(());
-        };
-        let conflict = self.port_conflict_with(machine, spec, reserved, |other| {
-            other.machine.as_deref() == Some(machine)
-                || pin_of(&other.spec, &self.volumes) == Some(machine)
-        });
-        match conflict {
-            Some(conflict) => Err(Refusal::Conflict(conflict)),
-            None => Ok(()),
-        }
-    }
-
-    /// Whether `machine` can take the Service `spec` declares: every Secret it
-    /// references exists, the Machine meets its requirements, and its Machine
-    /// ports are free there. Whether the Machine is live is not asked: a Service
-    /// stays on a stale one. [`super::placement::waiting_reason`] explains a no.
-    pub(super) fn can_host(
-        &self,
-        machine: &str,
-        spec: &ServiceSpec,
-        reserved: &ReservedPort,
-    ) -> bool {
-        missing_secret(spec, &self.secrets).is_none()
-            && self
-                .machines
-                .get(machine)
-                .is_some_and(|m| machine_satisfies(m, spec, &self.volumes))
-            && self.port_conflict(machine, spec, reserved).is_none()
-    }
-
-    /// What keeps `spec`'s Machine ports off `machine` right now, if anything.
-    ///
-    /// A Machine port is claimed by its port number and protocol, per Machine:
-    /// the same number may be published on two different Machines, and TCP and
-    /// UDP on one number do not collide (PRD 0002).
-    pub(super) fn port_conflict(
-        &self,
-        machine: &str,
-        spec: &ServiceSpec,
-        reserved: &ReservedPort,
-    ) -> Option<String> {
-        self.port_conflict_with(machine, spec, reserved, |other| {
-            other.machine.as_deref() == Some(machine)
-        })
-    }
-
-    fn port_conflict_with(
-        &self,
-        machine: &str,
-        spec: &ServiceSpec,
-        reserved: &ReservedPort,
-        claims: impl Fn(&Service) -> bool,
-    ) -> Option<String> {
-        if reserved.machine == machine
-            && let Some(port) = claims_reserved(spec, reserved)
+        self.check_pinned_ports(&service, reserved)?;
+        if let Some(machine) = current.machine()
+            && self.can_host(machine, &service, reserved)
         {
-            return Some(format!(
-                "Machine port {port} on {machine} is reserved for roddare itself"
-            ));
+            service.assign(machine.to_string());
         }
-        spec.ports.iter().find_map(|port| {
-            let (holder, _) = self.services.iter().find(|(name, other)| {
-                **name != spec.name
-                    && claims(other)
-                    && other
-                        .spec
-                        .ports
-                        .iter()
-                        .any(|p| p.port == port.port && p.protocol == port.protocol)
-            })?;
-            Some(format!(
-                "Machine port {port} on {machine} is already a Machine port of '{holder}'"
-            ))
-        })
+        self.services.insert(service.name().to_string(), service);
+        Ok(())
     }
 
     /// Remove a Service. Its Instance is removed by its Keeper at the next
@@ -296,7 +175,7 @@ impl DesiredState {
     /// The name of a Volume being deleted is still taken: reusing it early would
     /// leave it to chance whether the new Volume starts with the old data.
     pub fn create_volume(&mut self, name: String, machine: String) -> Result<(), Refusal> {
-        validate_volume_name(&name).map_err(Refusal::Invalid)?;
+        validate_name("volume", &name)?;
         self.check_machine_name(&machine)?;
         if let Some(volume) = self.volumes.get(&name) {
             check_not_deleting(volume)?;
@@ -344,20 +223,43 @@ impl DesiredState {
         self.volumes.len() != before
     }
 
-    /// Refuse a declaration that mounts a Volume being deleted.
-    fn check_mounted_volumes(&self, spec: &ServiceSpec) -> Result<(), Refusal> {
-        spec.mounts
-            .iter()
-            .filter_map(|mount| self.volumes.get(&mount.volume))
-            .try_for_each(check_not_deleting)
+    /// Refuse a declaration whose Volumes no Instance could have: one that does not
+    /// exist or is being deleted, or ones on another Machine than the rest of the
+    /// declaration asks for. Data never moves, so waiting would not help.
+    fn check_mounted_volumes(&self, service: &Service) -> Result<(), Refusal> {
+        let spec = service.spec();
+        let mut first: Option<&Volume> = None;
+        for mount in &spec.mounts {
+            let Some(volume) = self.volumes.get(&mount.volume) else {
+                return Err(Refusal::Invalid(format!(
+                    "no Volume named '{}'",
+                    mount.volume
+                )));
+            };
+            check_not_deleting(volume)?;
+            let first = first.get_or_insert(volume);
+            if first.machine != volume.machine {
+                return Err(Refusal::Invalid(format!(
+                    "Volumes '{}' and '{}' are on different Machines ({} and {})",
+                    first.name, volume.name, first.machine, volume.machine
+                )));
+            }
+        }
+        match (&spec.on, first) {
+            (Some(on), Some(volume)) if *on != volume.machine => Err(Refusal::Invalid(format!(
+                "declared on {on}, but Volume '{}' is on {}",
+                volume.name, volume.machine
+            ))),
+            _ => Ok(()),
+        }
     }
 
     /// The Services that mount one Volume (story 44: `volume ls` shows them).
     pub fn volume_users(&self, name: &str) -> Vec<String> {
         self.services
             .values()
-            .filter(|s| s.spec.mounts.iter().any(|m| m.volume == name))
-            .map(|s| s.spec.name.clone())
+            .filter(|s| s.mounts(name))
+            .map(|s| s.name().to_string())
             .collect()
     }
 
@@ -376,7 +278,8 @@ impl DesiredState {
     /// Create a Secret. Duplicate names are rejected. The value is kept here
     /// but never returned by an API view.
     pub fn create_secret(&mut self, name: String, value: String) -> Result<(), Refusal> {
-        validate_secret_name(&name).map_err(Refusal::Invalid)?;
+        validate_name("secret", &name)?;
+        validate_env_value(&format!("secret '{name}'"), &value)?;
         if self.secrets.contains_key(&name) {
             return Err(Refusal::Conflict(format!("secret '{name}' already exists")));
         }
@@ -386,6 +289,7 @@ impl DesiredState {
 
     /// Replace a Secret's value.
     pub fn update_secret(&mut self, name: &str, value: String) -> Result<(), Refusal> {
+        validate_env_value(&format!("secret '{name}'"), &value)?;
         let Some(secret) = self.secrets.get_mut(name) else {
             return Err(Refusal::not_found("secret", name));
         };
@@ -399,9 +303,9 @@ impl DesiredState {
         if self.secrets.remove(name).is_none() {
             return Err(Refusal::not_found("secret", name));
         }
-        for svc in self.services.values_mut() {
-            if spec_references_secret(&svc.spec, name) {
-                svc.machine = None;
+        for service in self.services.values_mut() {
+            if service.references_secret(name) {
+                service.withdraw();
             }
         }
         Ok(())
@@ -411,8 +315,8 @@ impl DesiredState {
     pub fn secret_users(&self, name: &str) -> Vec<String> {
         self.services
             .values()
-            .filter(|s| spec_references_secret(&s.spec, name))
-            .map(|s| s.spec.name.clone())
+            .filter(|s| s.references_secret(name))
+            .map(|s| s.name().to_string())
             .collect()
     }
 
@@ -466,7 +370,7 @@ impl DesiredState {
     /// Desired state itself keeps the reference, never the value in views.
     pub fn services_assigned_to(&self, machine: &str) -> Vec<ServiceSpec> {
         self.assigned_to(machine)
-            .filter_map(|s| self.resolve_spec(&s.spec))
+            .filter_map(|s| self.resolve_spec(s.spec()))
             .collect()
     }
 
@@ -486,17 +390,15 @@ impl DesiredState {
     /// The names of the Services assigned to one Machine.
     pub fn service_names_assigned_to(&self, machine: &str) -> Vec<String> {
         self.assigned_to(machine)
-            .map(|s| s.spec.name.clone())
+            .map(|s| s.name().to_string())
             .collect()
     }
 
-    /// Services assigned to one Machine, in name order. Assignment is
-    /// `Service.machine`, not the operator's `--on` constraint: a constraint
-    /// narrows placement, this is where placement landed.
+    /// Services assigned to one Machine, in name order.
     fn assigned_to<'a>(&'a self, machine: &'a str) -> impl Iterator<Item = &'a Service> + 'a {
         self.services
             .values()
-            .filter(move |s| s.machine.as_deref() == Some(machine))
+            .filter(move |s| s.is_assigned_to(machine))
     }
 
     /// Submit a declaration file (PRD 0007, ADR 0011): create what is new and
@@ -534,7 +436,7 @@ impl DesiredState {
         }
         for service in &services {
             match working.services.get(&service.name) {
-                Some(current) if current.spec == *service => {}
+                Some(current) if current.spec() == service => {}
                 Some(_) => {
                     working.update_service(service.clone(), reserved)?;
                     change.insert(Declaration::Service(service.clone()).label());
@@ -579,7 +481,7 @@ impl DesiredState {
         let mut declarations: Vec<Declaration> = self
             .services
             .values()
-            .map(|service| Declaration::Service(service.spec.clone()))
+            .map(|service| Declaration::Service(service.spec().clone()))
             .collect();
         let volumes = self
             .volumes
@@ -637,21 +539,6 @@ fn check_not_deleting(volume: &Volume) -> Result<(), Refusal> {
             volume.name, volume.machine
         ))),
     }
-}
-
-/// Whether a Service declaration references a Secret by name.
-fn spec_references_secret(spec: &ServiceSpec, name: &str) -> bool {
-    spec.env
-        .values()
-        .any(|value| matches!(value, EnvValue::Secret(reference) if reference.secret == name))
-}
-
-/// The Machine port of `spec` that is the reserved one, if any. On which Machine
-/// is for the caller to compare.
-fn claims_reserved<'a>(spec: &'a ServiceSpec, reserved: &ReservedPort) -> Option<&'a MachinePort> {
-    spec.ports
-        .iter()
-        .find(|p| p.port == reserved.port && p.protocol == reserved.protocol)
 }
 
 /// The lowest subnet index (1–254) no Machine holds yet, or `None` when the

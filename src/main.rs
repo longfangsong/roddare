@@ -663,10 +663,7 @@ async fn cmd_init(
             let mut bound_v4 = false;
             let mut bound_v6 = false;
             loop {
-                if !bound_v4
-                    && let Some(ipv4) = coord.own_lan_ipv4().await
-                    && let Ok(ipv4) = ipv4.parse::<std::net::Ipv4Addr>()
-                {
+                if !bound_v4 && let Some(ipv4) = coord.own_lan_ipv4().await {
                     let addr = SocketAddr::new(std::net::IpAddr::V4(ipv4), port);
                     if let Ok(listener) = tokio::net::TcpListener::bind(addr).await {
                         eprintln!("roddare: external LAN listener on http://{addr}");
@@ -674,10 +671,7 @@ async fn cmd_init(
                         bound_v4 = true;
                     }
                 }
-                if !bound_v6
-                    && let Some(ipv6) = coord.own_lan_ipv6().await
-                    && let Ok(ipv6) = ipv6.parse::<std::net::Ipv6Addr>()
-                {
+                if !bound_v6 && let Some(ipv6) = coord.own_lan_ipv6().await {
                     let addr = SocketAddr::new(std::net::IpAddr::V6(ipv6), port);
                     if let Ok(listener) = tokio::net::TcpListener::bind(addr).await {
                         eprintln!("roddare: external LAN listener on http://{addr}");

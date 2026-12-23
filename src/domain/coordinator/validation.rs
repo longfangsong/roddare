@@ -1,76 +1,10 @@
 //! What a declaration must look like before the cluster takes it: names that fit
-//! where they are used, and Service declarations it can honour.
+//! where they are used, and Service declarations an Instance can be made from.
+//! Whether what it refers to exists is asked by the Desired state.
 
-use super::Volume;
-use crate::domain::{EnvValue, ServiceSpec};
+use super::Refusal;
+use crate::domain::{DeclaredFile, EnvValue, MachinePort, Mount, ServiceSpec};
 use std::collections::BTreeMap;
-
-/// The shape a name takes when it is also a container id, a directory name or
-/// a URL path segment: `[a-zA-Z0-9][a-zA-Z0-9_-]*`. Service names and Volume
-/// names both follow it.
-fn valid_name(name: &str) -> bool {
-    !name.is_empty()
-        && name
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphanumeric())
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-}
-
-/// Reject a Volume name the cluster cannot use: it is a directory name under
-/// the Machine's volume store.
-pub fn validate_volume_name(name: &str) -> Result<(), String> {
-    if valid_name(name) {
-        return Ok(());
-    }
-    Err(format!(
-        "invalid volume name {name:?}: must match [a-zA-Z0-9][a-zA-Z0-9_-]*"
-    ))
-}
-
-/// Reject a Secret name the cluster cannot use: it appears in Service
-/// declarations and URL paths.
-pub fn validate_secret_name(name: &str) -> Result<(), String> {
-    if valid_name(name) {
-        return Ok(());
-    }
-    Err(format!(
-        "invalid secret name {name:?}: must match [a-zA-Z0-9][a-zA-Z0-9_-]*"
-    ))
-}
-
-/// The shape of a name that is only ever a URL path segment: that of
-/// [`valid_name`], plus `.` after the first character, as in a host name.
-fn valid_dotted_name(name: &str) -> bool {
-    name.starts_with(|c: char| c.is_ascii_alphanumeric())
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-}
-
-/// Reject a Machine name the cluster cannot use: its Keeper's heartbeats go to a
-/// URL path that contains it.
-pub fn validate_machine_name(name: &str) -> Result<(), String> {
-    if valid_dotted_name(name) {
-        return Ok(());
-    }
-    Err(format!(
-        "invalid Machine name {name:?}: must match [a-zA-Z0-9][a-zA-Z0-9_.-]*"
-    ))
-}
-
-/// Reject an Access key name the cluster cannot use: the key is revoked through a
-/// URL path that contains it.
-pub fn validate_access_key_name(name: &str) -> Result<(), String> {
-    if valid_dotted_name(name) {
-        return Ok(());
-    }
-    Err(format!(
-        "invalid Access key name {name:?}: must match [a-zA-Z0-9][a-zA-Z0-9_.-]*"
-    ))
-}
 
 /// The paths roddare mounts itself, so a Volume or a Declared File must not be
 /// mounted over them.
@@ -80,156 +14,219 @@ const RESERVED_PATHS: &[&str] = &["/proc", "/dev", "/sys", "/etc/resolv.conf", "
 /// state and in every heartbeat, so it stays small (PRD 0006).
 pub const MAX_DECLARED_FILE_BYTES: usize = 65536;
 
-/// Whether two paths inside an Instance overlap: the same path, or one the
-/// parent of the other. `/config` and `/config/app.yaml` overlap; `/config`
-/// and `/configs` do not.
-fn paths_overlap(a: &str, b: &str) -> bool {
-    let within = |parent: &str, child: &str| {
-        child == parent
-            || child
-                .strip_prefix(parent)
-                .is_some_and(|rest| rest.starts_with('/'))
-    };
-    within(a, b) || within(b, a)
+/// The longest Service name: the Instance's host name is `roddare-<name>`, and Linux
+/// allows 64 bytes.
+const MAX_SERVICE_NAME_BYTES: usize = 56;
+
+fn invalid<T>(message: String) -> Result<T, Refusal> {
+    Err(Refusal::Invalid(message))
 }
 
-/// Reject declarations the cluster cannot honour. The name doubles as part of
-/// a container name (`roddare-<name>`), so it follows Docker's rules and then
-/// some: `[a-zA-Z0-9][a-zA-Z0-9_-]*`.
-pub fn validate_spec(spec: &ServiceSpec, volumes: &BTreeMap<String, Volume>) -> Result<(), String> {
-    if !valid_name(&spec.name) {
-        return Err(format!(
-            "invalid service name {:?}: must match [a-zA-Z0-9][a-zA-Z0-9_-]*",
-            spec.name
-        ));
+/// Refuse the name of a Service, Volume or Secret (`kind`) that could not also be
+/// a container id, a directory name or a URL path segment.
+pub fn validate_name(kind: &str, name: &str) -> Result<(), Refusal> {
+    if has_name_shape(name, "_-") {
+        return Ok(());
     }
-    if spec
-        .name
-        .eq_ignore_ascii_case(roddare_sdk::COORDINATOR_NAME)
-    {
-        return Err(format!(
-            "service name {:?} is reserved for the Coordinator",
-            spec.name
-        ));
+    invalid(format!(
+        "invalid {kind} name {name:?}: must match [a-zA-Z0-9][a-zA-Z0-9_-]*"
+    ))
+}
+
+/// Refuse the name of a Machine or Access key (`kind`) that could not be a URL path
+/// segment. That is all it is used as, so it may contain `.`, as a host name does.
+pub fn validate_dotted_name(kind: &str, name: &str) -> Result<(), Refusal> {
+    if has_name_shape(name, "_-.") {
+        return Ok(());
     }
+    invalid(format!(
+        "invalid {kind} name {name:?}: must match [a-zA-Z0-9][a-zA-Z0-9_.-]*"
+    ))
+}
+
+/// A letter or digit, then letters, digits and `punctuation`.
+fn has_name_shape(name: &str, punctuation: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || punctuation.contains(c))
+}
+
+/// Refuse a declaration no Instance can be made from, whatever the cluster holds.
+pub fn validate_spec(spec: &ServiceSpec) -> Result<(), Refusal> {
+    validate_service_name(&spec.name)?;
     if spec.image.trim().is_empty() {
-        return Err("image must not be empty".to_string());
+        return invalid("image must not be empty".to_string());
     }
-    for capability in &spec.cap_add {
+    validate_capabilities(&spec.cap_add)?;
+    validate_env(&spec.env)?;
+    validate_ports(&spec.ports)?;
+    validate_mounts(&spec.mounts)?;
+    validate_files(&spec.files, &spec.mounts)
+}
+
+fn validate_service_name(name: &str) -> Result<(), Refusal> {
+    validate_name("service", name)?;
+    if name.len() > MAX_SERVICE_NAME_BYTES {
+        return invalid(format!(
+            "service name {name:?} is too long: the limit is {MAX_SERVICE_NAME_BYTES} characters"
+        ));
+    }
+    if name.eq_ignore_ascii_case(roddare_sdk::COORDINATOR_NAME) {
+        return invalid(format!(
+            "service name {name:?} is reserved for the Coordinator"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_capabilities(capabilities: &[String]) -> Result<(), Refusal> {
+    for capability in capabilities {
         if roddare_sdk::canonical_capability(capability).is_none() {
-            return Err(format!(
+            return invalid(format!(
                 "invalid capability {capability:?}: expected a name like SYS_ADMIN or CAP_SYS_ADMIN"
             ));
         }
     }
-    for (key, value) in &spec.env {
-        if let EnvValue::Secret(reference) = value {
-            validate_secret_name(&reference.secret)
-                .map_err(|e| format!("environment variable {key:?} references a {e}"))?;
+    Ok(())
+}
+
+fn validate_env(env: &BTreeMap<String, EnvValue>) -> Result<(), Refusal> {
+    for (key, value) in env {
+        if key.is_empty() || key.contains(['=', '\0']) {
+            return invalid(format!(
+                "invalid environment variable name {key:?}: it must not be empty or contain = or a NUL byte"
+            ));
+        }
+        match value {
+            EnvValue::Secret(reference) => {
+                validate_name("secret", &reference.secret).map_err(|e| {
+                    Refusal::Invalid(format!("environment variable {key:?} references an {e}"))
+                })?
+            }
+            EnvValue::Literal(value) => {
+                validate_env_value(&format!("environment variable {key:?}"), value)?
+            }
         }
     }
-    for (i, port) in spec.ports.iter().enumerate() {
+    Ok(())
+}
+
+/// Refuse a value no environment variable can hold. `what` it belongs to is named,
+/// not the value: it may be a Secret's.
+pub fn validate_env_value(what: &str, value: &str) -> Result<(), Refusal> {
+    if value.contains('\0') {
+        return invalid(format!("the value of {what} must not contain a NUL byte"));
+    }
+    Ok(())
+}
+
+fn validate_ports(ports: &[MachinePort]) -> Result<(), Refusal> {
+    for (i, port) in ports.iter().enumerate() {
         if port.port == 0 {
-            return Err("a Machine port must be between 1 and 65535".to_string());
+            return invalid("a Machine port must be between 1 and 65535".to_string());
         }
         // Two declarations of one port and protocol in the same Service would
         // be one Machine port claimed twice; the operator wrote it twice.
-        if spec.ports[..i]
+        if ports[..i]
             .iter()
             .any(|p| p.port == port.port && p.protocol == port.protocol)
         {
-            return Err(format!("Machine port {port} is declared twice"));
+            return invalid(format!("Machine port {port} is declared twice"));
         }
     }
-    let mut pinned: Option<&str> = None;
-    for (i, mount) in spec.mounts.iter().enumerate() {
-        let path = mount.path.as_str();
-        if !path.starts_with('/') || path == "/" {
-            return Err(format!(
-                "mount path {path:?} of Volume '{}' must be an absolute path other than /",
-                mount.volume
+    Ok(())
+}
+
+fn validate_mounts(mounts: &[Mount]) -> Result<(), Refusal> {
+    for (i, mount) in mounts.iter().enumerate() {
+        let path = mounted_at(mount);
+        validate_path(&format!("mount path of Volume '{}'", mount.volume), path)?;
+        if let Some(reserved) = RESERVED_PATHS.iter().find(|r| paths_overlap(r, path)) {
+            return invalid(format!(
+                "mount path {path:?} overlaps {reserved}, which roddare mounts itself"
             ));
         }
-        let reserved = RESERVED_PATHS.iter().any(|r| {
-            path == *r
-                || path
-                    .strip_prefix(r)
-                    .is_some_and(|rest| rest.starts_with('/'))
-        });
-        if reserved {
-            return Err(format!("mount path {path:?} is mounted by roddare itself"));
+        // Mounts are made in the order they are declared, so a Volume inside an
+        // earlier one is fine and the other way round is not.
+        if let Some(hidden) = mounts[..i].iter().find(|m| is_within(path, mounted_at(m))) {
+            return invalid(format!(
+                "mount path {path:?} of Volume '{}' would hide Volume '{}' at {:?}, declared before it",
+                mount.volume, hidden.volume, hidden.path
+            ));
         }
-        if spec.mounts[..i].iter().any(|m| m.volume == mount.volume) {
-            return Err(format!("Volume '{}' is mounted twice", mount.volume));
-        }
-        let Some(volume) = volumes.get(&mount.volume) else {
-            return Err(format!("no Volume named '{}'", mount.volume));
-        };
-        match pinned {
-            None => pinned = Some(volume.machine.as_str()),
-            // Data never moves, so one Instance cannot reach two Machines' data.
-            Some(first) if first != volume.machine => {
-                return Err(format!(
-                    "Volumes '{}' and '{}' are on different Machines ({} and {})",
-                    spec.mounts[0].volume, mount.volume, first, volume.machine
-                ));
-            }
-            Some(_) => {}
+        if mounts[..i].iter().any(|m| m.volume == mount.volume) {
+            return invalid(format!("Volume '{}' is mounted twice", mount.volume));
         }
     }
-    if let (Some(on), Some(pinned)) = (&spec.on, pinned)
-        && on != pinned
-    {
-        return Err(format!(
-            "declared on {on}, but Volume '{}' is on {pinned}",
-            spec.mounts[0].volume
-        ));
-    }
-    // Declared Files (PRD 0006): read-only files written into the Instance at
-    // submission. They never pin the Service, but they must not collide with
-    // each other, with a Volume, or with what roddare mounts itself.
-    for (i, file) in spec.files.iter().enumerate() {
+    Ok(())
+}
+
+/// Declared Files (PRD 0006) are read-only files written into the Instance. They
+/// must not collide with each other, with a Volume, or with what roddare mounts
+/// itself.
+fn validate_files(files: &[DeclaredFile], mounts: &[Mount]) -> Result<(), Refusal> {
+    for (i, file) in files.iter().enumerate() {
         let path = file.path.as_str();
-        if !path.starts_with('/') || path == "/" || path.ends_with('/') {
-            return Err(format!(
-                "Declared File path {path:?} must be an absolute path other than /, not ending in /"
-            ));
-        }
-        if path
-            .split('/')
-            .any(|segment| segment == "." || segment == "..")
-        {
-            return Err(format!(
-                "Declared File path {path:?} must not contain . or .. segments"
-            ));
-        }
+        validate_path("Declared File path", path)?;
         if RESERVED_PATHS.iter().any(|r| paths_overlap(r, path)) {
-            return Err(format!(
+            return invalid(format!(
                 "Declared File path {path:?} is mounted by roddare itself"
             ));
         }
-        if spec.files[..i]
+        if files[..i]
             .iter()
             .any(|other| paths_overlap(&other.path, path))
         {
-            return Err(format!(
+            return invalid(format!(
                 "Declared File path {path:?} overlaps another Declared File"
             ));
         }
-        for mount in &spec.mounts {
-            if paths_overlap(&mount.path, path) {
-                return Err(format!(
-                    "Declared File path {path:?} overlaps Volume '{}' mounted at {:?}",
-                    mount.volume, mount.path
-                ));
-            }
+        if let Some(mount) = mounts.iter().find(|m| paths_overlap(mounted_at(m), path)) {
+            return invalid(format!(
+                "Declared File path {path:?} overlaps Volume '{}' mounted at {:?}",
+                mount.volume, mount.path
+            ));
         }
         if file.content.len() > MAX_DECLARED_FILE_BYTES {
-            return Err(format!(
+            return invalid(format!(
                 "Declared File {path:?} is too large ({} bytes; the limit is {MAX_DECLARED_FILE_BYTES})",
                 file.content.len()
             ));
         }
     }
     Ok(())
+}
+
+/// Where a Volume is mounted. A directory may be written with a `/` at the end.
+fn mounted_at(mount: &Mount) -> &str {
+    mount.path.strip_suffix('/').unwrap_or(&mount.path)
+}
+
+/// Refuse a path that is not written out plainly. The rules about which paths
+/// collide compare them as text, so one path must have one spelling.
+fn validate_path(what: &str, path: &str) -> Result<(), Refusal> {
+    let plain = |segment: &str| !matches!(segment, "" | "." | "..") && !segment.contains('\0');
+    if path
+        .strip_prefix('/')
+        .is_some_and(|rest| rest.split('/').all(plain))
+    {
+        return Ok(());
+    }
+    invalid(format!(
+        "{what} {path:?} must be an absolute path other than /, without empty, . or .. segments"
+    ))
+}
+
+/// Whether `child` is `parent` or lies under it: `/config/app.yaml` is within
+/// `/config`; `/configs` is not.
+fn is_within(parent: &str, child: &str) -> bool {
+    child
+        .strip_prefix(parent)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// Whether mounting at one of these paths would hide or replace the other.
+fn paths_overlap(a: &str, b: &str) -> bool {
+    is_within(a, b) || is_within(b, a)
 }

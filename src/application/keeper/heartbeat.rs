@@ -8,6 +8,7 @@ use crate::infra::private_file::write_private;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 
 pub(super) async fn heartbeat_once(
@@ -15,8 +16,8 @@ pub(super) async fn heartbeat_once(
     cfg: &Config,
     detected: &BTreeMap<String, String>,
     shared: &SharedKeeperState,
-    lan_ipv4: Option<&str>,
-    lan_ipv6: Option<&str>,
+    lan_ipv4: Option<Ipv4Addr>,
+    lan_ipv6: Option<Ipv6Addr>,
     dns_entries: &dns::Entries,
 ) {
     let (reports, deleted_volumes) = {
@@ -30,8 +31,8 @@ pub(super) async fn heartbeat_once(
         labels: detected.clone(),
         instances: reports,
         deleted_volumes,
-        lan_ipv4: lan_ipv4.map(str::to_string),
-        lan_ipv6: lan_ipv6.map(str::to_string),
+        lan_ipv4,
+        lan_ipv6,
     };
     let url = format!(
         "{}/api/v1/machines/{}/heartbeat",
@@ -188,8 +189,8 @@ pub(super) async fn join(
     http: &reqwest::Client,
     cfg: &Config,
     detected: &BTreeMap<String, String>,
-    lan_ipv4: Option<&str>,
-    lan_ipv6: Option<&str>,
+    lan_ipv4: Option<Ipv4Addr>,
+    lan_ipv6: Option<Ipv6Addr>,
 ) -> Result<()> {
     let mut labels = detected.clone();
     for (k, v) in &cfg.labels {
@@ -200,8 +201,8 @@ pub(super) async fn join(
         .json(&JoinRequest {
             name: cfg.machine.clone(),
             labels,
-            lan_ipv4: lan_ipv4.map(str::to_string),
-            lan_ipv6: lan_ipv6.map(str::to_string),
+            lan_ipv4,
+            lan_ipv6,
         });
     if let Some(key) = &cfg.access_key {
         req = req.bearer_auth(key);
@@ -241,10 +242,10 @@ pub struct HeartbeatRequest {
     pub deleted_volumes: Vec<String>,
     /// This Machine's IPv4 LAN address, as detected by its Keeper.
     #[serde(default)]
-    pub lan_ipv4: Option<String>,
+    pub lan_ipv4: Option<Ipv4Addr>,
     /// This Machine's IPv6 LAN address, when the Machine has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lan_ipv6: Option<String>,
+    pub lan_ipv6: Option<Ipv6Addr>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -255,10 +256,10 @@ pub struct JoinRequest {
     pub labels: BTreeMap<String, String>,
     /// This Machine's IPv4 LAN address, so its heartbeats count as in-cluster.
     #[serde(default)]
-    pub lan_ipv4: Option<String>,
+    pub lan_ipv4: Option<Ipv4Addr>,
     /// This Machine's IPv6 LAN address, when the Machine has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lan_ipv6: Option<String>,
+    pub lan_ipv6: Option<Ipv6Addr>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
