@@ -1041,6 +1041,17 @@ fn a_volume_shows_which_services_use_it_and_which_machine_holds_it() {
 }
 
 #[test]
+fn an_access_key_in_a_state_file_is_the_hex_sha_256_of_its_secret() {
+    // The SHA-256 test vector for "abc". Hashing or writing it differently would
+    // lock out every key already handed out.
+    let saved = r#"{"name":"laptop","hash":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}"#;
+    let key: AccessKeyRecord = serde_json::from_str(saved).unwrap();
+    assert!(key.hash.matches("abc"));
+    assert!(!key.hash.matches("abd"));
+    assert_eq!(serde_json::to_string(&key).unwrap(), saved);
+}
+
+#[test]
 fn access_keys_are_hashed_and_revocable() {
     let mut state = DesiredState::default();
     let key = "the key's secret";

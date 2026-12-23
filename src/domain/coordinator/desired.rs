@@ -8,7 +8,7 @@ use super::validation::{
     validate_access_key_name, validate_machine_name, validate_secret_name, validate_spec,
     validate_volume_name,
 };
-use super::{AccessKeyRecord, MachineRecord, Refusal, Secret, Service, Volume};
+use super::{AccessKeyHash, AccessKeyRecord, MachineRecord, Refusal, Secret, Service, Volume};
 use crate::domain::{EnvValue, MachinePort, PortProtocol, ServiceSpec};
 use roddare_sdk::{Declaration, DeclarationDiff, VolumeRequest};
 use serde::{Deserialize, Serialize};
@@ -63,7 +63,7 @@ impl DesiredState {
         self.coordinator_listener = Some(listener);
     }
 
-    /// Create a named Access key. Only the SHA-256 hash of `secret` is kept.
+    /// Create a named Access key. Only the hash of `secret` is kept.
     /// Names must be unique.
     pub fn create_access_key(&mut self, name: String, secret: &str) -> Result<(), Refusal> {
         validate_access_key_name(&name).map_err(Refusal::Invalid)?;
@@ -76,7 +76,7 @@ impl DesiredState {
             name.clone(),
             AccessKeyRecord {
                 name,
-                hash: hash_access_key(secret),
+                hash: AccessKeyHash::of(secret),
             },
         );
         Ok(())
@@ -92,10 +92,9 @@ impl DesiredState {
 
     /// The name of the Access key matching `secret`, if any.
     pub fn verify_access_key(&self, secret: &str) -> Option<&str> {
-        let hash = hash_access_key(secret);
         self.access_keys
             .values()
-            .find(|k| k.hash == hash)
+            .find(|k| k.hash.matches(secret))
             .map(|k| k.name.as_str())
     }
 
@@ -629,10 +628,4 @@ fn claims_listener<'a>(
 fn next_free_subnet_index(machines: &BTreeMap<String, MachineRecord>) -> Option<u8> {
     let taken: BTreeSet<u8> = machines.values().filter_map(|m| m.subnet_index).collect();
     (1..=254u8).find(|i| !taken.contains(i))
-}
-
-/// SHA-256 of an Access key secret, as lowercase hex.
-pub fn hash_access_key(secret: &str) -> String {
-    use sha2::{Digest, Sha256};
-    hex::encode(Sha256::digest(secret.as_bytes()))
 }

@@ -4,14 +4,32 @@
 
 use crate::domain::ServiceSpec;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
-/// An Access key as stored in the Desired state: its name and the SHA-256 hash
-/// of its secret. The secret itself is shown once at creation.
+/// What is kept of an Access key's secret: enough to recognise it, not to learn
+/// it. Plain SHA-256 will do because the secret is 32 random bytes, which nobody
+/// can guess; a password chosen by a person would need a slow hash.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct AccessKeyHash(String);
+
+impl AccessKeyHash {
+    pub fn of(secret: &str) -> AccessKeyHash {
+        AccessKeyHash(hex::encode(Sha256::digest(secret.as_bytes())))
+    }
+
+    pub fn matches(&self, secret: &str) -> bool {
+        *self == AccessKeyHash::of(secret)
+    }
+}
+
+/// An Access key as stored in the Desired state. The secret itself is shown once
+/// at creation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccessKeyRecord {
     pub name: String,
-    pub hash: String,
+    pub hash: AccessKeyHash,
 }
 
 /// A named body of data on one Machine's local disk, existing independently of

@@ -31,7 +31,9 @@ mod streams;
 
 pub use http::router;
 
-use crate::domain::coordinator::{self, DesiredState, ObservedState, Refusal, ServiceStatus};
+use crate::domain::coordinator::{
+    self, AccessKeyHash, DesiredState, ObservedState, Refusal, ServiceStatus,
+};
 use crate::domain::{DnsEntry, InstanceReport, RoutingPeer, ServiceSpec};
 use crate::infra::network;
 use crate::infra::random::random_token;
@@ -93,7 +95,7 @@ pub struct CoordinatorAppService {
     /// The stream each Machine's Keeper opened, and what was asked over it.
     streams: KeeperStreams,
     /// The hash of the key the Keeper in this process uses, if one was issued.
-    local_keeper_key: OnceLock<String>,
+    local_keeper_key: OnceLock<AccessKeyHash>,
 }
 
 impl CoordinatorAppService {
@@ -129,14 +131,18 @@ impl CoordinatorAppService {
     pub fn issue_local_keeper_key(&self) -> Result<String> {
         let secret = random_token()?;
         self.local_keeper_key
-            .set(coordinator::hash_access_key(&secret))
+            .set(AccessKeyHash::of(&secret))
             .map_err(|_| anyhow::anyhow!("the local Keeper already has a key"))?;
         Ok(secret)
     }
 
     /// Whether `secret` matches a stored Access key or the local Keeper's key.
     pub async fn verify_access_key(&self, secret: &str) -> bool {
-        if self.local_keeper_key.get() == Some(&coordinator::hash_access_key(secret)) {
+        if self
+            .local_keeper_key
+            .get()
+            .is_some_and(|hash| hash.matches(secret))
+        {
             return true;
         }
         self.desired

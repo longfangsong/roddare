@@ -21,8 +21,8 @@ mod placement;
 mod refusal;
 mod validation;
 
-pub use desired::{CoordinatorListener, DesiredState, hash_access_key};
-pub use model::{AccessKeyRecord, MachineRecord, Secret, Service, Volume};
+pub use desired::{CoordinatorListener, DesiredState};
+pub use model::{AccessKeyHash, AccessKeyRecord, MachineRecord, Secret, Service, Volume};
 pub use observed::ObservedState;
 pub use placement::place_unassigned_services;
 pub use refusal::Refusal;
