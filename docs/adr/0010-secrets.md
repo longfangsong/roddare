@@ -19,5 +19,6 @@ PRD 0001 stories 57–61 require **Secrets**: values managed apart from **Servic
 
 - `service show` and the API show `{"secret": "name"}` rather than a value, so an Access key or browser view does not expose passwords.
 - Secret values travel from the Coordinator to its Keepers in heartbeat responses, like the rest of the assignment.
+- Values are stored in plain text where they are needed: in the Coordinator's state file, in the last assignment each Keeper keeps, and with the **Instances** that use them. Only root can read those, so they are as safe as the root account of the **Machine**; encrypting them would only move the question to where the key is kept.
 - The gateway's `DYNU_API_KEY` can be supplied by a **Secret** through `--env-secret DYNU_API_KEY=dynu-api-key` and its existing `api_key_env` configuration; the Volume-file option remains.
 - Declared Files remain inline and visible; **Secrets** are the way to hold sensitive values.

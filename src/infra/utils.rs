@@ -6,8 +6,9 @@ use std::path::Path;
 
 /// Create a directory, and any missing parent, that only its owner may enter.
 ///
-/// For whatever holds a container's files: they keep their setuid bits, and a
-/// user of the Machine who could reach one would run it as root on the host.
+/// For whatever holds a container's files. They keep their setuid bits, and a
+/// user of the Machine who could reach one would run it as root on the host; and
+/// they may hold secrets while being readable to the user the container runs as.
 pub fn create_private_dir(dir: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
     std::fs::create_dir_all(dir)

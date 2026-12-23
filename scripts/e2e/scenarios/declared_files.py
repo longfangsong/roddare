@@ -41,6 +41,32 @@ def main() -> None:
     )
     print("PASS: content present at the path, read-only, before the program starts")
 
+    # The user a container runs as reads the file; other users of the Machine, who
+    # may have the same id, reach neither it nor the Secrets roddare keeps.
+    lib.roddare(
+        "service", "run", "unprivileged", "--image", "alpine", "--on", "m1", "--user", "1000",
+        "--file", f"/etc/app/config.yaml={local}",
+        "--", "sh", "-c", "cat /etc/app/config.yaml && sleep 3600",
+    )
+    lib.wait_service_state("unprivileged", "running", 90)
+    # The scenario's own directory must not be what keeps them out.
+    lib.WORK.chmod(0o755)
+    local.chmod(0o644)
+    if not lib.can_read(1000, local):
+        lib.fail(f"other users cannot even read {local}, so the check below proves nothing")
+    instance = lib.state_dir("m1") / "instances" / "unprivileged"
+    for path in (
+        instance / "files" / "0",
+        instance / "spec.json",
+        lib.state_dir("m1") / "assignment.json",
+        lib.STATE,
+    ):
+        if not path.is_file():
+            lib.fail(f"{path} does not exist")
+        if lib.can_read(1000, path):
+            lib.fail(f"other users of the Machine can read {path}")
+    print("PASS: a non-root Instance reads its file, other users of the Machine do not")
+
     # Changing the content restarts the Instance with the new content.
     local.write_text("listen: 9090\n")
     lib.roddare(
