@@ -1,7 +1,7 @@
 //! The Keeper's restart policy: when an exited Instance comes back (ADR 0002).
 //!
 //! Pure domain logic — no Docker, no HTTP. The application layer
-//! (`application/keeper.rs`) drives it against the containers actually
+//! (`application/keeper/`) drives it against the containers actually
 //! running on a Machine; nothing here touches them.
 
 use std::time::{Duration, Instant};
