@@ -29,7 +29,7 @@ pub use refusal::Refusal;
 
 use crate::domain::{DnsEntry, InstancePhase, RoutingPeer};
 use placement::waiting_reason;
-use std::time::SystemTime;
+use std::time::Instant;
 
 /// What one Service is doing right now, as the cluster sees it.
 #[derive(Debug, Clone, PartialEq)]
@@ -58,7 +58,7 @@ pub fn service_status(
     observed: &ObservedState,
     reserved: &ReservedPort,
     name: &str,
-    now: SystemTime,
+    now: Instant,
 ) -> Option<ServiceStatus> {
     let svc = desired.services.get(name)?;
     Some(match &svc.machine {

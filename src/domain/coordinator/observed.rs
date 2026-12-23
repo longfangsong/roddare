@@ -4,7 +4,7 @@
 use crate::domain::InstanceReport;
 use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant};
 
 /// A Machine whose heartbeat is older than this is `stale`: it is given no new
 /// Service, and what its Instances are doing is unknown. The Services it already
@@ -23,7 +23,9 @@ pub struct ObservedState {
 
 #[derive(Debug, Default)]
 pub(super) struct MachineObservation {
-    pub(super) last_heartbeat: Option<SystemTime>,
+    /// On the monotonic clock: were the system clock set back, a Machine that has
+    /// gone silent would count as live until the clock caught up.
+    pub(super) last_heartbeat: Option<Instant>,
     pub(super) instances: HashMap<String, InstanceReport>,
     /// The Machine's IPv4 LAN address as reported by its Keeper. Peers route
     /// to this address to reach the Machine's IPv4 subnet (ADR 0006).
@@ -65,7 +67,7 @@ impl ObservedState {
         instances: Vec<InstanceReport>,
         lan_ipv4: Option<String>,
         lan_ipv6: Option<String>,
-        now: SystemTime,
+        now: Instant,
     ) {
         let observation = self.machines.entry(machine).or_default();
         observation.last_heartbeat = Some(now);
@@ -95,7 +97,7 @@ impl ObservedState {
         })
     }
 
-    pub fn last_heartbeat(&self, machine: &str) -> Option<SystemTime> {
+    pub fn last_heartbeat(&self, machine: &str) -> Option<Instant> {
         self.machines.get(machine)?.last_heartbeat
     }
 
@@ -118,15 +120,15 @@ impl ObservedState {
 
     /// Whether one Machine is `stale`: its last heartbeat is older than
     /// [`STALE_AFTER`], or it has never been heard from.
-    pub fn machine_is_stale(&self, machine: &str, now: SystemTime) -> bool {
+    pub fn machine_is_stale(&self, machine: &str, now: Instant) -> bool {
         match self.last_heartbeat(machine) {
-            Some(t) => now.duration_since(t).unwrap_or_default() > STALE_AFTER,
+            Some(t) => now.duration_since(t) > STALE_AFTER,
             None => true,
         }
     }
 
     /// The Machines that are not stale.
-    pub fn live_machines(&self, now: SystemTime) -> BTreeSet<String> {
+    pub fn live_machines(&self, now: Instant) -> BTreeSet<String> {
         self.machines
             .keys()
             .filter(|machine| !self.machine_is_stale(machine, now))
@@ -135,9 +137,8 @@ impl ObservedState {
     }
 
     /// Seconds since one Machine's last heartbeat, for display.
-    pub fn heartbeat_age_secs(&self, machine: &str, now: SystemTime) -> Option<u64> {
+    pub fn heartbeat_age_secs(&self, machine: &str, now: Instant) -> Option<u64> {
         self.last_heartbeat(machine)
-            .and_then(|t| now.duration_since(t).ok())
-            .map(|d| d.as_secs())
+            .map(|t| now.duration_since(t).as_secs())
     }
 }

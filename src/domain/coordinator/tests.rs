@@ -11,7 +11,7 @@ use crate::domain::{
 };
 use roddare_sdk::VolumeState;
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant};
 
 #[test]
 fn validation_rejects_bad_names_and_images() {
@@ -417,9 +417,9 @@ fn service_status_follows_desired_and_observed() {
 
     // Assigned, but the Keeper has not reported on it yet.
     let mut observed = ObservedState::default();
-    observed.record_heartbeat("m1".into(), vec![], None, None, SystemTime::now());
+    observed.record_heartbeat("m1".into(), vec![], None, None, Instant::now());
     assert_eq!(
-        service_status(&state, &observed, &elsewhere(), "web", SystemTime::now()),
+        service_status(&state, &observed, &elsewhere(), "web", Instant::now()),
         Some(ServiceStatus::Starting)
     );
 
@@ -438,17 +438,17 @@ fn service_status_follows_desired_and_observed() {
         }],
         None,
         None,
-        SystemTime::now(),
+        Instant::now(),
     );
     assert_eq!(
-        service_status(&state, &observed, &elsewhere(), "web", SystemTime::now()),
+        service_status(&state, &observed, &elsewhere(), "web", Instant::now()),
         Some(ServiceStatus::Running)
     );
     assert_eq!(restart_count(&state, &observed, "web"), Some(2));
 
     // Unassigned: waiting with a reason (m1 exists but carries no labels).
     state.services.get_mut("web").unwrap().machine = None;
-    match service_status(&state, &observed, &elsewhere(), "web", SystemTime::now()) {
+    match service_status(&state, &observed, &elsewhere(), "web", Instant::now()) {
         Some(ServiceStatus::Waiting { .. }) => {}
         other => panic!("expected Waiting, got {other:?}"),
     }
@@ -457,7 +457,7 @@ fn service_status_follows_desired_and_observed() {
 #[test]
 fn machine_stale_follows_the_heartbeat_age() {
     let mut observed = ObservedState::default();
-    let now = SystemTime::now();
+    let now = Instant::now();
 
     // Never heard from: stale.
     assert!(observed.machine_is_stale("m1", now));
@@ -467,10 +467,9 @@ fn machine_stale_follows_the_heartbeat_age() {
     assert_eq!(observed.heartbeat_age_secs("m1", now), Some(0));
 
     // Older than the threshold: stale.
-    let old = now - Duration::from_secs(11);
-    observed.record_heartbeat("m1".into(), vec![], None, None, old);
-    assert!(observed.machine_is_stale("m1", now));
-    assert_eq!(observed.heartbeat_age_secs("m1", now), Some(11));
+    let later = now + Duration::from_secs(11);
+    assert!(observed.machine_is_stale("m1", later));
+    assert_eq!(observed.heartbeat_age_secs("m1", later), Some(11));
 }
 
 #[test]
@@ -481,7 +480,7 @@ fn dns_entries_use_the_instance_bridge_ip_not_the_machine_lan_ip() {
     place(&mut state);
 
     let mut observed = ObservedState::default();
-    let now = SystemTime::now();
+    let now = Instant::now();
 
     // m1 reports its LAN IP and a running instance with a bridge IP. The
     // entry must carry the bridge IP: the LAN IP is where peers route *to*
@@ -574,7 +573,7 @@ fn dns_entries_skip_running_instances_with_no_bridge_ip_yet() {
         }],
         Some("192.168.1.10".into()),
         None,
-        SystemTime::now(),
+        Instant::now(),
     );
     assert!(dns_entries(&state, &observed).is_empty());
 }
@@ -607,7 +606,7 @@ fn routing_peers_list_every_other_machine_that_has_reported_an_ip() {
         desired.join_machine(name.into(), BTreeMap::new()).unwrap();
     }
     let mut observed = ObservedState::default();
-    let now = SystemTime::now();
+    let now = Instant::now();
     // m3 has joined but not heartbeated: no LAN IP, so nobody can route to it.
     observed.record_heartbeat(
         "m1".into(),
@@ -1664,10 +1663,10 @@ fn exit_reasons_are_readable_for_codes_and_signals() {
 
 #[test]
 fn a_stale_machine_gets_no_new_service_and_its_own_read_as_unknown() {
-    let now = SystemTime::now();
+    let old = Instant::now();
+    let now = old + Duration::from_secs(60);
     let mut state = state_with_machines(&["m1", "m2"]);
     let mut observed = ObservedState::default();
-    let old = now - Duration::from_secs(60);
     observed.record_heartbeat("m1".into(), vec![], None, None, old);
     observed.record_heartbeat("m2".into(), vec![], None, None, now);
     let live = observed.live_machines(now);
@@ -1788,7 +1787,7 @@ fn only_what_was_never_reported_is_called_unreported() {
     place(&mut state);
     let mut observed = ObservedState::default();
     let lan = Some("192.168.1.1".to_string());
-    observed.record_heartbeat("m1".into(), vec![], lan, None, SystemTime::now());
+    observed.record_heartbeat("m1".into(), vec![], lan, None, Instant::now());
 
     assert_eq!(unreported_services(&state, &observed), ["on-m2"]);
     assert_eq!(unreported_subnets(&state, &observed, "m1"), [2]);
