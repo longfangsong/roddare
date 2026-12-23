@@ -2,14 +2,14 @@
 //! assignment and reality, then execute those decisions — and keep a running
 //! Instance alive through the restart policy in [`crate::domain::restart`].
 
-use super::SharedKeeperState;
+use super::{SharedKeeperState, VolumeAssignment};
 use crate::domain::reconcile::{self, Decision};
 use crate::domain::restart::{RestartAction, RestartTracker};
 use crate::domain::{InstancePhase, InstanceReport, ServiceSpec};
 use crate::infra::{container, network};
 use anyhow::{Context, Result};
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 pub(super) struct Keeper {
@@ -103,46 +103,27 @@ impl Keeper {
         Ok(())
     }
 
-    /// Bring this Machine's Volume directories in line with the Volumes the
-    /// Coordinator declares on it: a new Volume gets an empty directory, and a
-    /// Volume that is no longer declared loses its directory — removing a
-    /// Volume is the explicit act that deletes its data (story 43).
+    /// Bring this Machine's Volume directories in line with what the Coordinator
+    /// says, and record which removals are done so the next heartbeat confirms
+    /// them.
     ///
-    /// Only touched when the list changed, so a steady cluster does no IO.
+    /// Only touched when that changed, so a steady cluster does no IO.
     pub(super) async fn apply_volumes(
         &self,
         shared: &SharedKeeperState,
-        applied: &mut Option<Vec<String>>,
+        applied: &mut Option<VolumeAssignment>,
     ) -> Result<()> {
-        let desired = shared.lock().await.volumes.clone();
-        if applied.as_ref() == Some(&desired) {
+        let volumes = shared.lock().await.volumes.clone();
+        if applied.as_ref() == Some(&volumes) {
             return Ok(());
         }
-        let store = self.state_dir.join("volumes");
-        std::fs::create_dir_all(&store)
-            .with_context(|| format!("creating volume store {}", store.display()))?;
-        for name in &desired {
-            let dir = store.join(name);
-            std::fs::create_dir_all(&dir)
-                .with_context(|| format!("creating Volume directory {}", dir.display()))?;
-        }
-        // Directories only: stray files in the store are not ours to remove.
-        for entry in std::fs::read_dir(&store)
-            .with_context(|| format!("reading volume store {}", store.display()))?
-        {
-            let entry = entry?;
-            let name = entry.file_name().to_string_lossy().to_string();
-            if entry.path().is_dir() && !desired.contains(&name) {
-                std::fs::remove_dir_all(entry.path()).with_context(|| {
-                    format!("removing Volume directory {}", entry.path().display())
-                })?;
-                eprintln!(
-                    "roddare: removed Volume '{name}' and its data from {}",
-                    self.machine
-                );
-            }
-        }
-        *applied = Some(desired);
+        sync_volume_dirs(
+            &self.state_dir.join("volumes"),
+            &volumes.declared,
+            &volumes.removed,
+        )?;
+        shared.lock().await.deleted_volumes = volumes.removed.clone();
+        *applied = Some(volumes);
         Ok(())
     }
 
@@ -320,5 +301,72 @@ impl Keeper {
                 ipv6,
             },
         );
+    }
+}
+
+/// Give every declared Volume a directory in `store` and delete the data of
+/// every removed one — removing a Volume is the explicit act that deletes its
+/// data (story 43).
+///
+/// A directory that is neither is left alone. A Coordinator rebuilt from
+/// nothing (ADR 0003) does not know a Volume until the operator declares it
+/// again, so "not declared" must not mean "removed".
+fn sync_volume_dirs(store: &Path, declared: &[String], removed: &[String]) -> Result<()> {
+    std::fs::create_dir_all(store)
+        .with_context(|| format!("creating volume store {}", store.display()))?;
+    for name in declared {
+        let dir = store.join(name);
+        std::fs::create_dir_all(&dir)
+            .with_context(|| format!("creating Volume directory {}", dir.display()))?;
+    }
+    for name in removed {
+        let dir = store.join(name);
+        match std::fs::remove_dir_all(&dir) {
+            Ok(()) => eprintln!("roddare: removed Volume '{name}' and its data"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("removing Volume directory {}", dir.display()));
+            }
+        }
+    }
+    for entry in std::fs::read_dir(store)
+        .with_context(|| format!("reading volume store {}", store.display()))?
+    {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        if entry.path().is_dir() && !declared.contains(&name) {
+            eprintln!(
+                "roddare: WARNING: {} belongs to no declared Volume; keeping its data",
+                entry.path().display()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_an_explicitly_removed_volume_loses_its_data() {
+        let store = std::env::temp_dir().join(format!("roddare-volumes-{}", std::process::id()));
+        for name in ["kept", "removed", "unknown"] {
+            std::fs::create_dir_all(store.join(name)).unwrap();
+            std::fs::write(store.join(name).join("data"), name).unwrap();
+        }
+        let names = |list: &[&str]| list.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+
+        let removed = names(&["removed", "never-existed"]);
+        sync_volume_dirs(&store, &names(&["kept", "new"]), &removed).unwrap();
+
+        assert!(store.join("new").is_dir());
+        assert!(store.join("kept/data").exists());
+        assert!(!store.join("removed").exists());
+        // A rebuilt Coordinator does not know this Volume yet: the operator may
+        // still be declaring it again, so its data stays.
+        assert!(store.join("unknown/data").exists());
+        std::fs::remove_dir_all(&store).unwrap();
     }
 }

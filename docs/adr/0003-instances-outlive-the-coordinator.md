@@ -31,6 +31,7 @@ All four require that an **Instance**'s life does not depend on any roddare proc
 - A **Coordinator** crash, restart or upgrade interrupts only changes and self-correction. Nothing that is serving stops.
 - A **Keeper** upgrade does not restart **Instances**, which is what story 81 requires.
 - Losing the **Coordinator**'s observed state costs nothing. Losing its **Desired state** is recoverable by resubmitting exported files (story 53).
+- A rebuilt **Coordinator** does not know a **Volume** until it is declared again, so a **Keeper** never reads a missing **Volume** as a removed one. It deletes data only when the **Coordinator** names the **Volume** as removed; a **Coordinator** that loses its state before that happens leaves the data on disk, for the operator to delete by hand.
 - The label and naming scheme cannot be changed casually. A newer **Keeper** must still recognise **Instances** created by an older one, or ship an explicit migration. Otherwise the first upgrade would orphan or duplicate every **Instance**.
 - Containers named `roddare-*` or labelled `roddare.machine` that were created outside roddare will be treated as roddare's own. This is acceptable for a single trusted operator.
 - Because a **Keeper** keeps running what it has, a **Machine** that loses contact while the **Coordinator** moves its **Services** elsewhere can briefly run a **Service** twice. PRD 0001 accepts this for non-pinned **Services**. The returning **Keeper** must clean up the leftovers (story 50), a rule decided with failure handling.
