@@ -279,6 +279,13 @@ pub fn ensure_bridge_with_local_subnets(
                 .status();
         }
     }
+    // Left alone, a bridge takes the lowest MAC address among its ports, so an
+    // Instance that starts or stops can change it. The others would keep sending
+    // to the old address until their ARP entry expires, cut off from DNS and
+    // everything beyond the bridge. Setting an address, even the current one, pins it.
+    let mac_path = format!("/sys/class/net/{BRIDGE_NAME}/address");
+    let mac = std::fs::read_to_string(&mac_path).with_context(|| format!("reading {mac_path}"))?;
+    run_ip(&["link", "set", BRIDGE_NAME, "address", mac.trim()])?;
     run_ip(&["link", "set", BRIDGE_NAME, "up"])?;
 
     // Forwarding and rp_filter are host-global settings; writing them repeatedly
