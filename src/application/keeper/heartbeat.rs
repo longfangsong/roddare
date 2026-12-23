@@ -5,6 +5,7 @@ use super::{Config, KeeperState, MachineNetwork, SharedKeeperState, VolumeAssign
 use crate::domain::{DnsEntry, InstanceReport, RoutingPeer, ServiceSpec};
 use crate::infra::dns;
 use anyhow::{Context, Result};
+use roddare_wire::private_file::write_private;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -157,24 +158,12 @@ fn save_assignment(
     assignment: &HeartbeatResponse,
     state: &mut KeeperState,
 ) -> Result<()> {
-    use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
-
     let json = serde_json::to_string(assignment)?;
     if json == state.saved_assignment {
         return Ok(());
     }
     std::fs::create_dir_all(state_dir)?;
-    let tmp = state_dir.join(format!(".{ASSIGNMENT_FILE}.tmp"));
-    // The mode only applies to a file this creates.
-    std::fs::remove_file(&tmp).ok();
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)?
-        .write_all(json.as_bytes())?;
-    std::fs::rename(&tmp, state_dir.join(ASSIGNMENT_FILE))?;
+    write_private(&state_dir.join(ASSIGNMENT_FILE), json.as_bytes())?;
     state.saved_assignment = json;
     Ok(())
 }

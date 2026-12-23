@@ -9,6 +9,7 @@ use instant_acme::{
     Account, AccountCredentials, AuthorizationStatus, ChallengeType, Identifier, NewAccount,
     NewOrder, OrderStatus, RetryPolicy,
 };
+use roddare_wire::private_file::{make_private, write_private};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -238,6 +239,9 @@ async fn load_or_create_account(cfg: &ResolvedAcme) -> Result<Account> {
             .from_credentials(stored.credentials)
             .await
     {
+        if let Err(e) = make_private(&path) {
+            log!("other users may read {}: {e}", path.display());
+        }
         return Ok(account);
     }
 
@@ -263,9 +267,7 @@ async fn load_or_create_account(cfg: &ResolvedAcme) -> Result<Account> {
         credentials,
     };
     let json = serde_json::to_string_pretty(&stored)?;
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, json).with_context(|| format!("writing {}", tmp.display()))?;
-    std::fs::rename(&tmp, &path).with_context(|| format!("renaming {}", path.display()))?;
+    write_private(&path, json.as_bytes()).with_context(|| format!("writing {}", path.display()))?;
     Ok(account)
 }
 

@@ -12,7 +12,7 @@
 //! - [`restart`]: the Keeper's restart policy for exited Instances (ADR 0002).
 //!
 //! Everything here is pure domain logic; the application layer
-//! (`application/coordinator.rs`, `application/keeper.rs`) calls these
+//! (`application/coordinator/`, `application/keeper/`) calls these
 //! functions, never the other way round.
 //!
 //! Layering: this project has three layers. `domain` holds rules and knows

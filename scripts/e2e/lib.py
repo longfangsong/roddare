@@ -301,6 +301,12 @@ def resolve_in(service: str, name: str) -> str:
     return out[0] if out else ""
 
 
+def can_read(uid: int, path: Path) -> bool:
+    """Whether a user of this host can read a file, whatever protects it."""
+    result = subprocess.run(["cat", str(path)], user=uid, group=uid, capture_output=True)
+    return result.returncode == 0
+
+
 def volume_dir(machine: str, name: str) -> Path:
     """The host directory holding one Volume's data."""
     return state_dir(machine) / "volumes" / name

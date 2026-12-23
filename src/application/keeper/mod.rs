@@ -36,6 +36,7 @@ pub use stream::{CoordinatorMessage, ExecOutputStream, KeeperMessage};
 
 use crate::domain::restart::RestartTracker;
 use crate::domain::{InstanceReport, RoutingPeer, ServiceSpec};
+use crate::infra::utils::create_private_dir;
 use crate::infra::{dns, network};
 use anyhow::{Context, Result};
 use heartbeat::{
@@ -165,6 +166,11 @@ pub async fn run(cfg: Config) -> Result<()> {
     // responder. Separate from `shared` because the responder needs a
     // synchronous read inside its packet handler.
     let dns_entries: dns::Entries = Default::default();
+
+    // Holds each Instance's stamp, with the Secrets in its environment, and its
+    // Declared Files. Those keep the usual mode, because the user a container runs
+    // as must be able to read them.
+    create_private_dir(&cfg.state_dir.join("instances"))?;
 
     let last_assignment = load_assignment(&cfg.state_dir).unwrap_or_else(|e| {
         eprintln!("roddare: cannot use the last assignment: {e:#}");

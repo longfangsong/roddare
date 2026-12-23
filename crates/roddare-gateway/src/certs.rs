@@ -4,6 +4,7 @@ use crate::config::CertPaths;
 use crate::domain;
 use anyhow::{Context, Result, bail};
 use roddare_wire::pem;
+use roddare_wire::private_file::{make_private, write_private};
 use rustls::pki_types::{
     CertificateDer, PrivateKeyDer, PrivatePkcs1KeyDer, PrivatePkcs8KeyDer, PrivateSec1KeyDer,
 };
@@ -149,7 +150,7 @@ pub fn save_cert(dir: &Path, host: &str, pair: &PemPair) -> Result<StoredCert> {
     let (cert_path, key_path) = cert_file_paths(dir, host);
     std::fs::write(&cert_path, &pair.cert)
         .with_context(|| format!("writing {}", cert_path.display()))?;
-    std::fs::write(&key_path, &pair.key)
+    write_private(&key_path, pair.key.as_bytes())
         .with_context(|| format!("writing {}", key_path.display()))?;
     Ok(StoredCert {
         certified,
@@ -163,7 +164,10 @@ pub fn save_cert(dir: &Path, host: &str, pair: &PemPair) -> Result<StoredCert> {
 pub fn load_stored(dir: &Path, host: &str) -> Option<StoredCert> {
     let (cert_path, key_path) = cert_file_paths(dir, host);
     let cert = std::fs::read_to_string(cert_path).ok()?;
-    let key = std::fs::read_to_string(key_path).ok()?;
+    let key = std::fs::read_to_string(&key_path).ok()?;
+    if let Err(e) = make_private(&key_path) {
+        log!("other users may read {}: {e}", key_path.display());
+    }
     let certified = parse_certified_key(&cert, &key).ok()?;
     let (not_before, not_after) = cert_validity(&cert).ok()?;
     Some(StoredCert {
@@ -255,5 +259,21 @@ mod tests {
             start + Duration::from_secs(61 * 24 * 3600)
         ));
         assert!(renewal_due(start, end, end + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn a_stored_private_key_is_readable_by_its_owner_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("roddare-gateway-key-{}", std::process::id()));
+        save_cert(&dir, "localhost", &localhost_fixture()).unwrap();
+        let (_, key) = cert_file_paths(&dir, "localhost");
+        let mode = || key.metadata().unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(), 0o600);
+
+        // One that was stored readable is closed when it is loaded.
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(load_stored(&dir, "localhost").is_some());
+        assert_eq!(mode(), 0o600);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

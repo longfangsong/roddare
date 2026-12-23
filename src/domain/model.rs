@@ -1,7 +1,7 @@
 //! The cluster's core nouns: what an operator declares and what the Keeper
 //! observes. Pure domain vocabulary — no HTTP shapes, no views. The wire
 //! protocols live with the application services that speak them
-//! (`application/keeper.rs`, `application/coordinator.rs`).
+//! (`application/keeper/`, `application/coordinator/`).
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

@@ -13,6 +13,7 @@ use crate::domain::{
 };
 use anyhow::{Context, Result};
 use roddare_sdk::{Declaration, DeclarationDiff, VolumeRequest};
+use roddare_wire::private_file::write_private;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -638,20 +639,14 @@ pub async fn load(path: &Path) -> Result<DesiredState> {
     }
 }
 
-/// Write atomically: temporary file in the same directory, then rename.
+/// Write the state file whole, readable by its owner only: it holds the Secrets.
 pub async fn save_atomic(path: &Path, state: &DesiredState) -> Result<()> {
     let json = serde_json::to_string_pretty(state)?;
-    let mut tmp = path.to_path_buf();
-    let name = format!(
-        ".{}.tmp",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("roddare-state")
-    );
-    tmp.set_file_name(name);
-    tokio::fs::write(&tmp, json).await?;
-    tokio::fs::rename(&tmp, path).await?;
-    Ok(())
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        write_private(&path, json.as_bytes()).with_context(|| format!("writing {}", path.display()))
+    })
+    .await?
 }
 
 /// SHA-256 of an Access key secret, as lowercase hex.
