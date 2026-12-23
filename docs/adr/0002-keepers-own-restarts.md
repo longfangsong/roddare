@@ -17,7 +17,7 @@ But restarting is not only about **Container Services**:
 
 ## Decision
 
-Each **Keeper** runs a reconciliation loop. The loop compares the **Services** assigned to its **Machine** with the **Instances** actually running there, and closes the gap by creating, replacing, restarting or removing **Instances**. Restarts use exponential back-off: 1 s, doubling, capped at 30 s, and reset after 60 s of stable running.
+Each **Keeper** runs a reconciliation loop. The loop compares the **Services** assigned to its **Machine** with the **Instances** actually running there, and closes the gap by creating, replacing, restarting or removing **Instances**. Restarts use exponential back-off: 1 s, doubling, capped at 30 s, and reset after 60 s of stable running. An **Instance** that cannot be created at all, because its image cannot be pulled for example, is retried with the same back-off, and the reason is reported to the operator. One **Service** that fails does not stop the **Keeper** from tending the others.
 
 Containers are created with no restart policy (`no`). The runtime only starts and stops processes; deciding when to restart is the **Keeper**'s job.
 

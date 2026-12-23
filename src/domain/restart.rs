@@ -16,15 +16,18 @@ const STABLE_RESET: Duration = Duration::from_secs(60);
 /// done. Resets after stable running (ADR 0002).
 #[derive(Debug, Default)]
 pub struct RestartTracker {
-    /// Restarts performed in the current failure episode; resets after stable running.
+    /// Starts that failed or were followed by an exit in the current failure
+    /// episode; sets the back-off and resets after stable running.
     attempts: u32,
+    /// Every restart performed, for the operator to see; never resets.
+    restarts: u32,
     /// What was last observed or done; `None` until first observation.
     stage: Option<Stage>,
 }
 
 #[derive(Debug)]
 enum Stage {
-    /// Running since this instant; used for the stability reset.
+    /// First seen running at this instant; used for the stability reset.
     Running(Instant),
     /// Exited; waiting until this instant before restarting (back-off).
     WaitingBackoff(Instant),
@@ -38,8 +41,8 @@ enum Stage {
 pub enum RestartAction {
     /// Running stably: reset the back-off, keep running.
     Stable,
-    /// Running but not yet stable: keep running, keep the count.
-    RunningUnstable,
+    /// Running, with no back-off to reset yet: keep running.
+    Running,
     /// Exited and the back-off has not expired yet: wait.
     WaitingBackoff { delay: Duration },
     /// Exited and the back-off has expired: restart now.
@@ -47,28 +50,23 @@ pub enum RestartAction {
 }
 
 impl RestartTracker {
-    /// Restarts performed so far in this failure episode.
-    pub fn attempts(&self) -> u32 {
-        self.attempts
+    /// Every restart performed on this Service's Instance.
+    pub fn restarts(&self) -> u32 {
+        self.restarts
     }
 
     /// Decide what to do with an Instance that is running right now.
     pub fn observe_running(&mut self, now: Instant) -> RestartAction {
-        match &self.stage {
-            // Stable means "running continuously since before the last
-            // observation": the previous Running mark is at least STABLE_RESET
-            // old. The mark then moves to `now`, so a single long gap between
-            // observations also counts as stable.
-            Some(Stage::Running(since)) if now.duration_since(*since) >= STABLE_RESET => {
-                self.attempts = 0;
-                self.stage = Some(Stage::Running(now));
-                RestartAction::Stable
-            }
-            _ => {
-                self.stage = Some(Stage::Running(now));
-                RestartAction::RunningUnstable
-            }
+        let since = match self.stage {
+            Some(Stage::Running(since)) => since,
+            _ => now,
+        };
+        self.stage = Some(Stage::Running(since));
+        if self.attempts > 0 && now.duration_since(since) >= STABLE_RESET {
+            self.attempts = 0;
+            return RestartAction::Stable;
         }
+        RestartAction::Running
     }
 
     /// Decide what to do with an Instance that has exited. Returns whether a
@@ -96,6 +94,7 @@ impl RestartTracker {
     /// Record that a restart was issued for an exited Instance.
     pub fn record_restart(&mut self) {
         self.attempts += 1;
+        self.restarts += 1;
         self.stage = Some(Stage::Started);
     }
 
@@ -104,7 +103,21 @@ impl RestartTracker {
         self.stage = Some(Stage::Started);
     }
 
-    /// 1 s, doubling, capped at 30 s. `attempts` counts restarts already performed.
+    /// Record that an Instance could not be created (its image cannot be
+    /// pulled, say). Returns how long to wait before trying again.
+    pub fn record_create_failed(&mut self, now: Instant) -> Duration {
+        let delay = self.backoff_delay();
+        self.attempts += 1;
+        self.stage = Some(Stage::WaitingBackoff(now + delay));
+        delay
+    }
+
+    /// Whether the back-off still forbids another start.
+    pub fn is_backing_off(&self, now: Instant) -> bool {
+        matches!(self.stage, Some(Stage::WaitingBackoff(until)) if now < until)
+    }
+
+    /// 1 s, doubling, capped at 30 s.
     fn backoff_delay(&self) -> Duration {
         let secs = 2u64
             .saturating_pow(self.attempts.min(16))
@@ -159,7 +172,7 @@ mod tests {
         );
 
         tracker.record_restart();
-        assert_eq!(tracker.attempts(), 1);
+        assert_eq!(tracker.restarts(), 1);
         // Next failure waits longer (2 s), then restarts when due.
         let later = now + Duration::from_secs(2);
         assert_eq!(
@@ -201,33 +214,43 @@ mod tests {
 
     #[test]
     fn stable_running_resets_the_back_off() {
+        // The Keeper observes every second; the window is measured from when
+        // the Instance was first seen running, not from the last observation.
         let mut tracker = RestartTracker::default();
         let now = Instant::now();
-        tracker.record_restart(); // one failure behind us
-        assert_eq!(tracker.attempts(), 1);
-
-        // First sight of running: not yet stable.
-        assert_eq!(tracker.observe_running(now), RestartAction::RunningUnstable);
-        // Running for less than the stability window since the last
-        // observation: still unstable.
+        tracker.record_restart();
+        tracker.record_restart();
+        for secs in 0..60 {
+            tracker.observe_running(now + Duration::from_secs(secs));
+            assert_eq!(tracker.backoff_delay(), Duration::from_secs(4), "{secs}");
+        }
         assert_eq!(
-            tracker.observe_running(now + Duration::from_secs(30)),
-            RestartAction::RunningUnstable
-        );
-        // Observed again only after a full window since that observation:
-        // stable, and the back-off resets.
-        assert_eq!(
-            tracker.observe_running(now + Duration::from_secs(30) + STABLE_RESET),
+            tracker.observe_running(now + STABLE_RESET),
             RestartAction::Stable
         );
-        assert_eq!(tracker.attempts(), 0);
+        assert_eq!(tracker.backoff_delay(), Duration::from_secs(1));
+        // The count an operator sees is not part of the back-off.
+        assert_eq!(tracker.restarts(), 2);
+    }
+
+    #[test]
+    fn a_failed_creation_backs_off_without_counting_as_a_restart() {
+        let mut tracker = RestartTracker::default();
+        let now = Instant::now();
+        assert!(!tracker.is_backing_off(now));
+        assert_eq!(tracker.record_create_failed(now), Duration::from_secs(1));
+        assert!(tracker.is_backing_off(now));
+        let later = now + Duration::from_secs(1);
+        assert!(!tracker.is_backing_off(later));
+        assert_eq!(tracker.record_create_failed(later), Duration::from_secs(2));
+        assert_eq!(tracker.restarts(), 0);
     }
 
     #[test]
     fn created_instance_starts_with_no_history() {
         let mut tracker = RestartTracker::default();
         tracker.record_created();
-        assert_eq!(tracker.attempts(), 0);
+        assert_eq!(tracker.restarts(), 0);
         // A failure right after creation uses the first back-off step.
         assert_eq!(
             tracker.observe_exited(Instant::now()),

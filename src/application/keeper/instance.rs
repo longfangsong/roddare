@@ -3,7 +3,7 @@
 //! the Instances that outlived it (ADR 0003).
 
 use super::SharedKeeperState;
-use super::reconcile::Keeper;
+use super::reconcile::{Keeper, set_start_error};
 use crate::domain::restart::RestartTracker;
 use crate::domain::{DeclaredFile, InstancePhase, Mount, ServiceSpec};
 use crate::infra::{container, image, network};
@@ -150,6 +150,7 @@ impl Keeper {
 
         let tracker = trackers.entry(spec.name.clone()).or_default();
         tracker.record_created();
+        set_start_error(shared, &spec.name, None).await;
         Ok(())
     }
 

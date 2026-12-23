@@ -112,6 +112,9 @@ pub struct InstanceReport {
     pub restart_count: u32,
     #[serde(default)]
     pub last_exit_code: Option<i64>,
+    /// Why the Instance could not be created or started at the last attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_error: Option<String>,
     /// The Instance's IPv4 bridge address, reported once its network is wired
     /// up. This is what DNS entries are built from (ADR 0006); `None` while the
     /// Instance is still pulling or has no namespace yet.

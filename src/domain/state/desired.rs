@@ -598,7 +598,7 @@ pub fn hash_access_key(secret: &str) -> String {
 }
 
 /// A random Access key secret: 32 bytes from the OS, as lowercase hex.
-fn random_secret() -> Result<String, String> {
+pub fn random_secret() -> Result<String, String> {
     use std::io::Read;
     let mut bytes = [0u8; 32];
     std::fs::File::open("/dev/urandom")

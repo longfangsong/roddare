@@ -18,7 +18,7 @@ All four require that an **Instance**'s life does not depend on any roddare proc
 ## Decision
 
 1. **The Machine is the source of truth for what is running.** The **Coordinator** persists only the **Desired state**. Observed state, meaning which **Instances** exist and how they are doing, lives in the **Coordinator**'s memory and is rebuilt from **Keeper** heartbeats after a restart.
-2. **A Keeper that cannot reach the Coordinator changes nothing.** It keeps its **Instances** running and keeps restarting them as before (ADR 0002). It does not stop them because their assignment can no longer be confirmed.
+2. **A Keeper that cannot reach the Coordinator changes nothing.** It keeps its **Instances** running and keeps restarting them as before (ADR 0002). It does not stop them because their assignment can no longer be confirmed. Each **Keeper** keeps the last assignment it received in its state directory, so a **Machine** that restarts while the **Coordinator** is down starts its **Instances** from that and keeps trying to join.
 3. **A Keeper adopts what it finds.** On start, a **Keeper** discovers the **Instances** already on its **Machine** and takes them over without recreating them. Only those that differ from the assignment are replaced.
 4. **Instances carry their identity with them.** Container **Instances** are created with these identifiers:
    - the label `roddare.machine=<machine name>`, which says which **Keeper** owns them;

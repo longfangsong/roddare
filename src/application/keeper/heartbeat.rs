@@ -1,19 +1,20 @@
 //! Talking to the Coordinator: the heartbeat and join wire shapes, and the
 //! loop that sends them (ADR 0001 — Keepers initiate all communication).
 
-use super::{Config, MachineNetwork, SharedKeeperState, VolumeAssignment};
+use super::{Config, KeeperState, MachineNetwork, SharedKeeperState, VolumeAssignment};
 use crate::domain::{DnsEntry, InstanceReport, RoutingPeer, ServiceSpec};
 use crate::infra::dns;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::path::Path;
 
 pub(super) async fn heartbeat_once(
     http: &reqwest::Client,
     cfg: &Config,
     detected: &BTreeMap<String, String>,
     shared: &SharedKeeperState,
-    lan_ipv4: &str,
+    lan_ipv4: Option<&str>,
     lan_ipv6: Option<&str>,
     dns_entries: &dns::Entries,
 ) {
@@ -28,7 +29,7 @@ pub(super) async fn heartbeat_once(
         labels: detected.clone(),
         instances: reports,
         deleted_volumes,
-        lan_ipv4: Some(lan_ipv4.to_string()),
+        lan_ipv4: lan_ipv4.map(str::to_string),
         lan_ipv6: lan_ipv6.map(str::to_string),
     };
     let url = format!(
@@ -48,42 +49,17 @@ pub(super) async fn heartbeat_once(
     match resp {
         Ok(resp) if resp.status() == reqwest::StatusCode::NOT_FOUND => {
             // The Coordinator lost its state; re-join as the same Machine.
-            let _ = join(http, cfg, detected, lan_ipv4, lan_ipv6).await;
+            if let Err(e) = join(http, cfg, detected, lan_ipv4, lan_ipv6).await {
+                eprintln!("roddare: could not re-join {}: {e:#}", cfg.coordinator);
+            }
         }
         Ok(resp) if resp.status().is_success() => match resp.json::<HeartbeatResponse>().await {
-            Ok(HeartbeatResponse {
-                services,
-                dns_entries: entries,
-                subnet_index,
-                peers,
-                volumes,
-                removed_volumes,
-            }) => {
-                // Replace the responder's mapping in one go: it is sent in full
-                // every heartbeat, so a missed response is harmless (ADR 0001).
-                *dns_entries.write().unwrap() = entries
-                    .into_iter()
-                    .filter_map(|e| {
-                        let ipv4 = e.ipv4.parse().ok()?;
-                        let ipv6 = e.ipv6.as_deref().and_then(|s| s.parse().ok());
-                        Some((e.name, dns::Entry { ipv4, ipv6 }))
-                    })
-                    .collect();
+            Ok(assignment) => {
                 let mut state = shared.lock().await;
-                state.assigned = services;
-                state.volumes = VolumeAssignment {
-                    declared: volumes,
-                    removed: removed_volumes,
-                };
-                // The subnet index arrives with every heartbeat but is assigned
-                // once at join, so this only ever fills in the first time; the
-                // peer list does change as Machines join and report IPs.
-                if let Some(index) = subnet_index {
-                    state.network = Some(MachineNetwork {
-                        subnet_index: index,
-                        peers,
-                    });
+                if let Err(e) = save_assignment(&cfg.state_dir, &assignment, &mut state) {
+                    eprintln!("roddare: could not save the assignment: {e:#}");
                 }
+                accept_assignment(&mut state, dns_entries, assignment);
             }
             Err(e) => eprintln!("roddare: bad heartbeat response: {e}"),
         },
@@ -95,11 +71,94 @@ pub(super) async fn heartbeat_once(
     }
 }
 
+/// Make a heartbeat response the assignment this Machine follows.
+pub(super) fn accept_assignment(
+    state: &mut KeeperState,
+    dns_entries: &dns::Entries,
+    assignment: HeartbeatResponse,
+) {
+    // Replace the responder's mapping in one go: it is sent in full every
+    // heartbeat, so a missed response is harmless (ADR 0001).
+    *dns_entries.write().unwrap() = assignment
+        .dns_entries
+        .into_iter()
+        .filter_map(|e| {
+            let ipv4 = e.ipv4.parse().ok()?;
+            let ipv6 = e.ipv6.as_deref().and_then(|s| s.parse().ok());
+            Some((e.name, dns::Entry { ipv4, ipv6 }))
+        })
+        .collect();
+    state.assigned = assignment.services;
+    state.volumes = VolumeAssignment {
+        declared: assignment.volumes,
+        removed: assignment.removed_volumes,
+    };
+    // The subnet index arrives with every heartbeat but is assigned once at
+    // join, so this only ever fills in the first time; the peer list does change
+    // as Machines join and report IPs.
+    if let Some(index) = assignment.subnet_index {
+        state.network = Some(MachineNetwork {
+            subnet_index: index,
+            peers: assignment.peers,
+        });
+    }
+    state.assignment_received = true;
+}
+
+/// The last assignment, kept so a Machine that restarts while the Coordinator is
+/// down still starts its Instances (ADR 0003).
+const ASSIGNMENT_FILE: &str = "assignment.json";
+
+/// Write the assignment to the state dir if it changed. Readable by root only:
+/// Services carry resolved Secrets.
+fn save_assignment(
+    state_dir: &Path,
+    assignment: &HeartbeatResponse,
+    state: &mut KeeperState,
+) -> Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let json = serde_json::to_string(assignment)?;
+    if json == state.saved_assignment {
+        return Ok(());
+    }
+    std::fs::create_dir_all(state_dir)?;
+    let tmp = state_dir.join(format!(".{ASSIGNMENT_FILE}.tmp"));
+    // The mode only applies to a file this creates.
+    std::fs::remove_file(&tmp).ok();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?
+        .write_all(json.as_bytes())?;
+    std::fs::rename(&tmp, state_dir.join(ASSIGNMENT_FILE))?;
+    state.saved_assignment = json;
+    Ok(())
+}
+
+/// The assignment saved last, if there is one. Volume removals are left out: the
+/// operator may have declared a Volume again since, so only the Coordinator's
+/// own answer may delete data.
+pub(super) fn load_assignment(state_dir: &Path) -> Result<Option<HeartbeatResponse>> {
+    let path = state_dir.join(ASSIGNMENT_FILE);
+    let json = match std::fs::read(&path) {
+        Ok(json) => json,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    let mut assignment: HeartbeatResponse =
+        serde_json::from_slice(&json).with_context(|| format!("parsing {}", path.display()))?;
+    assignment.removed_volumes.clear();
+    Ok(Some(assignment))
+}
+
 pub(super) async fn join(
     http: &reqwest::Client,
     cfg: &Config,
     detected: &BTreeMap<String, String>,
-    lan_ipv4: &str,
+    lan_ipv4: Option<&str>,
     lan_ipv6: Option<&str>,
 ) -> Result<()> {
     let mut labels = detected.clone();
@@ -111,7 +170,7 @@ pub(super) async fn join(
         .json(&JoinRequest {
             name: cfg.machine.clone(),
             labels,
-            lan_ipv4: Some(lan_ipv4.to_string()),
+            lan_ipv4: lan_ipv4.map(str::to_string),
             lan_ipv6: lan_ipv6.map(str::to_string),
         });
     if let Some(key) = &cfg.access_key {
@@ -200,4 +259,49 @@ pub struct HeartbeatResponse {
     /// a Machine that was down is harmless.
     #[serde(default)]
     pub removed_volumes: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assignment() -> HeartbeatResponse {
+        HeartbeatResponse {
+            services: Vec::new(),
+            dns_entries: Vec::new(),
+            subnet_index: Some(1),
+            peers: Vec::new(),
+            volumes: vec!["data".to_string()],
+            removed_volumes: vec!["old".to_string()],
+        }
+    }
+
+    #[test]
+    fn an_assignment_to_run_nothing_is_an_assignment() {
+        let mut state = KeeperState::default();
+        assert!(!state.assignment_received);
+        accept_assignment(&mut state, &Default::default(), assignment());
+        assert!(state.assignment_received);
+        assert_eq!(state.network.unwrap().subnet_index, 1);
+        assert_eq!(state.volumes.removed, ["old"]);
+    }
+
+    #[test]
+    fn a_saved_assignment_comes_back_private_and_without_volume_removals() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("roddare-assignment-{}", std::process::id()));
+        assert!(load_assignment(&dir).unwrap().is_none());
+
+        let mut state = KeeperState::default();
+        save_assignment(&dir, &assignment(), &mut state).unwrap();
+        let mode = std::fs::metadata(dir.join(ASSIGNMENT_FILE))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let loaded = load_assignment(&dir).unwrap().unwrap();
+        assert_eq!(loaded.volumes, ["data"]);
+        assert!(loaded.removed_volumes.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

@@ -3,6 +3,7 @@
 
 use crate::domain::InstanceReport;
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::time::{Duration, SystemTime};
 
 /// A Machine whose heartbeat is older than this is shown as `stale`. Nothing
@@ -30,6 +31,31 @@ pub(super) struct MachineObservation {
     pub(super) lan_ipv6: Option<String>,
 }
 
+impl MachineObservation {
+    /// Take the reported LAN addresses, keeping the known one where a family is
+    /// absent or unusable.
+    fn set_lan_addresses(&mut self, lan_ipv4: Option<String>, lan_ipv6: Option<String>) {
+        if let Some(ipv4) = lan_ipv4.filter(|a| is_lan_address(a)) {
+            self.lan_ipv4 = Some(ipv4);
+        }
+        if let Some(ipv6) = lan_ipv6.filter(|a| is_lan_address(a)) {
+            self.lan_ipv6 = Some(ipv6);
+        }
+    }
+}
+
+/// Whether a reported address can be a LAN address: requests from it are trusted
+/// as in-cluster (ADR 0008), so loopback and link-local never qualify.
+fn is_lan_address(addr: &str) -> bool {
+    match addr.parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) => !(ip.is_loopback() || ip.is_link_local() || ip.is_unspecified()),
+        Ok(IpAddr::V6(ip)) => {
+            !(ip.is_loopback() || ip.is_unicast_link_local() || ip.is_unspecified())
+        }
+        Err(_) => false,
+    }
+}
+
 impl ObservedState {
     /// Record one heartbeat: when it arrived, what the Instances are doing,
     /// and the Machine's LAN address.
@@ -47,12 +73,7 @@ impl ObservedState {
             .into_iter()
             .map(|r| (r.service.clone(), r))
             .collect();
-        if lan_ipv4.is_some() {
-            observation.lan_ipv4 = lan_ipv4;
-        }
-        if lan_ipv6.is_some() {
-            observation.lan_ipv6 = lan_ipv6;
-        }
+        observation.set_lan_addresses(lan_ipv4, lan_ipv6);
     }
 
     /// Record a Machine's LAN addresses at join time, before its first heartbeat.
@@ -63,12 +84,7 @@ impl ObservedState {
         lan_ipv6: Option<String>,
     ) {
         let observation = self.machines.entry(machine).or_default();
-        if lan_ipv4.is_some() {
-            observation.lan_ipv4 = lan_ipv4;
-        }
-        if lan_ipv6.is_some() {
-            observation.lan_ipv6 = lan_ipv6;
-        }
+        observation.set_lan_addresses(lan_ipv4, lan_ipv6);
     }
 
     /// Whether any joined Machine has reported this LAN address (either family).

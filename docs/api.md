@@ -51,7 +51,7 @@ Authorization: Bearer <access-key>
 }
 ```
 
-成功返回 `200`，无响应体。`lan_ipv4`（IPv4）和 `lan_ipv6`（可选，IPv6）记录后，该 Machine 的心跳被视为集群内请求。首次加入必须带 Access key。
+成功返回 `200`，无响应体。`lan_ipv4`（IPv4）和 `lan_ipv6`（可选，IPv6）记录后，该 Machine 的心跳被视为集群内请求。首次加入必须带 Access key。loopback 和 link-local 地址不算 LAN 地址，会被忽略。
 
 #### `POST /api/v1/machines/{name}/heartbeat`
 
@@ -210,7 +210,7 @@ Service 不存在返回 `404`；尚未分配到 Machine 返回 `409`。
 
 `last_exit_reason` 是最近一次退出的 Instance 的可读原因（例如 `exited with code 42` 或 `killed by signal 9 (SIGKILL)`，未知时为 `null`），即使 Instance 已重启并正在运行也保留，用于在 `service show` 中解释重启原因。
 
-`state.kind` 取值：`waiting`（附 `reason`）、`starting`、`pulling`、`running`、`restarting`（附可读的 `last_exit_reason`）。
+`state.kind` 取值：`waiting`（附 `reason`）、`starting`、`pulling`、`running`、`restarting`（附可读的 `last_exit_reason`：上次退出的原因，或 Instance 无法创建的原因，例如 image 拉取失败）。
 
 ### Volumes
 

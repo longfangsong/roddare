@@ -24,6 +24,7 @@ use super::keeper::{
 };
 use crate::domain::{self, DesiredState, LabelChangeError, ObservedState, ServiceStatus};
 use crate::domain::{DnsEntry, InstanceReport, RoutingPeer, ServiceSpec};
+use crate::infra::network;
 use anyhow::Result;
 use axum::extract::{ConnectInfo, Path, Query, Request, State};
 use axum::http::StatusCode;
@@ -41,9 +42,9 @@ use roddare_sdk::{
     VolumeView, parse_declarations, render_declarations,
 };
 use std::collections::{BTreeMap, HashMap};
-use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
 
 pub type CoordinatorAppServiceRef = Arc<CoordinatorAppService>;
@@ -115,6 +116,8 @@ pub struct CoordinatorAppService {
     logs: tokio::sync::Mutex<LogsQueue>,
     /// The long-lived stream each Machine's Keeper opened to receive commands.
     streams: tokio::sync::Mutex<StreamHub>,
+    /// The hash of the key the Keeper in this process uses, if one was issued.
+    local_keeper_key: OnceLock<String>,
 }
 
 impl CoordinatorAppService {
@@ -127,6 +130,7 @@ impl CoordinatorAppService {
             exec: tokio::sync::Mutex::new(ExecQueue::default()),
             logs: tokio::sync::Mutex::new(LogsQueue::default()),
             streams: tokio::sync::Mutex::new(StreamHub::default()),
+            local_keeper_key: OnceLock::new(),
         }
     }
 
@@ -137,32 +141,30 @@ impl CoordinatorAppService {
     pub async fn is_in_cluster_source(&self, addr: IpAddr) -> bool {
         let desired = self.desired.lock().await;
         let observed = self.observed.lock().await;
-        match addr {
-            IpAddr::V4(v4) => {
-                let octets = v4.octets();
-                if octets[0] == 10
-                    && desired
-                        .machines
-                        .values()
-                        .any(|m| m.subnet_index == Some(octets[1]))
-                {
-                    return true;
-                }
-            }
-            IpAddr::V6(v6) => {
-                if desired.machines.values().any(|m| {
-                    m.subnet_index
-                        .is_some_and(|index| in_cluster_ipv6_subnet(v6, index))
-                }) {
-                    return true;
-                }
-            }
-        }
-        observed.has_lan_address(&addr.to_string())
+        let in_a_subnet = desired
+            .machines
+            .values()
+            .filter_map(|m| m.subnet_index)
+            .any(|index| network::subnet_contains(index, addr));
+        in_a_subnet || observed.has_lan_address(&addr.to_string())
     }
 
-    /// Whether `secret` matches a stored Access key.
+    /// Issue the key the Keeper in this process authenticates with. It connects
+    /// over loopback, which is outside the cluster (ADR 0008), and must keep
+    /// working whichever Access keys the operator revokes. In memory only.
+    pub fn issue_local_keeper_key(&self) -> Result<String> {
+        let secret = domain::random_secret().map_err(anyhow::Error::msg)?;
+        self.local_keeper_key
+            .set(domain::hash_access_key(&secret))
+            .map_err(|_| anyhow::anyhow!("the local Keeper already has a key"))?;
+        Ok(secret)
+    }
+
+    /// Whether `secret` matches a stored Access key or the local Keeper's key.
     pub async fn verify_access_key(&self, secret: &str) -> bool {
+        if self.local_keeper_key.get() == Some(&domain::hash_access_key(secret)) {
+            return true;
+        }
         self.desired
             .lock()
             .await
@@ -297,8 +299,8 @@ impl CoordinatorAppService {
             let own_has_ipv6 = observed.lan_ipv6_of(&self.own_machine).is_some();
             dns_entries.push(DnsEntry {
                 name: COORDINATOR_NAME.to_string(),
-                ipv4: format!("10.{index}.0.1"),
-                ipv6: own_has_ipv6.then(|| format!("fe00:{index}::1")),
+                ipv4: network::gateway_ipv4_for(index),
+                ipv6: own_has_ipv6.then(|| network::gateway_ipv6_for(index)),
             });
             dns_entries.sort_by(|a, b| a.name.cmp(&b.name));
         }
@@ -879,8 +881,8 @@ impl CoordinatorAppService {
             Some(ServiceStatus::Starting) => ServiceStateView::Starting,
             Some(ServiceStatus::Pulling) => ServiceStateView::Pulling,
             Some(ServiceStatus::Running) => ServiceStateView::Running,
-            Some(ServiceStatus::Restarting { last_exit_code }) => ServiceStateView::Restarting {
-                last_exit_reason: last_exit_code.map(domain::exit_reason),
+            Some(ServiceStatus::Restarting { .. }) => ServiceStateView::Restarting {
+                last_exit_reason: domain::last_exit_reason(desired, observed, name),
             },
             None => ServiceStateView::Starting, // unreachable: name comes from the state
         };
@@ -1634,12 +1636,6 @@ async fn revoke_key(
     }
 }
 
-/// Whether `ip` is in Machine `index`'s IPv6 subnet `fe00:<index>::/64`.
-fn in_cluster_ipv6_subnet(addr: Ipv6Addr, index: u8) -> bool {
-    let segments = addr.segments();
-    segments[0] == 0xfe00 && segments[1] == u16::from(index)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1684,6 +1680,68 @@ mod tests {
             !app.is_in_cluster_source("192.168.139.50".parse().unwrap())
                 .await
         );
+    }
+
+    #[tokio::test]
+    async fn only_a_machines_own_subnet_is_in_cluster() {
+        let path = std::env::temp_dir().join(format!(
+            "roddare-coord-subnet-test-{}.json",
+            std::process::id()
+        ));
+        let app = CoordinatorAppService::new(path, DesiredState::default(), "m1".to_string());
+        for n in 1..=10 {
+            app.join(format!("m{n}"), BTreeMap::new(), None, None)
+                .await
+                .unwrap();
+        }
+        let trusted = async |addr: &str| app.is_in_cluster_source(addr.parse().unwrap()).await;
+        assert!(trusted("10.10.0.2").await);
+        assert!(trusted("fe00:10::2").await);
+        // The rest of 10.1.0.0/16 and fe00:1::/32 may be the operator's own LAN.
+        assert!(!trusted("10.1.5.2").await);
+        assert!(!trusted("fe00:1:0:5::2").await);
+        // The hextet 0xa is not Machine 10, and 0x16 is nobody.
+        assert!(!trusted("fe00:a::2").await);
+        assert!(!trusted("fe00:16::2").await);
+    }
+
+    #[tokio::test]
+    async fn the_local_keeper_key_works_without_any_access_key_and_is_never_saved() {
+        let path = std::env::temp_dir().join(format!(
+            "roddare-coord-local-key-test-{}.json",
+            std::process::id()
+        ));
+        let app =
+            CoordinatorAppService::new(path.clone(), DesiredState::default(), "m1".to_string());
+        let key = app.issue_local_keeper_key().unwrap();
+        assert!(app.verify_access_key(&key).await);
+        assert!(!app.verify_access_key("something else").await);
+        app.join("m1".to_string(), BTreeMap::new(), None, None)
+            .await
+            .unwrap();
+        let saved = crate::domain::load(&path).await.unwrap();
+        assert!(saved.access_keys.is_empty());
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_reported_loopback_or_link_local_address_is_not_trusted() {
+        let path = std::env::temp_dir().join(format!(
+            "roddare-coord-loopback-test-{}.json",
+            std::process::id()
+        ));
+        let app = CoordinatorAppService::new(path, DesiredState::default(), "m1".to_string());
+        for (ipv4, ipv6) in [("127.0.0.1", "::1"), ("169.254.1.1", "fe80::1")] {
+            let (v4, v6) = (Some(ipv4.to_string()), Some(ipv6.to_string()));
+            app.join("m1".to_string(), BTreeMap::new(), v4.clone(), v6.clone())
+                .await
+                .unwrap();
+            app.handle_heartbeat("m1".into(), BTreeMap::new(), vec![], v4, v6, vec![])
+                .await
+                .unwrap();
+            assert!(!app.is_in_cluster_source(ipv4.parse().unwrap()).await);
+            assert!(!app.is_in_cluster_source(ipv6.parse().unwrap()).await);
+        }
     }
 
     #[tokio::test]
@@ -1837,14 +1895,9 @@ mod tests {
             DesiredState::default(),
             "m1".to_string(),
         ));
-        app.join(
-            "m1".to_string(),
-            BTreeMap::new(),
-            Some("127.0.0.1".to_string()),
-            None,
-        )
-        .await
-        .unwrap();
+        app.join("m1".to_string(), BTreeMap::new(), None, None)
+            .await
+            .unwrap();
         let spec = ServiceSpec {
             name: "web".to_string(),
             image: "nginx:alpine".to_string(),
@@ -1922,7 +1975,8 @@ mod tests {
             let _ = axum::serve(listener, make).await;
         });
 
-        let client = Client::at(&format!("http://{addr}"));
+        let client =
+            Client::at(&format!("http://{addr}")).access_key(app.issue_local_keeper_key().unwrap());
         let (stdin_tx, stdin_rx) = tokio::sync::mpsc::unbounded_channel();
         stdin_tx.send(b"hello\n".to_vec()).unwrap();
         drop(stdin_tx);
