@@ -1,7 +1,8 @@
 //! The Desired state: what the cluster is asked to maintain, the rules over it
 //! that concern declarations alone (service validation, label changes, subnet
 //! indices). It serialises to the Coordinator's state file. Questions that need
-//! the observed state too live in [`super`].
+//! the observed state too live in [`super::service_status`] and
+//! [`super::addressing`].
 
 use super::placement::{machine_satisfies, missing_secret, pin_of};
 use super::validation::{

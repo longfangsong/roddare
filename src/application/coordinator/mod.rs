@@ -579,26 +579,27 @@ impl CoordinatorAppService {
         desired: &DesiredState,
         observed: &ObservedState,
     ) -> ServiceView {
-        let spec = &desired.services[name].spec;
+        let service = &desired.services[name];
+        let spec = &service.spec;
+        let last_exit_reason = coordinator::last_exit_reason(service, observed);
         let state = match coordinator::service_status(
+            service,
             desired,
             observed,
             &self.reserved_port,
-            name,
             Instant::now(),
         ) {
-            Some(ServiceStatus::Waiting { reason }) => ServiceStateView::Waiting { reason },
-            Some(ServiceStatus::Unknown) => ServiceStateView::Unknown,
-            Some(ServiceStatus::Starting) => ServiceStateView::Starting,
-            Some(ServiceStatus::Pulling) => ServiceStateView::Pulling,
-            Some(ServiceStatus::Running) => ServiceStateView::Running,
-            Some(ServiceStatus::Restarting { .. }) => ServiceStateView::Restarting {
-                last_exit_reason: coordinator::last_exit_reason(desired, observed, name),
+            ServiceStatus::Waiting { reason } => ServiceStateView::Waiting { reason },
+            ServiceStatus::Unknown => ServiceStateView::Unknown,
+            ServiceStatus::Starting => ServiceStateView::Starting,
+            ServiceStatus::Pulling => ServiceStateView::Pulling,
+            ServiceStatus::Running => ServiceStateView::Running,
+            ServiceStatus::Restarting => ServiceStateView::Restarting {
+                last_exit_reason: last_exit_reason.clone(),
             },
-            None => ServiceStateView::Starting, // unreachable: name comes from the state
         };
         // The count outlives the exit: it stays visible while the Instance runs.
-        let restarts = coordinator::restart_count(desired, observed, name).unwrap_or(0);
+        let restarts = coordinator::restart_count(service, observed).unwrap_or(0);
         ServiceView {
             name: spec.name.clone(),
             image: spec.image.clone(),
@@ -611,10 +612,10 @@ impl CoordinatorAppService {
             mounts: spec.mounts.clone(),
             files: spec.files.clone(),
             cap_add: spec.cap_add.clone(),
-            machine: desired.services[name].machine.clone(),
+            machine: service.machine.clone(),
             state,
             restarts,
-            last_exit_reason: coordinator::last_exit_reason(desired, observed, name),
+            last_exit_reason,
         }
     }
 }

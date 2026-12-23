@@ -3,6 +3,7 @@
 
 #[cfg(test)]
 use super::placement::{machine_satisfies, waiting_reason};
+use super::service_status::exit_reason;
 use super::validation::validate_spec;
 use super::*;
 use crate::domain::{
@@ -419,8 +420,14 @@ fn service_status_follows_desired_and_observed() {
     let mut observed = ObservedState::default();
     observed.record_heartbeat("m1".into(), vec![], None, None, Instant::now());
     assert_eq!(
-        service_status(&state, &observed, &elsewhere(), "web", Instant::now()),
-        Some(ServiceStatus::Starting)
+        service_status(
+            &state.services["web"],
+            &state,
+            &observed,
+            &elsewhere(),
+            Instant::now()
+        ),
+        ServiceStatus::Starting
     );
 
     // The Keeper reports a phase.
@@ -441,15 +448,27 @@ fn service_status_follows_desired_and_observed() {
         Instant::now(),
     );
     assert_eq!(
-        service_status(&state, &observed, &elsewhere(), "web", Instant::now()),
-        Some(ServiceStatus::Running)
+        service_status(
+            &state.services["web"],
+            &state,
+            &observed,
+            &elsewhere(),
+            Instant::now()
+        ),
+        ServiceStatus::Running
     );
-    assert_eq!(restart_count(&state, &observed, "web"), Some(2));
+    assert_eq!(restart_count(&state.services["web"], &observed), Some(2));
 
     // Unassigned: waiting with a reason (m1 exists but carries no labels).
     state.services.get_mut("web").unwrap().machine = None;
-    match service_status(&state, &observed, &elsewhere(), "web", Instant::now()) {
-        Some(ServiceStatus::Waiting { .. }) => {}
+    match service_status(
+        &state.services["web"],
+        &state,
+        &observed,
+        &elsewhere(),
+        Instant::now(),
+    ) {
+        ServiceStatus::Waiting { .. } => {}
         other => panic!("expected Waiting, got {other:?}"),
     }
 }
@@ -1683,18 +1702,24 @@ fn a_stale_machine_gets_no_new_service_and_its_own_read_as_unknown() {
     state.create_service(pinned, &elsewhere()).unwrap();
     assert!(!place_unassigned_services(&mut state, &live, &elsewhere()));
     assert_eq!(
-        service_status(&state, &observed, &elsewhere(), "pinned", now),
-        Some(ServiceStatus::Waiting {
+        service_status(
+            &state.services["pinned"],
+            &state,
+            &observed,
+            &elsewhere(),
+            now
+        ),
+        ServiceStatus::Waiting {
             reason: "no heartbeat from m1".into()
-        })
+        }
     );
 
     // A Service that already lives there stays, but nothing vouches for it.
     state.services.get_mut("a").unwrap().machine = Some("m1".into());
     assert!(!place_unassigned_services(&mut state, &live, &elsewhere()));
     assert_eq!(
-        service_status(&state, &observed, &elsewhere(), "a", now),
-        Some(ServiceStatus::Unknown)
+        service_status(&state.services["a"], &state, &observed, &elsewhere(), now),
+        ServiceStatus::Unknown
     );
 }
 
