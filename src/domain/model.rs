@@ -34,10 +34,19 @@ pub struct Volume {
 /// A sensitive value managed apart from Service declarations and referenced by
 /// name. The value is stored by the Coordinator so it can reach Keepers, but is
 /// never returned by an API endpoint.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Secret {
     pub name: String,
     pub value: String,
+}
+
+/// Without the value, so that printing the Desired state cannot leak it.
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Secret")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A Service in the Desired state: its declaration plus where it is assigned.

@@ -41,6 +41,37 @@ pub fn validate_secret_name(name: &str) -> Result<(), String> {
     ))
 }
 
+/// The shape of a name that is only ever a URL path segment: that of
+/// [`valid_name`], plus `.` after the first character, as in a host name.
+fn valid_dotted_name(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
+/// Reject a Machine name the cluster cannot use: its Keeper's heartbeats go to a
+/// URL path that contains it.
+pub fn validate_machine_name(name: &str) -> Result<(), String> {
+    if valid_dotted_name(name) {
+        return Ok(());
+    }
+    Err(format!(
+        "invalid Machine name {name:?}: must match [a-zA-Z0-9][a-zA-Z0-9_.-]*"
+    ))
+}
+
+/// Reject an Access key name the cluster cannot use: the key is revoked through a
+/// URL path that contains it.
+pub fn validate_access_key_name(name: &str) -> Result<(), String> {
+    if valid_dotted_name(name) {
+        return Ok(());
+    }
+    Err(format!(
+        "invalid Access key name {name:?}: must match [a-zA-Z0-9][a-zA-Z0-9_.-]*"
+    ))
+}
+
 /// The first Secret a Service references that does not exist yet, if any.
 pub fn missing_secret<'a>(
     spec: &'a ServiceSpec,

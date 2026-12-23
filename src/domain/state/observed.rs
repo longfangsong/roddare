@@ -3,7 +3,7 @@
 
 use crate::domain::InstanceReport;
 use std::collections::{BTreeSet, HashMap};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, SystemTime};
 
 /// A Machine whose heartbeat is older than this is `stale`: it is given no new
@@ -27,19 +27,21 @@ pub(super) struct MachineObservation {
     pub(super) instances: HashMap<String, InstanceReport>,
     /// The Machine's IPv4 LAN address as reported by its Keeper. Peers route
     /// to this address to reach the Machine's IPv4 subnet (ADR 0006).
-    pub(super) lan_ipv4: Option<String>,
+    pub(super) lan_ipv4: Option<Ipv4Addr>,
     /// The Machine's IPv6 LAN address, when the Machine has one (ADR 0013).
-    pub(super) lan_ipv6: Option<String>,
+    pub(super) lan_ipv6: Option<Ipv6Addr>,
 }
 
 impl MachineObservation {
     /// Take the reported LAN addresses, keeping the known one where a family is
     /// absent or unusable.
     fn set_lan_addresses(&mut self, lan_ipv4: Option<String>, lan_ipv6: Option<String>) {
-        if let Some(ipv4) = lan_ipv4.filter(|a| is_lan_address(a)) {
+        let ipv4 = lan_ipv4.and_then(|a| a.parse::<Ipv4Addr>().ok());
+        if let Some(ipv4) = ipv4.filter(|&a| is_lan_address(a.into())) {
             self.lan_ipv4 = Some(ipv4);
         }
-        if let Some(ipv6) = lan_ipv6.filter(|a| is_lan_address(a)) {
+        let ipv6 = lan_ipv6.and_then(|a| a.parse::<Ipv6Addr>().ok());
+        if let Some(ipv6) = ipv6.filter(|&a| is_lan_address(a.into())) {
             self.lan_ipv6 = Some(ipv6);
         }
     }
@@ -47,13 +49,10 @@ impl MachineObservation {
 
 /// Whether a reported address can be a LAN address: requests from it are trusted
 /// as in-cluster (ADR 0008), so loopback and link-local never qualify.
-fn is_lan_address(addr: &str) -> bool {
-    match addr.parse::<IpAddr>() {
-        Ok(IpAddr::V4(ip)) => !(ip.is_loopback() || ip.is_link_local() || ip.is_unspecified()),
-        Ok(IpAddr::V6(ip)) => {
-            !(ip.is_loopback() || ip.is_unicast_link_local() || ip.is_unspecified())
-        }
-        Err(_) => false,
+fn is_lan_address(addr: IpAddr) -> bool {
+    match addr {
+        IpAddr::V4(ip) => !(ip.is_loopback() || ip.is_link_local() || ip.is_unspecified()),
+        IpAddr::V6(ip) => !(ip.is_loopback() || ip.is_unicast_link_local() || ip.is_unspecified()),
     }
 }
 
@@ -89,10 +88,11 @@ impl ObservedState {
     }
 
     /// Whether any joined Machine has reported this LAN address (either family).
-    pub fn has_lan_address(&self, addr: &str) -> bool {
-        self.machines
-            .values()
-            .any(|o| o.lan_ipv4.as_deref() == Some(addr) || o.lan_ipv6.as_deref() == Some(addr))
+    pub fn has_lan_address(&self, addr: IpAddr) -> bool {
+        self.machines.values().any(|o| match addr {
+            IpAddr::V4(ip) => o.lan_ipv4 == Some(ip),
+            IpAddr::V6(ip) => o.lan_ipv6 == Some(ip),
+        })
     }
 
     pub fn last_heartbeat(&self, machine: &str) -> Option<SystemTime> {
@@ -100,13 +100,13 @@ impl ObservedState {
     }
 
     /// The IPv4 LAN address one Machine's Keeper last reported.
-    pub fn lan_ipv4_of(&self, machine: &str) -> Option<&str> {
-        self.machines.get(machine)?.lan_ipv4.as_deref()
+    pub fn lan_ipv4_of(&self, machine: &str) -> Option<Ipv4Addr> {
+        self.machines.get(machine)?.lan_ipv4
     }
 
     /// The IPv6 LAN address one Machine's Keeper last reported.
-    pub fn lan_ipv6_of(&self, machine: &str) -> Option<&str> {
-        self.machines.get(machine)?.lan_ipv6.as_deref()
+    pub fn lan_ipv6_of(&self, machine: &str) -> Option<Ipv6Addr> {
+        self.machines.get(machine)?.lan_ipv6
     }
 
     /// The Instances one Machine's Keeper has reported, by Service name.

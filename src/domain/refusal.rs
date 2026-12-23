@@ -13,6 +13,18 @@ pub enum Refusal {
     Conflict(String),
 }
 
+impl Refusal {
+    /// The cluster has no `kind` called `name`.
+    pub fn does_not_exist(kind: &str, name: &str) -> Refusal {
+        Refusal::NotFound(format!("{kind} '{name}' does not exist"))
+    }
+
+    /// No Keeper has joined under this Machine name.
+    pub fn has_not_joined(machine: &str) -> Refusal {
+        Refusal::NotFound(format!("Machine '{machine}' has not joined"))
+    }
+}
+
 impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

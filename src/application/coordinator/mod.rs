@@ -77,10 +77,6 @@ impl From<anyhow::Error> for AppError {
     }
 }
 
-fn not_found(kind: &str, name: &str) -> Refusal {
-    Refusal::NotFound(format!("{kind} '{name}' does not exist"))
-}
-
 pub struct CoordinatorAppService {
     state_path: PathBuf,
     /// The Machine this Coordinator runs on: its bridge gateway is advertised
@@ -121,7 +117,7 @@ impl CoordinatorAppService {
             .values()
             .filter_map(|m| m.subnet_index)
             .any(|index| network::subnet_contains(index, addr));
-        in_a_subnet || observed.has_lan_address(&addr.to_string())
+        in_a_subnet || observed.has_lan_address(addr)
     }
 
     /// Issue the key the Keeper in this process authenticates with. It connects
@@ -163,7 +159,7 @@ impl CoordinatorAppService {
             .lock()
             .await
             .lan_ipv4_of(&self.own_machine)
-            .map(str::to_string)
+            .map(|a| a.to_string())
     }
 
     /// This Machine's IPv6 LAN address, once its Keeper has reported it.
@@ -172,7 +168,7 @@ impl CoordinatorAppService {
             .lock()
             .await
             .lan_ipv6_of(&self.own_machine)
-            .map(str::to_string)
+            .map(|a| a.to_string())
     }
 
     pub async fn list_access_keys(&self) -> Vec<AccessKeyView> {
@@ -194,13 +190,8 @@ impl CoordinatorAppService {
 
     /// Revoke an Access key immediately.
     pub async fn revoke_access_key(&self, name: String) -> Result<(), AppError> {
-        self.change(|desired| {
-            desired
-                .revoke_access_key(&name)
-                .then_some(())
-                .ok_or_else(|| not_found("Access key", &name))
-        })
-        .await
+        self.change(|desired| desired.revoke_access_key(&name))
+            .await
     }
 
     // ---- Orchestration ------------------------------------------------------
@@ -233,11 +224,8 @@ impl CoordinatorAppService {
         lan_ipv4: Option<String>,
         lan_ipv6: Option<String>,
     ) -> Result<(), AppError> {
-        self.change(|desired| {
-            desired.join_machine(name.clone(), labels);
-            Ok(())
-        })
-        .await?;
+        self.change(|desired| desired.join_machine(name.clone(), labels))
+            .await?;
         self.observed
             .lock()
             .await
@@ -321,7 +309,7 @@ impl CoordinatorAppService {
         let service = desired
             .services
             .get(name)
-            .ok_or_else(|| not_found("service", name))?;
+            .ok_or_else(|| Refusal::does_not_exist("service", name))?;
         service.machine.clone().ok_or_else(|| {
             Refusal::Conflict(format!("service '{name}' is not assigned to a Machine"))
         })
@@ -379,16 +367,8 @@ impl CoordinatorAppService {
         add: BTreeMap<String, String>,
         remove: Vec<String>,
     ) -> Result<(), AppError> {
-        self.change(|desired| {
-            if desired.apply_label_changes(&name, add, remove)? {
-                Ok(())
-            } else {
-                Err(Refusal::NotFound(format!(
-                    "Machine '{name}' has not joined"
-                )))
-            }
-        })
-        .await
+        self.change(|desired| desired.apply_label_changes(&name, add, remove))
+            .await
     }
 
     /// Declare a Service (domain: `create_service`). A duplicate name is
@@ -404,26 +384,14 @@ impl CoordinatorAppService {
     /// (story 20).
     pub async fn update_service(&self, spec: ServiceSpec) -> Result<ServiceView, AppError> {
         let name = spec.name.clone();
-        self.change(|desired| {
-            desired
-                .update_service(spec)?
-                .then_some(())
-                .ok_or_else(|| not_found("service", &name))
-        })
-        .await?;
+        self.change(|desired| desired.update_service(spec)).await?;
         self.get_service(name).await
     }
 
     /// Remove a Service (domain: `delete_service`). Its Instance is removed by
     /// its Keeper at the next heartbeat. Its Volumes are untouched.
     pub async fn delete_service(&self, name: String) -> Result<(), AppError> {
-        self.change(|desired| {
-            desired
-                .delete_service(&name)
-                .then_some(())
-                .ok_or_else(|| not_found("service", &name))
-        })
-        .await
+        self.change(|desired| desired.delete_service(&name)).await
     }
 
     /// Declare a Volume on a Machine (domain: `create_volume`).
@@ -501,7 +469,7 @@ impl CoordinatorAppService {
     pub async fn get_secret(&self, name: String) -> Result<SecretView, AppError> {
         let desired = self.desired.lock().await;
         if !desired.secrets.contains_key(&name) {
-            return Err(not_found("secret", &name).into());
+            return Err(Refusal::does_not_exist("secret", &name).into());
         }
         Ok(secret_view(&name, &desired))
     }
@@ -519,9 +487,7 @@ impl CoordinatorAppService {
     /// Keepers because their resolved spec changes on the next heartbeat.
     pub async fn update_secret(&self, name: String, value: String) -> Result<SecretView, AppError> {
         self.change(|desired| {
-            if !desired.update_secret(&name, value) {
-                return Err(not_found("secret", &name));
-            }
+            desired.update_secret(&name, value)?;
             Ok(secret_view(&name, desired))
         })
         .await
@@ -530,13 +496,7 @@ impl CoordinatorAppService {
     /// Remove a Secret. Services that referenced it wait until it is created
     /// again.
     pub async fn delete_secret(&self, name: String) -> Result<(), AppError> {
-        self.change(|desired| {
-            desired
-                .delete_secret(&name)
-                .then_some(())
-                .ok_or_else(|| not_found("secret", &name))
-        })
-        .await
+        self.change(|desired| desired.delete_secret(&name)).await
     }
 
     /// Everything `service ls` shows.
@@ -554,7 +514,7 @@ impl CoordinatorAppService {
     pub async fn get_service(&self, name: String) -> Result<ServiceView, AppError> {
         let desired = self.desired.lock().await;
         if !desired.services.contains_key(&name) {
-            return Err(not_found("service", &name).into());
+            return Err(Refusal::does_not_exist("service", &name).into());
         }
         let observed = self.observed.lock().await;
         Ok(self.service_view(&name, &desired, &observed))
@@ -575,8 +535,8 @@ impl CoordinatorAppService {
                 stale: observed.machine_is_stale(name, now),
                 services: desired.service_names_assigned_to(name),
                 subnet_index: desired.machines[name].subnet_index,
-                lan_ipv4: observed.lan_ipv4_of(name).map(str::to_string),
-                lan_ipv6: observed.lan_ipv6_of(name).map(str::to_string),
+                lan_ipv4: observed.lan_ipv4_of(name).map(|a| a.to_string()),
+                lan_ipv6: observed.lan_ipv6_of(name).map(|a| a.to_string()),
             })
             .collect()
     }

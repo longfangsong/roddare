@@ -142,9 +142,6 @@ async fn join(
     State(c): State<CoordinatorAppServiceRef>,
     Json(req): Json<JoinRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    if req.name.trim().is_empty() {
-        return Err(ApiError::bad_request("machine name must not be empty"));
-    }
     c.join(req.name, req.labels, req.lan_ipv4, req.lan_ipv6)
         .await?;
     Ok(StatusCode::OK)
@@ -474,9 +471,6 @@ async fn create_volume(
     State(c): State<CoordinatorAppServiceRef>,
     Json(req): Json<VolumeRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    if req.name.trim().is_empty() || req.machine.trim().is_empty() {
-        return Err(ApiError::bad_request("a Volume needs a name and a Machine"));
-    }
     let view = c.create_volume(req.name, req.machine).await?;
     Ok((StatusCode::CREATED, Json(view)))
 }
@@ -506,9 +500,6 @@ async fn create_secret(
     State(c): State<CoordinatorAppServiceRef>,
     Json(req): Json<SecretRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    if req.name.trim().is_empty() {
-        return Err(ApiError::bad_request("secret name must not be empty"));
-    }
     let view = c.create_secret(req.name, req.value).await?;
     Ok((StatusCode::CREATED, Json(view)))
 }
@@ -583,9 +574,6 @@ async fn create_key(
     State(c): State<CoordinatorAppServiceRef>,
     Json(req): Json<AccessKeyRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    if req.name.trim().is_empty() {
-        return Err(ApiError::bad_request("Access key name must not be empty"));
-    }
     Ok((
         StatusCode::CREATED,
         Json(c.create_access_key(req.name).await?),
