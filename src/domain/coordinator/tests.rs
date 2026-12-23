@@ -496,8 +496,8 @@ fn dns_entries_use_the_instance_bridge_ip_not_the_machine_lan_ip() {
             ipv4: Some("10.1.0.2".into()),
             ipv6: Some("fe00:1::2".into()),
         }],
-        Some("192.168.1.10".into()),
-        Some("fe00::10".into()),
+        Some("192.168.1.10".parse().unwrap()),
+        Some("fe00::10".parse().unwrap()),
         now,
     );
     // m2's instance is not running yet.
@@ -512,8 +512,8 @@ fn dns_entries_use_the_instance_bridge_ip_not_the_machine_lan_ip() {
             ipv4: Some("10.2.0.2".into()),
             ipv6: Some("fe00:2::2".into()),
         }],
-        Some("192.168.1.11".into()),
-        Some("fe00::11".into()),
+        Some("192.168.1.11".parse().unwrap()),
+        Some("fe00::11".parse().unwrap()),
         now,
     );
 
@@ -536,8 +536,8 @@ fn dns_entries_use_the_instance_bridge_ip_not_the_machine_lan_ip() {
             ipv4: Some("10.2.0.2".into()),
             ipv6: Some("fe00:2::2".into()),
         }],
-        Some("192.168.1.11".into()),
-        Some("fe00::11".into()),
+        Some("192.168.1.11".parse().unwrap()),
+        Some("fe00::11".parse().unwrap()),
         now,
     );
     let entries = dns_entries(&state, &observed);
@@ -571,7 +571,7 @@ fn dns_entries_skip_running_instances_with_no_bridge_ip_yet() {
             ipv4: None,
             ipv6: None,
         }],
-        Some("192.168.1.10".into()),
+        Some("192.168.1.10".parse().unwrap()),
         None,
         Instant::now(),
     );
@@ -611,15 +611,15 @@ fn routing_peers_list_every_other_machine_that_has_reported_an_ip() {
     observed.record_heartbeat(
         "m1".into(),
         vec![],
-        Some("192.168.1.10".into()),
-        Some("fe00::10".into()),
+        Some("192.168.1.10".parse().unwrap()),
+        Some("fe00::10".parse().unwrap()),
         now,
     );
     observed.record_heartbeat(
         "m2".into(),
         vec![],
-        Some("192.168.1.11".into()),
-        Some("fe00::11".into()),
+        Some("192.168.1.11".parse().unwrap()),
+        Some("fe00::11".parse().unwrap()),
         now,
     );
 
@@ -1786,7 +1786,7 @@ fn only_what_was_never_reported_is_called_unreported() {
     }
     place(&mut state);
     let mut observed = ObservedState::default();
-    let lan = Some("192.168.1.1".to_string());
+    let lan = Some("192.168.1.1".parse().unwrap());
     observed.record_heartbeat("m1".into(), vec![], lan, None, Instant::now());
 
     assert_eq!(unreported_services(&state, &observed), ["on-m2"]);
@@ -1851,10 +1851,15 @@ fn printing_the_desired_state_does_not_show_a_secret() {
 }
 
 #[test]
-fn a_lan_address_is_kept_by_family_and_compared_by_value() {
+fn a_lan_address_is_kept_until_a_usable_one_replaces_it() {
     let mut observed = ObservedState::default();
-    let ipv6 = || Some("2001:DB8::1".to_string());
-    observed.record_lan_addresses("m1".into(), ipv6(), ipv6());
-    assert_eq!(observed.lan_ipv4_of("m1"), None);
-    assert!(observed.has_lan_address("2001:db8::1".parse().unwrap()));
+    let ipv4 = |a: &str| Some(a.parse().unwrap());
+    observed.record_lan_addresses("m1".into(), ipv4("192.168.1.10"), None);
+    // Neither silence nor an address no peer could reach is news.
+    observed.record_lan_addresses("m1".into(), None, None);
+    observed.record_lan_addresses("m1".into(), ipv4("127.0.0.1"), None);
+    assert_eq!(observed.lan_ipv4_of("m1"), ipv4("192.168.1.10"));
+    observed.record_lan_addresses("m1".into(), ipv4("192.168.1.20"), None);
+    assert_eq!(observed.lan_ipv4_of("m1"), ipv4("192.168.1.20"));
+    assert!(!observed.has_lan_address("192.168.1.10".parse().unwrap()));
 }

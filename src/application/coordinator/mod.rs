@@ -44,7 +44,7 @@ use roddare_sdk::{
     render_declarations,
 };
 use std::collections::BTreeMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
@@ -179,21 +179,13 @@ impl CoordinatorAppService {
     }
 
     /// This Machine's IPv4 LAN address, once its Keeper has reported it.
-    pub async fn own_lan_ipv4(&self) -> Option<String> {
-        self.observed
-            .lock()
-            .await
-            .lan_ipv4_of(&self.own_machine)
-            .map(|a| a.to_string())
+    pub async fn own_lan_ipv4(&self) -> Option<Ipv4Addr> {
+        self.observed.lock().await.lan_ipv4_of(&self.own_machine)
     }
 
     /// This Machine's IPv6 LAN address, once its Keeper has reported it.
-    pub async fn own_lan_ipv6(&self) -> Option<String> {
-        self.observed
-            .lock()
-            .await
-            .lan_ipv6_of(&self.own_machine)
-            .map(|a| a.to_string())
+    pub async fn own_lan_ipv6(&self) -> Option<Ipv6Addr> {
+        self.observed.lock().await.lan_ipv6_of(&self.own_machine)
     }
 
     pub async fn list_access_keys(&self) -> Vec<AccessKeyView> {
@@ -246,8 +238,8 @@ impl CoordinatorAppService {
         &self,
         name: String,
         labels: BTreeMap<String, String>,
-        lan_ipv4: Option<String>,
-        lan_ipv6: Option<String>,
+        lan_ipv4: Option<Ipv4Addr>,
+        lan_ipv6: Option<Ipv6Addr>,
     ) -> Result<(), AppError> {
         self.change(|desired| desired.join_machine(name.clone(), labels))
             .await?;
@@ -269,8 +261,8 @@ impl CoordinatorAppService {
         name: String,
         labels: BTreeMap<String, String>,
         instances: Vec<InstanceReport>,
-        lan_ipv4: Option<String>,
-        lan_ipv6: Option<String>,
+        lan_ipv4: Option<Ipv4Addr>,
+        lan_ipv6: Option<Ipv6Addr>,
         deleted_volumes: Vec<String>,
     ) -> Result<Option<HeartbeatReply>> {
         let mut desired = self.desired.lock().await;

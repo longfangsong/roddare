@@ -195,10 +195,9 @@ pub fn dns_entries(desired: &DesiredState, observed: &ObservedState) -> Vec<DnsE
         .services
         .values()
         .filter_map(|svc| {
-            let machine_name = svc.machine.as_deref()?;
-            let obs = observed.machines.get(machine_name)?;
+            let machine = svc.machine.as_deref()?;
             // Only resolve services whose Instance is actually running.
-            let report = obs.instances.get(&svc.spec.name)?;
+            let report = observed.instances_of(machine).get(&svc.spec.name)?;
             if report.phase != InstancePhase::Running {
                 return None;
             }

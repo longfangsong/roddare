@@ -178,8 +178,8 @@ async fn in_cluster_sources_include_subnets_and_joined_lan_addresses() {
     app.join(
         "m2".to_string(),
         BTreeMap::new(),
-        Some("192.168.139.108".to_string()),
-        Some("2001:db8::10".to_string()),
+        Some("192.168.139.108".parse().unwrap()),
+        Some("2001:db8::10".parse().unwrap()),
     )
     .await
     .unwrap();
@@ -262,8 +262,8 @@ async fn a_reported_loopback_or_link_local_address_is_not_trusted() {
     ));
     let app = CoordinatorAppService::new(path, DesiredState::default(), "m1".to_string(), 7777);
     for (ipv4, ipv6) in [("127.0.0.1", "::1"), ("169.254.1.1", "fe80::1")] {
-        let (v4, v6) = (Some(ipv4.to_string()), Some(ipv6.to_string()));
-        app.join("m1".to_string(), BTreeMap::new(), v4.clone(), v6.clone())
+        let (v4, v6) = (Some(ipv4.parse().unwrap()), Some(ipv6.parse().unwrap()));
+        app.join("m1".to_string(), BTreeMap::new(), v4, v6)
             .await
             .unwrap();
         app.handle_heartbeat("m1".into(), BTreeMap::new(), vec![], v4, v6, vec![])
@@ -550,7 +550,7 @@ async fn heartbeat_dns_entries_include_the_reserved_coordinator_name() {
             BTreeMap::new(),
             Vec::new(),
             None,
-            Some("fe00::1".to_string()),
+            Some("fe00::1".parse().unwrap()),
             Vec::new(),
         )
         .await

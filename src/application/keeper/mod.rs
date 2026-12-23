@@ -44,7 +44,7 @@ use heartbeat::{
 };
 use reconcile::Keeper;
 use std::collections::{BTreeMap, HashMap};
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -176,14 +176,7 @@ pub async fn run(cfg: Config) -> Result<()> {
         eprintln!("roddare: cannot use the last assignment: {e:#}");
         None
     });
-    let mut joined = join(
-        &http,
-        &cfg,
-        &detected,
-        lan_ipv4.as_deref(),
-        lan_ipv6.as_deref(),
-    )
-    .await;
+    let mut joined = join(&http, &cfg, &detected, lan_ipv4, lan_ipv6).await;
     match &joined {
         Ok(()) => {
             eprintln!(
@@ -191,8 +184,8 @@ pub async fn run(cfg: Config) -> Result<()> {
                 cfg.machine,
                 cfg.coordinator,
                 format_labels(&detected),
-                lan_ipv4.as_deref().unwrap_or("-"),
-                lan_ipv6.as_deref().unwrap_or("-")
+                lan_ipv4.map_or("-".to_string(), |a| a.to_string()),
+                lan_ipv6.map_or("-".to_string(), |a| a.to_string())
             );
             // The Coordinator is about to say what to run. If it has just started
             // too, it does not know yet where everything is.
@@ -221,20 +214,11 @@ pub async fn run(cfg: Config) -> Result<()> {
         let cfg = cfg.clone();
         let detected = detected.clone();
         let shared = shared.clone();
-        let lan_ipv4 = lan_ipv4.clone();
-        let lan_ipv6 = lan_ipv6.clone();
         let dns_entries = dns_entries.clone();
         tokio::spawn(async move {
             while joined.is_err() {
                 tokio::time::sleep(HEARTBEAT_INTERVAL).await;
-                joined = join(
-                    &http,
-                    &cfg,
-                    &detected,
-                    lan_ipv4.as_deref(),
-                    lan_ipv6.as_deref(),
-                )
-                .await;
+                joined = join(&http, &cfg, &detected, lan_ipv4, lan_ipv6).await;
                 match &joined {
                     Ok(()) => eprintln!("roddare: joined {}", cfg.coordinator),
                     Err(e) => eprintln!(
@@ -249,8 +233,8 @@ pub async fn run(cfg: Config) -> Result<()> {
                     &cfg,
                     &detected,
                     &shared,
-                    lan_ipv4.as_deref(),
-                    lan_ipv6.as_deref(),
+                    lan_ipv4,
+                    lan_ipv6,
                     &dns_entries,
                 )
                 .await;
@@ -284,7 +268,7 @@ pub async fn run(cfg: Config) -> Result<()> {
     let keeper = Keeper {
         machine: cfg.machine.clone(),
         state_dir: cfg.state_dir.clone(),
-        lan_ipv4: lan_ipv4.clone(),
+        lan_ipv4: lan_ipv4.map(|a| a.to_string()),
         ipv6: lan_ipv6.is_some(),
     };
     // The bridge cannot come up before the first heartbeat: the Coordinator is
@@ -428,11 +412,13 @@ fn detect_arch() -> String {
 
 /// Detect this Machine's IPv4 LAN address by connecting a UDP socket to a
 /// non-routable address. No packet is sent; the OS picks the source interface.
-async fn detect_lan_ipv4() -> Option<String> {
+async fn detect_lan_ipv4() -> Option<Ipv4Addr> {
     let socket = tokio::net::UdpSocket::bind("0.0.0.0:0").await.ok()?;
     socket.connect("8.8.8.8:80").await.ok()?;
-    let addr = socket.local_addr().ok()?;
-    Some(addr.ip().to_string())
+    match socket.local_addr().ok()?.ip() {
+        IpAddr::V4(ip) => Some(ip),
+        IpAddr::V6(_) => None,
+    }
 }
 
 /// Detect this Machine's stable, non-temporary IPv6 LAN address (ADR 0013).
@@ -441,7 +427,7 @@ async fn detect_lan_ipv4() -> Option<String> {
 /// this enumerates addresses instead: it uses the interface chosen for an
 /// outbound route when possible, ignores link-local/temporary/tentative/
 /// deprecated addresses, prefers a ULA, and falls back to global unicast.
-fn detect_lan_ipv6() -> Option<String> {
+fn detect_lan_ipv6() -> Option<Ipv6Addr> {
     let out = std::process::Command::new("ip")
         .args(["-j", "-6", "addr", "show"])
         .output()
@@ -459,7 +445,7 @@ fn detect_lan_ipv6() -> Option<String> {
 fn pick_ipv6_lan_address(
     interfaces: &serde_json::Value,
     preferred_iface: Option<&str>,
-) -> Option<String> {
+) -> Option<Ipv6Addr> {
     let mut candidates: Vec<(bool, String, Ipv6Addr)> = Vec::new();
     for iface in interfaces.as_array()? {
         let name = iface.get("ifname").and_then(|v| v.as_str()).unwrap_or("");
@@ -510,7 +496,7 @@ fn pick_ipv6_lan_address(
     }
     // ULA first (operator-provided and independent of ISP prefixes), then global.
     candidates.sort_by_key(|(is_ula, _, _)| !*is_ula);
-    candidates.first().map(|(_, _, ipv6)| ipv6.to_string())
+    candidates.first().map(|(_, _, ipv6)| *ipv6)
 }
 
 /// The interface the kernel would use for an outbound IPv6 route, falling back
@@ -558,8 +544,8 @@ mod tests {
             ]}
         ]);
         assert_eq!(
-            pick_ipv6_lan_address(&json, Some("eth0")).as_deref(),
-            Some("fd12:3456::10")
+            pick_ipv6_lan_address(&json, Some("eth0")),
+            Some("fd12:3456::10".parse().unwrap())
         );
         // Without a ULA, the stable global address is chosen, never a
         // temporary/deprecated/link-local one.
@@ -570,8 +556,8 @@ mod tests {
             ]}
         ]);
         assert_eq!(
-            pick_ipv6_lan_address(&no_ula, None).as_deref(),
-            Some("2001:db8::10")
+            pick_ipv6_lan_address(&no_ula, None),
+            Some("2001:db8::10".parse().unwrap())
         );
         // Nothing suitable: an IPv4-only Machine.
         let none = serde_json::json!([
