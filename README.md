@@ -106,4 +106,5 @@ The command line is only a client of the Coordinator's HTTP/JSON API, so everyth
 ## Testing
 
 - Unit tests: `cargo test`
-- End-to-end verification runs against real Machines by hand; see the ADRs in `docs/adr/` for what each change was validated against. The gateway scenarios (`scripts/e2e/scenarios/gateway_*.py`) also need `cargo build --release -p roddare-gateway`.
+- End-to-end scenarios: `scripts/e2e-docker.sh` runs every scenario in `scripts/e2e/scenarios/`, each in a Docker container of its own, so it needs no root and leaves the host's network alone. Build first with `cargo build --release --workspace`; name scenarios to run only those.
+- On a Machine set aside for it, `sudo scripts/e2e.py` runs the same scenarios directly on the host. It needs `runc`, `nftables` and `iproute2`, and must not share the host with an installed roddare.

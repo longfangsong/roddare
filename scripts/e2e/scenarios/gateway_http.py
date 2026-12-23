@@ -141,7 +141,8 @@ def main() -> None:
         print("PASS: an unreachable backend returns 502")
 
         status, headers, _ = request("secure.test")
-        if status != 301 or headers.get("Location") != "https://secure.test/":
+        location = {k.lower(): v for k, v in headers.items()}.get("location")
+        if status != 301 or location != f"https://secure.test:{HTTPS_PORT}/":
             lib.fail(f"secure.test did not redirect to HTTPS (status {status}, headers {headers})")
         status, _, _ = wait_status("secure.test", 200, https=True)
         print("PASS: HTTP redirects to HTTPS and the gateway terminates TLS")

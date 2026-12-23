@@ -16,18 +16,17 @@ def main() -> None:
     lib.roddare("service", "run", "web1", "--image", "nginx:alpine")
     lib.wait_service_state("web1", "running", 60)
 
-    old_id = lib.docker("inspect", "-f", "{{.Id}}", "roddare-web1").stdout.strip()
+    old = lib.running_instance("web1")
     lib.roddare("service", "run", "web1", "--image", "httpd:alpine")
     lib.retry(
         90,
-        "web1 running on new image",
-        lambda: lib.docker("inspect", "-f", "{{.Config.Image}}", "roddare-web1").stdout.strip()
-        == "httpd:alpine",
+        "web1 running as a new Instance",
+        lambda: lib.instance("web1") not in (None, old),
     )
-    new_id = lib.docker("inspect", "-f", "{{.Id}}", "roddare-web1").stdout.strip()
-    if old_id == new_id:
-        lib.fail("container was not replaced (same id)")
-    print(f"PASS: Instance replaced ({old_id} -> {new_id})")
+    # The program itself changed, not only the declaration.
+    if lib.runc("exec", "web1", "sh", "-c", "command -v httpd", check=False).returncode != 0:
+        lib.fail("the new Instance does not run the new image")
+    print("PASS: Instance replaced and running httpd")
 
 
 if __name__ == "__main__":

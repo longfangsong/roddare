@@ -62,7 +62,25 @@ def main() -> None:
         "reader removed",
         lambda: not lib.service_line("reader"),
     )
+    data = lib.volume_dir("m1", "data")
+    if not (data / "marker").exists():
+        lib.fail(f"no data at {data} before volume rm")
+
+    # A file cannot move a Volume: its old Machine would lose the data.
+    moved = lib.WORK / "moved.yml"
+    moved.write_text("kind: volume\nname: data\nmachine: m2\n")
+    if lib.roddare("apply", "-f", str(moved), check=False).returncode == 0:
+        lib.fail("apply moved a Volume to another Machine")
+    print("PASS: a declaration file cannot move a Volume")
+
+    # A directory no Volume accounts for is somebody's data.
+    unknown = lib.volume_dir("m1", "unknown")
+    unknown.mkdir()
     lib.roddare("volume", "rm", "data")
+    lib.retry(30, "the removed Volume's data is deleted", lambda: not data.exists())
+    if not unknown.exists():
+        lib.fail("the Keeper deleted a directory nobody asked it to delete")
+    print("PASS: volume rm deleted that Volume's data and nothing else")
     print("PASS: volume rm refused while in use, allowed once free")
 
 
