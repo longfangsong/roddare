@@ -18,7 +18,6 @@
 //! the upstream over TCP (address lookups for the cluster never truncate).
 
 use anyhow::{Context, Result};
-use roddare_wire::dns::{self, CLASS_IN, TYPE_A, TYPE_AAAA, TYPE_ANY};
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, RwLock};
@@ -35,6 +34,16 @@ pub const PORT: u16 = 53;
 /// How long a client may cache a cluster answer. Short because the mapping
 /// changes with every heartbeat (an Instance replaced gets a new address).
 const TTL_SECS: u32 = 5;
+
+const HEADER_LEN: usize = 12;
+const LABEL_LENGTH_MASK: u8 = 0xc0;
+const LABEL_POINTER: u8 = 0xc0;
+const POINTER_OFFSET_MASK: u8 = 0x3f;
+
+const TYPE_A: u16 = 1;
+const TYPE_AAAA: u16 = 28;
+const TYPE_ANY: u16 = 255;
+const CLASS_IN: u16 = 1;
 
 const RCODE_NOERROR: u8 = 0;
 const RCODE_NXDOMAIN: u8 = 3;
@@ -141,11 +150,18 @@ async fn handle_tcp(mut stream: TcpStream, entries: &Entries, upstream: IpAddr) 
 fn read_upstream() -> Result<IpAddr> {
     let text = std::fs::read_to_string("/etc/resolv.conf")
         .context("reading /etc/resolv.conf for the upstream resolver")?;
-    dns::resolvers_from_conf(&text)
-        .into_iter()
-        .next()
-        .map(|server| server.ip())
-        .context("no nameserver line in /etc/resolv.conf")
+    first_nameserver(&text).context("no nameserver line in /etc/resolv.conf")
+}
+
+/// The first `nameserver` line of a resolv.conf that holds an IP address.
+fn first_nameserver(resolv_conf: &str) -> Option<IpAddr> {
+    resolv_conf.lines().find_map(|line| {
+        let mut fields = line.split_whitespace();
+        if fields.next() != Some("nameserver") {
+            return None;
+        }
+        fields.next()?.parse().ok()
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -173,7 +189,7 @@ async fn answer_with(
     upstream: IpAddr,
     transport: Transport,
 ) -> Option<Vec<u8>> {
-    let (name, qtype, qclass, question_end) = dns::parse_question(query)?;
+    let (name, qtype, qclass, question_end) = parse_question(query)?;
     if qclass != CLASS_IN {
         return Some(build_reply(query, question_end, RCODE_REFUSED, &[]));
     }
@@ -208,6 +224,50 @@ async fn answer_with(
         _ => Vec::new(),
     };
     Some(build_reply(query, question_end, RCODE_NOERROR, &answers))
+}
+
+/// The name at `pos`, following compression pointers, and the position just
+/// past it.
+fn read_name(buf: &[u8], pos: usize) -> Option<(String, usize)> {
+    let mut labels = Vec::new();
+    let mut pos = pos;
+    let mut end = None;
+    let mut jumps = 0;
+    loop {
+        let len = *buf.get(pos)?;
+        if len == 0 {
+            return Some((labels.join("."), end.unwrap_or(pos + 1)));
+        }
+        if len & LABEL_LENGTH_MASK == LABEL_POINTER {
+            let low = *buf.get(pos + 1)?;
+            let pointer = (((len & POINTER_OFFSET_MASK) as usize) << 8) | low as usize;
+            end.get_or_insert(pos + 2);
+            jumps += 1;
+            if jumps > 16 {
+                return None;
+            }
+            pos = pointer;
+            continue;
+        }
+        if len & LABEL_LENGTH_MASK != 0 {
+            return None;
+        }
+        let label = buf.get(pos + 1..pos + 1 + len as usize)?;
+        labels.push(String::from_utf8_lossy(label).to_string());
+        pos += 1 + len as usize;
+    }
+}
+
+/// Parse the question section of a query: `(lowercased name, qtype, qclass,
+/// offset just past the question)`. A malformed packet yields `None`.
+fn parse_question(packet: &[u8]) -> Option<(String, u16, u16, usize)> {
+    if packet.len() < HEADER_LEN {
+        return None;
+    }
+    let (name, end) = read_name(packet, HEADER_LEN)?;
+    let qtype = u16::from_be_bytes([*packet.get(end)?, *packet.get(end + 1)?]);
+    let qclass = u16::from_be_bytes([*packet.get(end + 2)?, *packet.get(end + 3)?]);
+    Some((name.to_lowercase(), qtype, qclass, end + 4))
 }
 
 /// The Service a name inside the cluster suffix names: `web.roddare` →
@@ -311,8 +371,22 @@ async fn forward_tcp(query: &[u8], upstream: SocketAddr) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
 
+    /// One query packet with one question and no records. The recursion-desired
+    /// bit is set so recursive resolvers answer it.
     fn query(name: &str, qtype: u16) -> Vec<u8> {
-        dns::build_query(0x1234, name, qtype)
+        let mut packet = Vec::with_capacity(64);
+        packet.extend_from_slice(&0x1234u16.to_be_bytes());
+        packet.extend_from_slice(&0x0100u16.to_be_bytes()); // recursion desired
+        packet.extend_from_slice(&1u16.to_be_bytes()); // one question
+        packet.extend_from_slice(&[0; 6]); // no answers, authority or additional
+        for label in name.trim_end_matches('.').split('.') {
+            packet.push(label.len() as u8);
+            packet.extend_from_slice(label.as_bytes());
+        }
+        packet.push(0);
+        packet.extend_from_slice(&qtype.to_be_bytes());
+        packet.extend_from_slice(&CLASS_IN.to_be_bytes());
+        packet
     }
 
     fn entries(pairs: &[(&str, &str, Option<&str>)]) -> Entries {
@@ -335,7 +409,7 @@ mod tests {
     #[test]
     fn parses_the_question_section() {
         let pkt = query("Web.Roddare", TYPE_A);
-        let (name, qtype, qclass, end) = dns::parse_question(&pkt).unwrap();
+        let (name, qtype, qclass, end) = parse_question(&pkt).unwrap();
         assert_eq!(name, "web.roddare");
         assert_eq!(qtype, TYPE_A);
         assert_eq!(qclass, CLASS_IN);
@@ -425,13 +499,21 @@ mod tests {
     }
 
     #[test]
+    fn the_upstream_is_the_first_usable_nameserver() {
+        let conf = "search lan\n# nameserver 8.8.8.8\nnameserver nonsense\n\
+                    nameserver 2001:db8::1\nnameserver 10.1.0.1\n";
+        assert_eq!(first_nameserver(conf), Some("2001:db8::1".parse().unwrap()));
+        assert_eq!(first_nameserver("search lan\n"), None);
+    }
+
+    #[test]
     fn malformed_packets_are_dropped_not_panicked_on() {
-        assert!(dns::parse_question(&[]).is_none());
-        assert!(dns::parse_question(&[0u8; 11]).is_none());
+        assert!(parse_question(&[]).is_none());
+        assert!(parse_question(&[0u8; 11]).is_none());
         // Truncated question name.
         let mut pkt = query("web.roddare", TYPE_A);
         pkt.truncate(15);
-        assert!(dns::parse_question(&pkt).is_none());
+        assert!(parse_question(&pkt).is_none());
     }
 
     #[test]
@@ -510,7 +592,7 @@ mod tests {
             });
             let reply = forward_udp(&q, addr).await.unwrap();
             responder.await.unwrap();
-            assert!(dns::is_truncated(&reply));
+            assert!(reply[2] & 0x02 != 0, "TC is relayed");
         });
     }
 }

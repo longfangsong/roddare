@@ -3,13 +3,13 @@
 use crate::certs::{PemPair, ensure_dir};
 use crate::config::{ChallengeMode, ResolvedAcme};
 use crate::dns::DnsHooks;
+use crate::private_file::{make_private, write_private};
 use crate::propagation::TxtPropagation;
 use anyhow::{Context, Result, bail};
 use instant_acme::{
     Account, AccountCredentials, AuthorizationStatus, ChallengeType, Identifier, NewAccount,
     NewOrder, OrderStatus, RetryPolicy,
 };
-use roddare_wire::private_file::{make_private, write_private};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -147,10 +147,14 @@ pub async fn issue_certificate(
                     // A fixed sleep is not enough: the provider may publish
                     // slowly, and the CA validates the moment we say the
                     // challenge is ready. Wait until the record is visible.
-                    if !TxtPropagation::system()
-                        .wait_for_txt(&record_name, &value)
-                        .await
-                    {
+                    let visible = match TxtPropagation::system() {
+                        Ok(propagation) => propagation.wait_for_txt(&record_name, &value).await,
+                        Err(e) => {
+                            log!("cannot check TXT record {record_name}: {e:#}");
+                            false
+                        }
+                    };
+                    if !visible {
                         log!(
                             "TXT record {record_name} not confirmed visible; asking the CA anyway"
                         );

@@ -2,105 +2,122 @@
 //! TXT record before asking it to validate.
 //!
 //! The check is its own module with a `Resolver` seam so the behaviour can be
-//! tested at the `TxtPropagation` interface with a fake resolver instead of a
-//! real `/etc/resolv.conf` and UDP port 53.
+//! tested at the `TxtPropagation` interface with a fake resolver instead of
+//! real nameservers.
 
-use anyhow::{Context, Result, bail};
-use roddare_wire::dns::{self, TYPE_A, TYPE_AAAA, TYPE_NS, TYPE_TXT};
+use anyhow::{Context, Result};
+use hickory_resolver::TokioResolver;
+use hickory_resolver::config::{NameServerConfig, ResolveHosts, ResolverConfig, ResolverOpts};
+use hickory_resolver::net::runtime::TokioRuntimeProvider;
+use hickory_resolver::proto::rr::{Name, RData};
 use std::future::Future;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::pin::Pin;
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::net::IpAddr;
 use std::time::Duration;
 
 const DNS_PROPAGATION_TIMEOUT: Duration = Duration::from_secs(120);
 const DNS_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const DNS_QUERY_TIMEOUT: Duration = Duration::from_secs(3);
-const FIRST_TXID: u16 = 0x2d21;
 
-pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
-
-/// Where DNS queries go: recursive lookups (NS discovery) and direct queries to
-/// a zone's authoritative nameservers.
+/// The DNS lookups the check needs: finding a zone's authoritative nameservers
+/// through the system's resolvers, and asking one of them directly. A name that
+/// has no such records is an error or an empty list; the check treats both alike.
 pub trait Resolver: Send + Sync {
-    fn recursive_query<'a>(&'a self, name: &'a str, qtype: u16) -> BoxFuture<'a, Result<Vec<u8>>>;
-    fn authoritative_query<'a>(
-        &'a self,
+    /// The names of `zone`'s nameservers.
+    fn nameservers(&self, zone: &str) -> impl Future<Output = Result<Vec<String>>> + Send;
+    /// The IPv4 and IPv6 addresses of `host`.
+    fn addresses(&self, host: &str) -> impl Future<Output = Result<Vec<IpAddr>>> + Send;
+    /// The TXT values at `name` as `server` itself serves them now, never from a
+    /// cache.
+    fn txt_values(
+        &self,
         server: IpAddr,
-        name: &'a str,
-        qtype: u16,
-    ) -> BoxFuture<'a, Result<Vec<u8>>>;
+        name: &str,
+    ) -> impl Future<Output = Result<Vec<String>>> + Send;
 }
 
-/// The real resolver: `/etc/resolv.conf` for recursive queries, UDP port 53
-/// for everything.
+/// The real resolver: the nameservers of `/etc/resolv.conf` for finding a zone's
+/// nameservers, which are then queried directly.
 pub struct SystemResolver {
-    recursive: Vec<SocketAddr>,
+    recursive: TokioResolver,
 }
 
 impl SystemResolver {
-    pub fn from_system() -> Self {
-        let text = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
-        Self::from_resolv_conf(&text)
-    }
-
-    pub fn from_resolv_conf(text: &str) -> Self {
-        SystemResolver {
-            recursive: dns::resolvers_from_conf(text),
-        }
+    pub fn from_system() -> Result<Self> {
+        let mut builder =
+            TokioResolver::builder_tokio().context("reading the system's DNS configuration")?;
+        set_query_options(builder.options_mut());
+        Ok(SystemResolver {
+            recursive: builder.build().context("building the DNS resolver")?,
+        })
     }
 }
 
 impl Resolver for SystemResolver {
-    fn recursive_query<'a>(&'a self, name: &'a str, qtype: u16) -> BoxFuture<'a, Result<Vec<u8>>> {
-        Box::pin(async move {
-            if self.recursive.is_empty() {
-                bail!("no nameserver in /etc/resolv.conf");
-            }
-            let mut last_err = None;
-            for server in &self.recursive {
-                match query_udp(*server, name, qtype).await {
-                    Ok(buf) => return Ok(buf),
-                    Err(e) => last_err = Some(e),
-                }
-            }
-            Err(last_err.unwrap_or_else(|| anyhow::anyhow!("no nameserver answered")))
-        })
+    async fn nameservers(&self, zone: &str) -> Result<Vec<String>> {
+        let lookup = self.recursive.ns_lookup(absolute(zone)?).await?;
+        Ok(lookup
+            .answers()
+            .iter()
+            .filter_map(|record| match &record.data {
+                RData::NS(ns) => Some(ns.0.to_string()),
+                _ => None,
+            })
+            .collect())
     }
 
-    fn authoritative_query<'a>(
-        &'a self,
-        server: IpAddr,
-        name: &'a str,
-        qtype: u16,
-    ) -> BoxFuture<'a, Result<Vec<u8>>> {
-        Box::pin(query_udp(SocketAddr::new(server, 53), name, qtype))
+    async fn addresses(&self, host: &str) -> Result<Vec<IpAddr>> {
+        let host = absolute(host)?;
+        let (ipv4, ipv6) = tokio::join!(
+            self.recursive.ipv4_lookup(host.clone()),
+            self.recursive.ipv6_lookup(host)
+        );
+        // Most hosts lack one family, which must not hide the other.
+        Ok([ipv4, ipv6]
+            .iter()
+            .flatten()
+            .flat_map(|lookup| lookup.answers())
+            .filter_map(|record| record.data.ip_addr())
+            .collect())
+    }
+
+    async fn txt_values(&self, server: IpAddr, name: &str) -> Result<Vec<String>> {
+        txt_values_from(NameServerConfig::udp_and_tcp(server), name).await
     }
 }
 
-static NEXT_TXID: AtomicU16 = AtomicU16::new(FIRST_TXID);
+async fn txt_values_from(server: NameServerConfig, name: &str) -> Result<Vec<String>> {
+    let config = ResolverConfig::from_name_servers(vec![server]);
+    let mut builder = TokioResolver::builder_with_config(config, TokioRuntimeProvider::default());
+    set_query_options(builder.options_mut());
+    // The check polls, so the next poll is the retry.
+    builder.options_mut().attempts = 0;
+    let resolver = builder.build().context("building the DNS resolver")?;
+    let lookup = resolver.txt_lookup(absolute(name)?).await?;
+    Ok(lookup
+        .answers()
+        .iter()
+        .filter_map(|record| match &record.data {
+            // One value may be split over several strings.
+            RData::TXT(txt) => Some(String::from_utf8_lossy(&txt.txt_data.concat()).into_owned()),
+            _ => None,
+        })
+        .collect())
+}
 
-async fn query_udp(server: SocketAddr, name: &str, qtype: u16) -> Result<Vec<u8>> {
-    let socket = tokio::net::UdpSocket::bind(match server {
-        SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
-        SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
-    })
-    .await
-    .context("binding a socket for the DNS-01 check")?;
-    let txid = NEXT_TXID.fetch_add(1, Ordering::Relaxed);
-    socket
-        .send_to(&dns::build_query(txid, name, qtype), server)
-        .await
-        .with_context(|| format!("asking {server} for {name}"))?;
-    let mut buf = vec![0u8; 4096];
-    let len = tokio::time::timeout(DNS_QUERY_TIMEOUT, socket.recv(&mut buf))
-        .await
-        .with_context(|| format!("waiting for the answer from {server}"))??;
-    buf.truncate(len);
-    if dns::is_truncated(&buf) {
-        bail!("truncated DNS answer from {server} for {name}");
-    }
-    Ok(buf)
+/// Only DNS counts, and only as it is now: a cached "no such record" would hide
+/// a record published a moment later.
+fn set_query_options(options: &mut ResolverOpts) {
+    options.timeout = DNS_QUERY_TIMEOUT;
+    options.cache_size = 0;
+    options.use_hosts_file = ResolveHosts::Never;
+}
+
+/// `name` as an absolute name, so that no search domain is appended to it: an
+/// Instance's resolv.conf has the cluster domain as one.
+fn absolute(name: &str) -> Result<Name> {
+    let mut name = Name::from_utf8(name).with_context(|| format!("invalid DNS name {name:?}"))?;
+    name.set_fqdn(true);
+    Ok(name)
 }
 
 /// Poll a zone's authoritative nameservers until `value` is served as the TXT
@@ -139,11 +156,7 @@ impl<R: Resolver> TxtPropagation<R> {
         let deadline = tokio::time::Instant::now() + self.timeout;
         loop {
             for server in &servers {
-                if let Ok(buf) = self
-                    .resolver
-                    .authoritative_query(*server, record_name, TYPE_TXT)
-                    .await
-                    && let Some(values) = dns::txt_values(&buf)
+                if let Ok(values) = self.resolver.txt_values(*server, record_name).await
                     && values.iter().any(|v| v == value)
                 {
                     return true;
@@ -162,24 +175,12 @@ impl<R: Resolver> TxtPropagation<R> {
         let labels: Vec<&str> = name.trim_end_matches('.').split('.').collect();
         for start in 1..labels.len() {
             let zone = labels[start..].join(".");
-            let Ok(buf) = self.resolver.recursive_query(&zone, TYPE_NS).await else {
+            let Ok(nameservers) = self.resolver.nameservers(&zone).await else {
                 continue;
             };
             let mut servers = Vec::new();
-            for ns in dns::names(&buf, TYPE_NS).unwrap_or_default() {
-                for qtype in [TYPE_A, TYPE_AAAA] {
-                    let Ok(buf) = self.resolver.recursive_query(&ns, qtype).await else {
-                        continue;
-                    };
-                    for answer in dns::answers(&buf).unwrap_or_default() {
-                        if answer.rtype == qtype
-                            && let Some(ip) =
-                                dns::ip_from(&buf[answer.offset..answer.offset + answer.len])
-                        {
-                            servers.push(ip);
-                        }
-                    }
-                }
+            for ns in nameservers {
+                servers.extend(self.resolver.addresses(&ns).await.unwrap_or_default());
             }
             if !servers.is_empty() {
                 return servers;
@@ -190,38 +191,19 @@ impl<R: Resolver> TxtPropagation<R> {
 }
 
 impl TxtPropagation<SystemResolver> {
-    pub fn system() -> Self {
-        TxtPropagation::new(SystemResolver::from_system())
+    pub fn system() -> Result<Self> {
+        Ok(TxtPropagation::new(SystemResolver::from_system()?))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::bail;
+    use std::net::Ipv4Addr;
     use std::sync::Mutex;
 
-    /// A response for one question carrying one answer record: header,
-    /// question, then the answer whose owner name is a compression pointer
-    /// back to the question.
-    fn response(question: &str, qtype: u16, rtype: u16, data: &[u8]) -> Vec<u8> {
-        let mut buf = dns::build_query(0x2d21, question, qtype);
-        buf[2] = 0x81; // response, recursion available
-        buf[3] = 0x80;
-        buf[7] = 1; // one answer
-        buf.extend_from_slice(&[0xc0, 0x0c]); // pointer to the question name
-        buf.extend_from_slice(&rtype.to_be_bytes());
-        buf.extend_from_slice(&dns::CLASS_IN.to_be_bytes());
-        buf.extend_from_slice(&[0; 4]); // TTL
-        buf.extend_from_slice(&(data.len() as u16).to_be_bytes());
-        buf.extend_from_slice(data);
-        buf
-    }
-
-    fn txt(value: &str) -> Vec<u8> {
-        let mut data = vec![value.len() as u8];
-        data.extend_from_slice(value.as_bytes());
-        data
-    }
+    const NAMESERVER: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7));
 
     struct FakeResolver {
         /// How many TXT queries return an empty answer before the value appears.
@@ -239,47 +221,26 @@ mod tests {
     }
 
     impl Resolver for FakeResolver {
-        fn recursive_query<'a>(
-            &'a self,
-            name: &'a str,
-            qtype: u16,
-        ) -> BoxFuture<'a, Result<Vec<u8>>> {
-            Box::pin(async move {
-                match (name, qtype) {
-                    ("example.com", TYPE_NS) => {
-                        let mut data = vec![2, b'n', b's'];
-                        data.extend_from_slice(&[0xc0, 0x0c]);
-                        Ok(response("example.com", TYPE_NS, TYPE_NS, &data))
-                    }
-                    ("ns.example.com", TYPE_A) => {
-                        Ok(response("ns.example.com", TYPE_A, TYPE_A, &[192, 0, 2, 7]))
-                    }
-                    _ => bail!("unexpected recursive query {name} {qtype}"),
-                }
-            })
+        async fn nameservers(&self, zone: &str) -> Result<Vec<String>> {
+            match zone {
+                "example.com" => Ok(vec!["ns.example.com.".to_string()]),
+                _ => bail!("no nameservers for {zone}"),
+            }
         }
 
-        fn authoritative_query<'a>(
-            &'a self,
-            server: IpAddr,
-            name: &'a str,
-            qtype: u16,
-        ) -> BoxFuture<'a, Result<Vec<u8>>> {
-            Box::pin(async move {
-                assert_eq!(server, IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7)));
-                if qtype != TYPE_TXT {
-                    bail!("unexpected authoritative query type {qtype}");
-                }
-                let mut polls = self.txt_polls.lock().unwrap();
-                *polls += 1;
-                if *polls <= self.empty_txt_polls {
-                    let empty = response(name, TYPE_TXT, TYPE_TXT, &[]);
-                    // A record with empty data: answers() sees it, txt_values
-                    // returns "" which is not the value we are waiting for.
-                    return Ok(empty);
-                }
-                Ok(response(name, TYPE_TXT, TYPE_TXT, &txt("value")))
-            })
+        async fn addresses(&self, host: &str) -> Result<Vec<IpAddr>> {
+            assert_eq!(host, "ns.example.com.");
+            Ok(vec![NAMESERVER])
+        }
+
+        async fn txt_values(&self, server: IpAddr, _name: &str) -> Result<Vec<String>> {
+            assert_eq!(server, NAMESERVER);
+            let mut polls = self.txt_polls.lock().unwrap();
+            *polls += 1;
+            if *polls <= self.empty_txt_polls {
+                return Ok(Vec::new());
+            }
+            Ok(vec!["another challenge".to_string(), "value".to_string()])
         }
     }
 
@@ -305,6 +266,32 @@ mod tests {
             !propagation
                 .wait_for_txt("_acme-challenge.example.com", "value")
                 .await
+        );
+    }
+
+    #[tokio::test]
+    async fn a_txt_value_split_over_several_strings_is_one_value() {
+        let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut config = NameServerConfig::udp(Ipv4Addr::LOCALHOST.into());
+        config.connections[0].port = server.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let (_, client) = server.recv_from(&mut buf).await.unwrap();
+            let question_len = b"\x0f_acme-challenge\x07example\x03com\x00".len() + 4;
+            // The query's ID and question, as a response with one answer.
+            let mut reply = buf[..12 + question_len].to_vec();
+            reply[2..12].copy_from_slice(&[0x84, 0, 0, 1, 0, 1, 0, 0, 0, 0]);
+            // The question's name, TXT, IN, no TTL, 7 bytes: "val" and "ue".
+            reply.extend_from_slice(
+                b"\xc0\x0c\x00\x10\x00\x01\x00\x00\x00\x00\x00\x07\x03val\x02ue",
+            );
+            server.send_to(&reply, client).await.unwrap();
+        });
+        assert_eq!(
+            txt_values_from(config, "_acme-challenge.example.com")
+                .await
+                .unwrap(),
+            vec!["value"]
         );
     }
 }

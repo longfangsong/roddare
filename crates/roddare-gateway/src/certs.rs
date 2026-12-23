@@ -2,12 +2,10 @@
 
 use crate::config::CertPaths;
 use crate::domain;
+use crate::private_file::{make_private, write_private};
 use anyhow::{Context, Result, bail};
-use roddare_wire::pem;
-use roddare_wire::private_file::{make_private, write_private};
-use rustls::pki_types::{
-    CertificateDer, PrivateKeyDer, PrivatePkcs1KeyDer, PrivatePkcs8KeyDer, PrivateSec1KeyDer,
-};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use sanitise_file_name::{Options, sanitise_with_options};
@@ -60,43 +58,26 @@ pub fn renewal_due(not_before: SystemTime, not_after: SystemTime, now: SystemTim
     remaining < total / 3
 }
 
+/// A certificate chain and its private key, ready for serving. A key that does
+/// not belong to the certificate is an error here, not at a client's handshake.
 pub fn parse_certified_key(cert_pem: &str, key_pem: &str) -> Result<Arc<CertifiedKey>> {
-    let certs: Vec<CertificateDer<'static>> = pem::blocks(cert_pem, "CERTIFICATE")
-        .into_iter()
-        .map(CertificateDer::from)
-        .collect();
+    let certs = CertificateDer::pem_slice_iter(cert_pem.as_bytes())
+        .collect::<Result<Vec<_>, _>>()
+        .context("reading certificate PEM")?;
     if certs.is_empty() {
         bail!("no CERTIFICATE block in certificate PEM");
     }
-    let key = [
-        ("PRIVATE KEY", 0u8),
-        ("RSA PRIVATE KEY", 1),
-        ("EC PRIVATE KEY", 2),
-    ]
-    .into_iter()
-    .find_map(|(label, kind)| {
-        pem::blocks(key_pem, label)
-            .into_iter()
-            .next()
-            .map(|bytes| (kind, bytes))
-    })
-    .map(|(kind, bytes)| match kind {
-        0 => PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(bytes)),
-        1 => PrivateKeyDer::Pkcs1(PrivatePkcs1KeyDer::from(bytes)),
-        _ => PrivateKeyDer::Sec1(PrivateSec1KeyDer::from(bytes)),
-    })
-    .ok_or_else(|| anyhow::anyhow!("no private key block in key PEM"))?;
-    let signing_key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key)
-        .context("unsupported private key type")?;
-    Ok(Arc::new(CertifiedKey::new(certs, signing_key)))
+    let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).context("reading key PEM")?;
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    let certified = CertifiedKey::from_der(certs, key, &provider)
+        .context("using the private key with its certificate")?;
+    Ok(Arc::new(certified))
 }
 
 /// The leaf certificate's validity window.
 pub fn cert_validity(cert_pem: &str) -> Result<(SystemTime, SystemTime)> {
-    let der = pem::blocks(cert_pem, "CERTIFICATE")
-        .into_iter()
-        .next()
-        .context("no CERTIFICATE block in certificate PEM")?;
+    let der =
+        CertificateDer::from_pem_slice(cert_pem.as_bytes()).context("reading certificate PEM")?;
     let (_, cert) = x509_parser::parse_x509_certificate(&der).context("parsing certificate")?;
     let validity = cert.validity();
     Ok((
@@ -215,6 +196,23 @@ mod tests {
     fn localhost_key() -> Arc<CertifiedKey> {
         let pair = localhost_fixture();
         parse_certified_key(&pair.cert, &pair.key).unwrap()
+    }
+
+    #[test]
+    fn a_private_key_of_another_certificate_is_rejected() {
+        let other = include_str!("../tests/fixtures/other.key");
+        let error = parse_certified_key(&localhost_fixture().cert, other).unwrap_err();
+        assert!(format!("{error:#}").contains("KeyMismatch"), "{error:#}");
+    }
+
+    #[test]
+    fn a_damaged_certificate_in_the_chain_is_an_error() {
+        let pair = localhost_fixture();
+        let chain = format!(
+            "{}-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n",
+            pair.cert
+        );
+        assert!(parse_certified_key(&chain, &pair.key).is_err());
     }
 
     #[test]
