@@ -120,6 +120,7 @@ _Avoid_: Token, account, user, role
 - A **Service** that no **Machine** can take stays declared and waits, showing why, until one can
 - A **Service** moved off a failed **Machine** stays where it landed when that **Machine** returns
 - A **Volume** outlives the **Services** and **Tasks** that use it; removing it is a separate, explicit act, which takes its data with it and is refused while something outside the file still mounts it
+- A **Volume** being removed keeps its name, and nothing can mount it, until its **Machine** has deleted the data
 - Several **Services** and **Tasks** may use the same **Volume**; each is thereby bound to its **Machine**
 - A **Declared File** is exported inline with the **Service** that declares it, and changing it restarts the **Instance** that mounts it
 - A **Declared File** and a **Volume** never share a path inside an **Instance**

@@ -40,7 +40,8 @@ use crate::infra::random::random_token;
 use anyhow::Result;
 use roddare_sdk::{
     AccessKeyCreated, AccessKeyView, COORDINATOR_NAME, Declaration, DeclarationDiff, ExecResult,
-    MachineView, SecretView, ServiceStateView, ServiceView, VolumeView, render_declarations,
+    MachineView, SecretView, ServiceStateView, ServiceView, VolumeState, VolumeView,
+    render_declarations,
 };
 use std::collections::BTreeMap;
 use std::net::IpAddr;
@@ -280,13 +281,13 @@ impl CoordinatorAppService {
         let now = SystemTime::now();
         let mut observed = self.observed.lock().await;
         observed.record_heartbeat(name.clone(), instances, lan_ipv4, lan_ipv6, now);
-        let forgot = working.forget_volume_removals(&name, &deleted_volumes);
+        let deleted = working.confirm_volume_deletions(&name, &deleted_volumes);
         let placed = coordinator::place_unassigned_services(
             &mut working,
             &observed.live_machines(now),
             &self.reserved_port,
         );
-        if forgot || placed {
+        if deleted || placed {
             self.save(&working).await?;
         }
         *desired = working;
@@ -294,8 +295,8 @@ impl CoordinatorAppService {
         let subnet_index = desired.machines.get(&name).and_then(|m| m.subnet_index);
         // The Volumes whose data lives on this Machine, and the ones whose data
         // its Keeper is to delete.
-        let volumes = desired.volume_names_on(&name);
-        let removed_volumes = desired.removed_volumes_on(&name);
+        let volumes = desired.volume_names_on(&name, VolumeState::Active);
+        let removed_volumes = desired.volume_names_on(&name, VolumeState::Deleting);
 
         let mut dns_entries = coordinator::dns_entries(&desired, &observed);
         if let Some(index) = desired
@@ -437,8 +438,8 @@ impl CoordinatorAppService {
         .await
     }
 
-    /// Remove a Volume (domain: `delete_volume`). Its Keeper deletes the data
-    /// at the next heartbeat.
+    /// Remove a Volume (domain: `delete_volume`). It is listed as being deleted
+    /// until its Keeper has deleted the data.
     pub async fn delete_volume(&self, name: String) -> Result<(), AppError> {
         self.change(|desired| desired.delete_volume(&name)).await
     }
@@ -632,6 +633,7 @@ fn volume_view(name: &str, desired: &DesiredState) -> VolumeView {
         name: name.to_string(),
         machine: desired.volumes[name].machine.clone(),
         users: desired.volume_users(name),
+        state: desired.volumes[name].state,
     }
 }
 

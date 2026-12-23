@@ -602,15 +602,13 @@ async fn a_removed_volume_is_handed_to_its_keeper_until_it_confirms() {
         let reply = heartbeat(vec![]).await;
         assert!(reply.volumes.is_empty());
         assert_eq!(reply.removed_volumes, ["data"]);
+        assert_eq!(app.list_volumes().await[0].state, VolumeState::Deleting);
     }
-    assert!(
-        heartbeat(vec!["data".into()])
-            .await
-            .removed_volumes
-            .is_empty()
-    );
+    let reply = heartbeat(vec!["data".into()]).await;
+    assert!(reply.removed_volumes.is_empty());
+    assert!(app.list_volumes().await.is_empty());
     let saved = state_file::load(&path).await.unwrap();
-    assert!(saved.removed_volumes.is_empty());
+    assert!(saved.volumes.is_empty());
     std::fs::remove_file(&path).unwrap();
 }
 
@@ -654,7 +652,7 @@ async fn a_declaration_file_previews_applies_exports_and_deletes() {
 
     app.delete_declarations(declarations).await.unwrap();
     assert!(app.list_services().await.is_empty());
-    assert!(app.list_volumes().await.is_empty());
+    assert_eq!(app.list_volumes().await[0].state, VolumeState::Deleting);
 }
 
 #[tokio::test]

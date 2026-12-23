@@ -3,6 +3,7 @@
 //! the [`ServiceSpec`]s it is assigned.
 
 use crate::domain::ServiceSpec;
+use roddare_sdk::VolumeState;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -42,6 +43,8 @@ pub struct Volume {
     pub name: String,
     /// The Machine whose disk holds the data.
     pub machine: String,
+    #[serde(default)]
+    pub state: VolumeState,
 }
 
 /// A sensitive value managed apart from Service declarations and referenced by

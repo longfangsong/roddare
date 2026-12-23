@@ -294,6 +294,26 @@ pub enum ServiceStateView {
     },
 }
 
+/// Whether a Volume can be used, or is on its way out.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VolumeState {
+    #[default]
+    Active,
+    /// The operator removed it, and its Machine has yet to delete its data. Its
+    /// name stays taken until then.
+    Deleting,
+}
+
+impl VolumeState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            VolumeState::Active => "active",
+            VolumeState::Deleting => "deleting",
+        }
+    }
+}
+
 /// What `volume ls` shows for one Volume.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VolumeView {
@@ -302,6 +322,8 @@ pub struct VolumeView {
     pub machine: String,
     /// Names of the Services that mount it.
     pub users: Vec<String>,
+    #[serde(default)]
+    pub state: VolumeState,
 }
 
 /// A command to run once inside a running Service's Instance.

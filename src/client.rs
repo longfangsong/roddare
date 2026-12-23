@@ -293,7 +293,7 @@ pub async fn create_volume(client: &Client, name: &str, machine: &str) -> Result
 
 pub async fn remove_volume(client: &Client, name: &str) -> Result<()> {
     client.volume_delete(name).await?;
-    println!("volume '{name}' removed");
+    println!("volume '{name}' is being deleted with its data");
     Ok(())
 }
 
@@ -303,13 +303,14 @@ pub async fn list_volumes(client: &Client, json: bool) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&views)?);
         return Ok(());
     }
-    let header = ["NAME", "MACHINE", "USERS"];
+    let header = ["NAME", "MACHINE", "STATE", "USERS"];
     let rows: Vec<Vec<String>> = views
         .iter()
         .map(|v| {
             vec![
                 v.name.clone(),
                 v.machine.clone(),
+                v.state.as_str().into(),
                 if v.users.is_empty() {
                     "-".into()
                 } else {

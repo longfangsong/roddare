@@ -32,6 +32,7 @@ mod tests {
     use super::*;
     use crate::domain::coordinator::{MachineRecord, Service};
     use crate::domain::{LabelConstraint, ServiceSpec};
+    use roddare_sdk::VolumeState;
     use std::collections::BTreeMap;
 
     fn sample_state() -> DesiredState {
@@ -71,7 +72,6 @@ mod tests {
             services,
             machines,
             volumes: BTreeMap::new(),
-            removed_volumes: BTreeMap::new(),
             secrets: BTreeMap::new(),
             access_keys: BTreeMap::new(),
         }
@@ -105,6 +105,22 @@ mod tests {
         tokio::fs::write(&path, "{").await.unwrap();
         let error = load(&path).await.unwrap_err().to_string();
         assert!(error.contains("is corrupt"), "{error}");
+        tokio::fs::remove_file(&path).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_volume_saved_without_a_state_is_active() {
+        let path =
+            std::env::temp_dir().join(format!("roddare-volume-state-{}", std::process::id()));
+        // `removed_volumes` is no field of the Desired state: it is ignored, and
+        // the data it names stays on disk.
+        let saved = r#"{"services":{},"machines":{},
+            "volumes":{"data":{"name":"data","machine":"m1"}},
+            "removed_volumes":{"m1":["old"]}}"#;
+        tokio::fs::write(&path, saved).await.unwrap();
+        let state = load(&path).await.unwrap();
+        assert_eq!(state.volumes["data"].state, VolumeState::Active);
+        assert_eq!(state.volumes.len(), 1);
         tokio::fs::remove_file(&path).await.unwrap();
     }
 }
