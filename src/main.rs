@@ -622,10 +622,8 @@ async fn cmd_init(
     let coord = Arc::new(application::coordinator::CoordinatorAppService::new(
         state_path.clone(),
         desired,
-        domain::coordinator::CoordinatorListener {
-            machine: name.clone(),
-            port: external_addr.port(),
-        },
+        name.clone(),
+        external_addr.port(),
     ));
     let app = application::coordinator::router(coord.clone());
     let tls_cert_for_keeper = tls_cert.clone();

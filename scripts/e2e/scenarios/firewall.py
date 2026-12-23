@@ -18,7 +18,7 @@ def main() -> None:
     refused = lib.roddare(
         *run, "thief", "--image", "nginx:alpine", "--on", "m1", "--port", str(lib.PORT), check=False
     )
-    if refused.returncode == 0 or "Coordinator listens" not in refused.stderr:
+    if refused.returncode == 0 or "reserved for roddare" not in refused.stderr:
         lib.fail(f"a Service was given the Coordinator's port: {refused.stderr}")
     print("PASS: the port the Coordinator listens on is refused")
 

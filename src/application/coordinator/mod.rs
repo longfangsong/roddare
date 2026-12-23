@@ -32,9 +32,9 @@ mod streams;
 pub use http::router;
 
 use crate::domain::coordinator::{
-    self, AccessKeyHash, CoordinatorListener, DesiredState, ObservedState, Refusal, ServiceStatus,
+    self, AccessKeyHash, DesiredState, ObservedState, Refusal, ReservedPort, ServiceStatus,
 };
-use crate::domain::{DnsEntry, InstanceReport, RoutingPeer, ServiceSpec};
+use crate::domain::{DnsEntry, InstanceReport, PortProtocol, RoutingPeer, ServiceSpec};
 use crate::infra::network;
 use crate::infra::random::random_token;
 use anyhow::Result;
@@ -84,9 +84,12 @@ impl From<anyhow::Error> for AppError {
 
 pub struct CoordinatorAppService {
     state_path: PathBuf,
-    /// Where this Coordinator listens, given at every start. The bridge gateway of
-    /// its Machine is advertised as the reserved cluster-internal name (ADR 0008).
-    listener: CoordinatorListener,
+    /// The Machine this Coordinator runs on: its bridge gateway is advertised
+    /// as the reserved cluster-internal name (ADR 0008).
+    own_machine: String,
+    /// The port of `own_machine` this Coordinator listens on. Forwarding it to a
+    /// Service would cut off every Keeper.
+    reserved_port: ReservedPort,
     /// The Desired state. Persisted on every change (ADR 0003).
     desired: tokio::sync::Mutex<DesiredState>,
     /// What Keepers report. In memory only; rebuilt from heartbeats after a
@@ -102,12 +105,19 @@ impl CoordinatorAppService {
     pub fn new(
         state_path: PathBuf,
         mut desired: DesiredState,
-        listener: CoordinatorListener,
+        own_machine: String,
+        listen_port: u16,
     ) -> Self {
-        desired.free_listener_port(&listener);
+        let reserved_port = ReservedPort {
+            machine: own_machine.clone(),
+            port: listen_port,
+            protocol: PortProtocol::Tcp,
+        };
+        desired.withdraw_from_reserved_port(&reserved_port);
         CoordinatorAppService {
             state_path,
-            listener,
+            own_machine,
+            reserved_port,
             desired: tokio::sync::Mutex::new(desired),
             observed: tokio::sync::Mutex::new(ObservedState::default()),
             streams: KeeperStreams::default(),
@@ -163,7 +173,7 @@ impl CoordinatorAppService {
             .lock()
             .await
             .machines
-            .get(&self.listener.machine)
+            .get(&self.own_machine)
             .and_then(|m| m.subnet_index)
     }
 
@@ -172,7 +182,7 @@ impl CoordinatorAppService {
         self.observed
             .lock()
             .await
-            .lan_ipv4_of(&self.listener.machine)
+            .lan_ipv4_of(&self.own_machine)
             .map(|a| a.to_string())
     }
 
@@ -181,7 +191,7 @@ impl CoordinatorAppService {
         self.observed
             .lock()
             .await
-            .lan_ipv6_of(&self.listener.machine)
+            .lan_ipv6_of(&self.own_machine)
             .map(|a| a.to_string())
     }
 
@@ -222,7 +232,7 @@ impl CoordinatorAppService {
         let live = self.observed.lock().await.live_machines(SystemTime::now());
         let mut working = desired.clone();
         let result = operation(&mut working)?;
-        coordinator::place_unassigned_services(&mut working, &live, &self.listener);
+        coordinator::place_unassigned_services(&mut working, &live, &self.reserved_port);
         self.save(&working).await?;
         *desired = working;
         Ok(result)
@@ -274,7 +284,7 @@ impl CoordinatorAppService {
         let placed = coordinator::place_unassigned_services(
             &mut working,
             &observed.live_machines(now),
-            &self.listener,
+            &self.reserved_port,
         );
         if forgot || placed {
             self.save(&working).await?;
@@ -290,10 +300,10 @@ impl CoordinatorAppService {
         let mut dns_entries = coordinator::dns_entries(&desired, &observed);
         if let Some(index) = desired
             .machines
-            .get(&self.listener.machine)
+            .get(&self.own_machine)
             .and_then(|m| m.subnet_index)
         {
-            let own_has_ipv6 = observed.lan_ipv6_of(&self.listener.machine).is_some();
+            let own_has_ipv6 = observed.lan_ipv6_of(&self.own_machine).is_some();
             dns_entries.push(DnsEntry {
                 name: COORDINATOR_NAME.to_string(),
                 ipv4: network::gateway_ipv4_for(index),
@@ -393,7 +403,7 @@ impl CoordinatorAppService {
     /// rejected (story 19).
     pub async fn create_service(&self, spec: ServiceSpec) -> Result<ServiceView, AppError> {
         let name = spec.name.clone();
-        self.change(|desired| desired.create_service(spec, &self.listener))
+        self.change(|desired| desired.create_service(spec, &self.reserved_port))
             .await?;
         self.get_service(name).await
     }
@@ -403,7 +413,7 @@ impl CoordinatorAppService {
     /// (story 20).
     pub async fn update_service(&self, spec: ServiceSpec) -> Result<ServiceView, AppError> {
         let name = spec.name.clone();
-        self.change(|desired| desired.update_service(spec, &self.listener))
+        self.change(|desired| desired.update_service(spec, &self.reserved_port))
             .await?;
         self.get_service(name).await
     }
@@ -442,9 +452,9 @@ impl CoordinatorAppService {
     ) -> Result<DeclarationDiff, AppError> {
         if dry_run {
             let mut preview = self.desired.lock().await.clone();
-            return Ok(preview.apply_declarations(declarations, &self.listener)?);
+            return Ok(preview.apply_declarations(declarations, &self.reserved_port)?);
         }
-        self.change(|desired| desired.apply_declarations(declarations, &self.listener))
+        self.change(|desired| desired.apply_declarations(declarations, &self.reserved_port))
             .await
     }
 
@@ -580,7 +590,7 @@ impl CoordinatorAppService {
         let state = match coordinator::service_status(
             desired,
             observed,
-            &self.listener,
+            &self.reserved_port,
             name,
             SystemTime::now(),
         ) {

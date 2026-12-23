@@ -14,12 +14,12 @@ use roddare_sdk::{Declaration, DeclarationDiff, VolumeRequest};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Where the Coordinator accepts operators and Keepers: one TCP port of its own
-/// Machine, which no Service there may claim as a Machine port.
+/// A port of one Machine that no Service may claim as a Machine port.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CoordinatorListener {
+pub struct ReservedPort {
     pub machine: String,
     pub port: u16,
+    pub protocol: PortProtocol,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -46,13 +46,12 @@ pub struct DesiredState {
 }
 
 impl DesiredState {
-    /// Free the port the Coordinator is about to listen on: a Service placed
-    /// there with that Machine port loses its Machine, because forwarding the
-    /// port would cut off every Keeper.
-    pub fn free_listener_port(&mut self, listener: &CoordinatorListener) {
+    /// Take its Machine from every Service that was placed on a port that is
+    /// reserved now, so that it is placed again somewhere else.
+    pub fn withdraw_from_reserved_port(&mut self, reserved: &ReservedPort) {
         for svc in self.services.values_mut() {
-            if svc.machine.as_ref() == Some(&listener.machine)
-                && claims_listener(&svc.spec, listener).is_some()
+            if svc.machine.as_ref() == Some(&reserved.machine)
+                && claims_reserved(&svc.spec, reserved).is_some()
             {
                 svc.machine = None;
             }
@@ -138,7 +137,7 @@ impl DesiredState {
     pub fn create_service(
         &mut self,
         spec: ServiceSpec,
-        listener: &CoordinatorListener,
+        reserved: &ReservedPort,
     ) -> Result<(), Refusal> {
         validate_spec(&spec, &self.volumes).map_err(Refusal::Invalid)?;
         // Services find each other by DNS name, which has no case: two names
@@ -157,7 +156,7 @@ impl DesiredState {
                 )
             }));
         }
-        self.check_pinned_ports(&spec, listener)?;
+        self.check_pinned_ports(&spec, reserved)?;
         let name = spec.name.clone();
         self.services.insert(
             name,
@@ -175,17 +174,17 @@ impl DesiredState {
     pub fn update_service(
         &mut self,
         spec: ServiceSpec,
-        listener: &CoordinatorListener,
+        reserved: &ReservedPort,
     ) -> Result<(), Refusal> {
         validate_spec(&spec, &self.volumes).map_err(Refusal::Invalid)?;
         let Some(current) = self.services.get(&spec.name) else {
             return Err(Refusal::not_found("service", &spec.name));
         };
-        self.check_pinned_ports(&spec, listener)?;
+        self.check_pinned_ports(&spec, reserved)?;
         let still_fits = current
             .machine
             .as_deref()
-            .is_some_and(|machine| self.can_host(machine, &spec, listener));
+            .is_some_and(|machine| self.can_host(machine, &spec, reserved));
         let svc = self
             .services
             .get_mut(&spec.name)
@@ -204,12 +203,12 @@ impl DesiredState {
     fn check_pinned_ports(
         &self,
         spec: &ServiceSpec,
-        listener: &CoordinatorListener,
+        reserved: &ReservedPort,
     ) -> Result<(), Refusal> {
         let Some(machine) = pin_of(spec, &self.volumes) else {
             return Ok(());
         };
-        let conflict = self.port_conflict_with(machine, spec, listener, |other| {
+        let conflict = self.port_conflict_with(machine, spec, reserved, |other| {
             other.machine.as_deref() == Some(machine)
                 || pin_of(&other.spec, &self.volumes) == Some(machine)
         });
@@ -227,14 +226,14 @@ impl DesiredState {
         &self,
         machine: &str,
         spec: &ServiceSpec,
-        listener: &CoordinatorListener,
+        reserved: &ReservedPort,
     ) -> bool {
         missing_secret(spec, &self.secrets).is_none()
             && self
                 .machines
                 .get(machine)
                 .is_some_and(|m| machine_satisfies(m, spec, &self.volumes))
-            && self.port_conflict(machine, spec, listener).is_none()
+            && self.port_conflict(machine, spec, reserved).is_none()
     }
 
     /// What keeps `spec`'s Machine ports off `machine` right now, if anything.
@@ -246,9 +245,9 @@ impl DesiredState {
         &self,
         machine: &str,
         spec: &ServiceSpec,
-        listener: &CoordinatorListener,
+        reserved: &ReservedPort,
     ) -> Option<String> {
-        self.port_conflict_with(machine, spec, listener, |other| {
+        self.port_conflict_with(machine, spec, reserved, |other| {
             other.machine.as_deref() == Some(machine)
         })
     }
@@ -257,14 +256,14 @@ impl DesiredState {
         &self,
         machine: &str,
         spec: &ServiceSpec,
-        listener: &CoordinatorListener,
+        reserved: &ReservedPort,
         claims: impl Fn(&Service) -> bool,
     ) -> Option<String> {
-        if listener.machine == machine
-            && let Some(port) = claims_listener(spec, listener)
+        if reserved.machine == machine
+            && let Some(port) = claims_reserved(spec, reserved)
         {
             return Some(format!(
-                "Machine port {port} on {machine} is where the Coordinator listens"
+                "Machine port {port} on {machine} is reserved for roddare itself"
             ));
         }
         spec.ports.iter().find_map(|port| {
@@ -509,7 +508,7 @@ impl DesiredState {
     pub fn apply_declarations(
         &mut self,
         declarations: Vec<Declaration>,
-        listener: &CoordinatorListener,
+        reserved: &ReservedPort,
     ) -> Result<DeclarationDiff, Refusal> {
         let (volumes, services) = split_declarations(declarations).map_err(Refusal::Invalid)?;
         let mut working = self.clone();
@@ -536,11 +535,11 @@ impl DesiredState {
             match working.services.get(&service.name) {
                 Some(current) if current.spec == *service => {}
                 Some(_) => {
-                    working.update_service(service.clone(), listener)?;
+                    working.update_service(service.clone(), reserved)?;
                     change.insert(Declaration::Service(service.clone()).label());
                 }
                 None => {
-                    working.create_service(service.clone(), listener)?;
+                    working.create_service(service.clone(), reserved)?;
                     add.insert(Declaration::Service(service.clone()).label());
                 }
             }
@@ -631,14 +630,12 @@ fn spec_references_secret(spec: &ServiceSpec, name: &str) -> bool {
         .any(|value| matches!(value, EnvValue::Secret(reference) if reference.secret == name))
 }
 
-/// The Machine port of `spec` that is the Coordinator's own port, if any.
-fn claims_listener<'a>(
-    spec: &'a ServiceSpec,
-    listener: &CoordinatorListener,
-) -> Option<&'a MachinePort> {
+/// The Machine port of `spec` that is the reserved one, if any. On which Machine
+/// is for the caller to compare.
+fn claims_reserved<'a>(spec: &'a ServiceSpec, reserved: &ReservedPort) -> Option<&'a MachinePort> {
     spec.ports
         .iter()
-        .find(|p| p.port == listener.port && p.protocol == PortProtocol::Tcp)
+        .find(|p| p.port == reserved.port && p.protocol == reserved.protocol)
 }
 
 /// The lowest subnet index (1–254) no Machine holds yet, or `None` when the

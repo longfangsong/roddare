@@ -1,7 +1,7 @@
 //! Placement: which Machine takes which Service, and why a Service that no
 //! Machine can take is waiting.
 
-use super::desired::{CoordinatorListener, DesiredState};
+use super::desired::{DesiredState, ReservedPort};
 use super::{MachineRecord, Secret, Volume};
 use crate::domain::{EnvValue, LabelConstraint, ServiceSpec};
 use std::collections::{BTreeMap, BTreeSet};
@@ -119,7 +119,7 @@ pub fn waiting_reason(
     spec: &ServiceSpec,
     desired: &DesiredState,
     live: &BTreeSet<String>,
-    listener: &CoordinatorListener,
+    reserved: &ReservedPort,
 ) -> String {
     if let Some(secret) = missing_secret(spec, &desired.secrets) {
         return format!("no Secret named '{secret}'");
@@ -134,7 +134,7 @@ pub fn waiting_reason(
     // The requirements left something standing: what is in the way is a Machine port
     // that is taken, or that the Machine is not there to take the Service.
     for machine in &candidates {
-        if let Some(conflict) = desired.port_conflict(&machine.name, spec, listener) {
+        if let Some(conflict) = desired.port_conflict(&machine.name, spec, reserved) {
             return conflict;
         }
     }
@@ -156,7 +156,7 @@ pub fn waiting_reason(
 pub fn place_unassigned_services(
     state: &mut DesiredState,
     live: &BTreeSet<String>,
-    listener: &CoordinatorListener,
+    reserved: &ReservedPort,
 ) -> bool {
     let mut loads: BTreeMap<String, usize> =
         state.machines.keys().map(|m| (m.clone(), 0)).collect();
@@ -180,7 +180,7 @@ pub fn place_unassigned_services(
         };
         let mut best: Option<(String, usize)> = None;
         for (machine_name, load) in &loads {
-            if !live.contains(machine_name) || !state.can_host(machine_name, &spec, listener) {
+            if !live.contains(machine_name) || !state.can_host(machine_name, &spec, reserved) {
                 continue;
             }
             if best

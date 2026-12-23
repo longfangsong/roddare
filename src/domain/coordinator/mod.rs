@@ -21,7 +21,7 @@ mod placement;
 mod refusal;
 mod validation;
 
-pub use desired::{CoordinatorListener, DesiredState};
+pub use desired::{DesiredState, ReservedPort};
 pub use model::{AccessKeyHash, AccessKeyRecord, MachineRecord, Secret, Service, Volume};
 pub use observed::ObservedState;
 pub use placement::place_unassigned_services;
@@ -56,14 +56,14 @@ pub enum ServiceStatus {
 pub fn service_status(
     desired: &DesiredState,
     observed: &ObservedState,
-    listener: &CoordinatorListener,
+    reserved: &ReservedPort,
     name: &str,
     now: SystemTime,
 ) -> Option<ServiceStatus> {
     let svc = desired.services.get(name)?;
     Some(match &svc.machine {
         None => ServiceStatus::Waiting {
-            reason: waiting_reason(&svc.spec, desired, &observed.live_machines(now), listener),
+            reason: waiting_reason(&svc.spec, desired, &observed.live_machines(now), reserved),
         },
         Some(m) if observed.machine_is_stale(m, now) => ServiceStatus::Unknown,
         Some(m) => match observed.instances_of(m).get(name) {

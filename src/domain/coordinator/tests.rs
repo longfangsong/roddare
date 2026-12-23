@@ -75,12 +75,12 @@ fn all_live(state: &DesiredState) -> BTreeSet<String> {
     state.machines.keys().cloned().collect()
 }
 
-/// A Coordinator on a Machine that is in none of these tests, so its port is in
-/// nobody's way.
-fn elsewhere() -> CoordinatorListener {
-    CoordinatorListener {
-        machine: "coordinators-own".into(),
+/// A port of a Machine that is in none of these tests, so it is in nobody's way.
+fn elsewhere() -> ReservedPort {
+    ReservedPort {
+        machine: "elsewhere".into(),
         port: 7777,
+        protocol: PortProtocol::Tcp,
     }
 }
 
@@ -1725,29 +1725,30 @@ fn two_services_pinned_to_one_machine_port_are_refused_before_either_is_placed()
 }
 
 #[test]
-fn no_service_takes_the_port_the_coordinator_listens_on() {
+fn no_service_takes_a_reserved_port() {
     let mut state = state_with_machines(&["m1", "m2"]);
-    let listener = CoordinatorListener {
+    let reserved = ReservedPort {
         machine: "m1".into(),
         port: 7777,
+        protocol: PortProtocol::Tcp,
     };
-    // Placed while the Coordinator listened somewhere else.
+    // Placed while another port was reserved.
     state
         .create_service(with_ports(spec("web"), vec![port(7777)]), &elsewhere())
         .unwrap();
     place(&mut state);
     assert_eq!(state.services["web"].machine.as_deref(), Some("m1"));
-    state.free_listener_port(&listener);
+    state.withdraw_from_reserved_port(&reserved);
     let live = all_live(&state);
-    place_unassigned_services(&mut state, &live, &listener);
+    place_unassigned_services(&mut state, &live, &reserved);
     assert_eq!(state.services["web"].machine.as_deref(), Some("m2"));
 
     let mut pinned = with_ports(spec("pinned"), vec![port(7777)]);
     pinned.on = Some("m1".into());
-    let err = state.create_service(pinned.clone(), &listener).unwrap_err();
+    let err = state.create_service(pinned.clone(), &reserved).unwrap_err();
     assert!(matches!(err, Refusal::Conflict(_)), "{err}");
     pinned.ports[0].protocol = PortProtocol::Udp;
-    state.create_service(pinned, &listener).unwrap();
+    state.create_service(pinned, &reserved).unwrap();
 }
 
 #[test]
