@@ -203,7 +203,6 @@ pub struct UdpRoute {
 #[derive(Debug, Clone)]
 pub struct ResolvedConfig {
     pub ports: Ports,
-    pub base_domain: Option<String>,
     pub acme: ResolvedAcme,
     pub http_routes: Vec<ResolvedHttpRoute>,
     pub tcp_routes: Vec<ResolvedTcpRoute>,
@@ -232,7 +231,6 @@ pub struct ResolvedHttpRoute {
     pub port: u16,
     pub tls: ResolvedTls,
     pub redirect_https: bool,
-    pub subdomain: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -416,7 +414,6 @@ pub fn resolve(config: Config, base_dir: &Path, ports: Ports) -> Result<Resolved
 
     Ok(ResolvedConfig {
         ports,
-        base_domain,
         acme,
         http_routes,
         tcp_routes,
@@ -448,7 +445,6 @@ fn resolve_http_routes(
             port: route.port,
             tls,
             redirect_https: route.redirect_https.unwrap_or(http_redirect),
-            subdomain,
         });
     }
     Ok(http_routes)
@@ -686,9 +682,7 @@ mod tests {
         unsafe { std::env::set_var("DYNU_API_KEY", "test-key") };
         let yaml = include_str!("../config.example.yaml");
         let resolved = parse(yaml).unwrap();
-        assert_eq!(resolved.base_domain.as_deref(), Some("apps.example.com"));
-        let generated = resolved.http_routes.iter().find(|r| r.subdomain).unwrap();
-        assert_eq!(generated.host, "web.apps.example.com");
+        assert_eq!(resolved.http_routes[0].host, "web.apps.example.com");
         assert!(
             resolved
                 .tcp_routes

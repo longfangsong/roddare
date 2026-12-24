@@ -138,16 +138,6 @@ impl<R: Resolver> TxtPropagation<R> {
         }
     }
 
-    pub fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = timeout;
-        self
-    }
-
-    pub fn with_interval(mut self, interval: Duration) -> Self {
-        self.interval = interval;
-        self
-    }
-
     pub async fn wait_for_txt(&self, record_name: &str, value: &str) -> bool {
         let servers = self.authoritative_servers(record_name).await;
         if servers.is_empty() {
@@ -246,9 +236,11 @@ mod tests {
 
     #[tokio::test]
     async fn waits_until_the_txt_record_is_visible() {
-        let propagation = TxtPropagation::new(FakeResolver::new(2))
-            .with_timeout(Duration::from_secs(1))
-            .with_interval(Duration::from_millis(5));
+        let propagation = TxtPropagation {
+            resolver: FakeResolver::new(2),
+            timeout: Duration::from_secs(1),
+            interval: Duration::from_millis(5),
+        };
         assert!(
             propagation
                 .wait_for_txt("_acme-challenge.example.com", "value")
@@ -259,9 +251,11 @@ mod tests {
 
     #[tokio::test]
     async fn gives_up_after_the_timeout() {
-        let propagation = TxtPropagation::new(FakeResolver::new(1000))
-            .with_timeout(Duration::from_millis(30))
-            .with_interval(Duration::from_millis(5));
+        let propagation = TxtPropagation {
+            resolver: FakeResolver::new(1000),
+            timeout: Duration::from_millis(30),
+            interval: Duration::from_millis(5),
+        };
         assert!(
             !propagation
                 .wait_for_txt("_acme-challenge.example.com", "value")
