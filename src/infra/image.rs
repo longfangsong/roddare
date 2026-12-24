@@ -4,8 +4,8 @@
 //! image gets a directory named after its manifest digest under the store root,
 //! and the extracted filesystem lives in `rootfs/` inside it. The image's
 //! config blob is kept next to it as `config.blob`, and the fields roddare
-//! runs with (`Env`, `Entrypoint`, `Cmd`, `User`, `WorkingDir`) are parsed out
-//! of it by [`ImageConfig`]. A second pull of the same digest is a no-op.
+//! runs with (`Env`, `Entrypoint`, `Cmd`, `User`, `WorkingDir`, `StopSignal`) are
+//! parsed out of it by [`ImageConfig`]. A second pull of the same digest is a no-op.
 //!
 //! Publishing is atomic: layers are staged in a temporary directory beside the
 //! final one and renamed into place only after every layer has extracted, so an
@@ -60,6 +60,8 @@ pub struct ImageConfig {
     pub user: Option<String>,
     /// `WorkingDir`; `None` when the image declares none.
     pub working_dir: Option<String>,
+    /// `StopSignal`: how the program wants to be told to end, such as `SIGQUIT`.
+    pub stop_signal: Option<String>,
 }
 
 impl ImageConfig {
@@ -84,6 +86,7 @@ impl ImageConfig {
             cmd: Vec<String>,
             user: Option<String>,
             working_dir: Option<String>,
+            stop_signal: Option<String>,
         }
         let blob: Blob = serde_json::from_slice(blob).context("parsing image config blob")?;
         Ok(ImageConfig {
@@ -92,6 +95,7 @@ impl ImageConfig {
             cmd: blob.config.cmd,
             user: blob.config.user.filter(|u| !u.is_empty()),
             working_dir: blob.config.working_dir.filter(|d| !d.is_empty()),
+            stop_signal: blob.config.stop_signal.filter(|s| !s.is_empty()),
         })
     }
 
@@ -1250,6 +1254,16 @@ mod tests {
         assert_eq!(config, ImageConfig::default());
         assert_eq!(config.working_dir(), "/");
         assert_eq!(config.command(None), None);
+    }
+
+    #[test]
+    fn a_stop_signal_is_read_and_an_empty_one_is_none() {
+        let signal = |blob: &str| ImageConfig::parse(blob.as_bytes()).unwrap().stop_signal;
+        assert_eq!(
+            signal(r#"{"config":{"StopSignal":"SIGQUIT"}}"#).as_deref(),
+            Some("SIGQUIT")
+        );
+        assert_eq!(signal(r#"{"config":{"StopSignal":""}}"#), None);
     }
 
     const NULL_RUN_FIELDS_CONFIG: &str = r#"{"config":{"Env":null,"Entrypoint":null,"Cmd":null}}"#;

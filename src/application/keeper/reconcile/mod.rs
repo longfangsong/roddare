@@ -91,6 +91,13 @@ impl Keeper {
 
         // What to do (domain), then doing it.
         let actions = instance_diff::diff(assigned, &observed);
+        // Those that go are stopped together, or each would add to the time the
+        // others are not tended.
+        let leaving = actions
+            .iter()
+            .filter(|(_, action)| **action == InstanceAction::Remove)
+            .map(|(svc_name, _)| svc_name.as_str());
+        self.stop_instances(leaving).await;
         for (svc_name, action) in &actions {
             // One Service that fails must not keep the others from being tended.
             if let Err(e) = self.execute(svc_name, action, subnet_index).await {
@@ -189,6 +196,7 @@ impl Keeper {
             "roddare: replacing Instance of '{svc_name}' on {}",
             self.machine
         );
+        self.stop_instances([svc_name]).await;
         // Nothing new starts while the old Instance may still be running; its
         // record stays, so the next pass tries again.
         self.remove_instance(svc_name)?;
