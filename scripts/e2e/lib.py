@@ -18,7 +18,7 @@ import tempfile
 import time
 import urllib.request
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple, Union
 
 E2E_DIR = Path(__file__).resolve().parent
 BIN = Path(
@@ -312,17 +312,21 @@ def volume_dir(machine: str, name: str) -> Path:
     return state_dir(machine) / "volumes" / name
 
 
-def add_hosts(entries: Dict[str, str]) -> Callable[[], None]:
+def add_hosts(entries: Dict[str, Union[str, List[str]]]) -> Callable[[], None]:
     """Append host entries for the scenario and return a restore callback.
 
     E2E scenarios run as root (the Keeper needs it for bridges and nftables),
     so /etc/hosts is writable. The gateway process runs on the host, outside a
     cluster container, so this is how its cluster DNS names resolve to the
-    Services' Instance addresses.
+    Services' Instance addresses. A name may have several addresses.
     """
     path = Path("/etc/hosts")
     original = path.read_text()
-    lines = [f"{ipv4} {name}" for name, ipv4 in entries.items()]
+    lines = [
+        f"{address} {name}"
+        for name, addresses in entries.items()
+        for address in ([addresses] if isinstance(addresses, str) else addresses)
+    ]
     path.write_text(original.rstrip() + "\n# roddare e2e gateway\n" + "\n".join(lines) + "\n")
 
     def restore() -> None:
