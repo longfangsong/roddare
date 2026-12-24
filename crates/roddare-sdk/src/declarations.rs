@@ -1,8 +1,11 @@
 //! What an operator declares: Services, Volumes, and the declaration files that
 //! hold them (PRD 0007).
 
-use serde::{Deserialize, Serialize};
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{Error, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
+use std::fmt;
 
 /// A label equality a Machine must satisfy to run a Service.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,11 +119,38 @@ pub struct SecretRef {
 /// reference to a **Secret** resolved by the Coordinator at heartbeat time.
 /// Serialises as a plain string for a literal and as `{ "secret": "name" }`
 /// for a reference, so existing declarations stay unchanged.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 pub enum EnvValue {
     Literal(String),
     Secret(SecretRef),
+}
+
+/// Not derived: an untagged enum reads the value into a buffer first, which hides
+/// a misspelt field from [`parse_declarations`] and says nothing useful about a
+/// value that is neither.
+impl<'de> Deserialize<'de> for EnvValue {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct EnvValueVisitor;
+
+        impl<'de> Visitor<'de> for EnvValueVisitor {
+            type Value = EnvValue;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a string or a reference such as { secret: name }")
+            }
+
+            fn visit_str<E: Error>(self, value: &str) -> Result<EnvValue, E> {
+                Ok(EnvValue::Literal(value.to_string()))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<EnvValue, A::Error> {
+                SecretRef::deserialize(MapAccessDeserializer::new(map)).map(EnvValue::Secret)
+            }
+        }
+
+        deserializer.deserialize_any(EnvValueVisitor)
+    }
 }
 
 impl EnvValue {
@@ -366,8 +396,22 @@ mod tests {
         let err = parse_declarations(nested).unwrap_err();
         assert!(err.contains("ports.0.protocl"), "{err}");
 
+        let beside_secret =
+            b"kind: service\nname: db\nimage: postgres\nenv:\n  PASSWORD: {secret: pw, key: a}\n";
+        let err = parse_declarations(beside_secret).unwrap_err();
+        assert!(err.contains("env.PASSWORD.key"), "{err}");
+
         let volume = b"kind: volume\nname: data\nmachine: m1\nsize: 1\n";
         assert!(parse_declarations(volume).unwrap_err().contains("size"));
+    }
+
+    #[test]
+    fn an_env_value_that_is_neither_a_string_nor_a_secret_is_refused() {
+        for (value, reason) in [("80", "a string or a reference"), ("{scret: pw}", "secret")] {
+            let file = format!("kind: service\nname: db\nimage: postgres\nenv: {{A: {value}}}\n");
+            let err = parse_declarations(file.as_bytes()).unwrap_err();
+            assert!(err.contains(reason), "{err}");
+        }
     }
 
     #[test]
