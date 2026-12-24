@@ -14,12 +14,12 @@ def main() -> None:
     print("=== a broken image stays that Service's own problem ===")
     lib.boot_two_machines()
     # Refused at once, without asking any registry on the internet.
-    lib.roddare("service", "run", "broken", "--image", "127.0.0.1:1/none:1", "--on", "m1")
+    lib.run_service("broken", image="127.0.0.1:1/none:1", on="m1")
     lib.wait_service_state("broken", "could not start", 60)
     print("PASS: the reason is visible to the operator")
 
-    lib.roddare("service", "run", "web", "--image", "nginx:alpine", "--on", "m1", "--port", "80")
-    lib.wait_service_state("web", "running", 60)
+    lib.run_service("web", "--port", "80", on="m1")
+    lib.wait_running("web")
     url = f"http://{lib.lan_ipv4('m1')}/"
     lib.retry(20, "web answers on its Machine port", lambda: b"nginx" in lib.fetch(url))
     print("PASS: another Service on that Machine started and opened its Machine port")

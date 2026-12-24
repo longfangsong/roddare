@@ -31,8 +31,8 @@ def main() -> None:
     lib.start_init()
     os.environ["PATH"] = path
 
-    lib.roddare("service", "run", "web", "--image", "nginx:alpine")
-    lib.wait_service_state("web", "running", 60)
+    lib.run_service("web")
+    lib.wait_running("web")
     old = lib.running_instance("web")
     record = lib.state_dir("m1") / "instances" / "web"
     log = lib.WORK / "m1.log"
@@ -41,7 +41,7 @@ def main() -> None:
         return log.read_text().count("cannot reconcile 'web'")
 
     stuck.touch()
-    lib.roddare("service", "run", "web", "--image", "httpd:alpine")
+    lib.run_service("web", image="httpd:alpine")
     lib.retry(30, "the Keeper tried twice to replace web", lambda: refusals() >= 2)
     if lib.instance("web") != old:
         lib.fail("the stuck Instance is not the one that is running")

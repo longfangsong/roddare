@@ -15,12 +15,10 @@ import lib
 def main() -> None:
     print("=== Coordinator down, Services keep running; restart adopts them ===")
     lan.boot(images=["nginx:alpine"])
-    nginx = ["--image", "nginx:alpine"]
     # The Coordinator is on m1, and so is what m2 calls.
-    lib.roddare("service", "run", "web1", *nginx, "--on", "m1")
-    lib.roddare("service", "run", "caller", *nginx, "--on", "m2")
-    for service in ("web1", "caller"):
-        lib.wait_service_state(service, "running", 60)
+    lib.run_service("web1", on="m1")
+    lib.run_service("caller", on="m2")
+    lib.wait_running("web1", "caller")
     lib.retry(20, "caller reaches web1 by name", lambda: lib.reaches("caller", "http://web1/"))
 
     before = {service: lib.running_instance(service) for service in ("web1", "caller")}

@@ -15,12 +15,9 @@ import lib
 def main() -> None:
     print("=== Machines are handed other subnets while their Keepers run ===")
     m2 = lan.boot(images=["nginx:alpine"])["m2"]
-    lib.roddare("service", "run", "on-m1", "--image", "nginx:alpine", "--on", "m1")
-    lib.roddare(
-        "service", "run", "on-m2", "--image", "nginx:alpine", "--on", "m2", "--port", "80"
-    )
-    for service in ("on-m1", "on-m2"):
-        lib.wait_service_state(service, "running", 60)
+    lib.run_service("on-m1", on="m1")
+    lib.run_service("on-m2", "--port", "80", on="m2")
+    lib.wait_running("on-m1", "on-m2")
     if not lib.instance_ipv4("on-m2").startswith("10.2.0."):
         lib.fail(f"on-m2 started at {lib.instance_ipv4('on-m2')}")
 

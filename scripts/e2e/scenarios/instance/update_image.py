@@ -14,11 +14,11 @@ import lib
 def main() -> None:
     print("=== update a Service's image, check the Instance is replaced ===")
     lib.boot_two_machines()
-    lib.roddare("service", "run", "web1", "--image", "nginx:alpine")
-    lib.wait_service_state("web1", "running", 60)
+    lib.run_service("web1")
+    lib.wait_running("web1")
 
     old = lib.running_instance("web1")
-    lib.roddare("service", "run", "web1", "--image", "httpd:alpine")
+    lib.run_service("web1", image="httpd:alpine")
     lib.retry(
         90,
         "web1 running as a new Instance",
@@ -33,7 +33,7 @@ def main() -> None:
     silent = socket.create_server(("127.0.0.1", 0))
     current = lib.running_instance("web1")
     address = lib.instance_ipv4("web1")
-    lib.roddare("service", "run", "web1", "--image", f"127.0.0.1:{silent.getsockname()[1]}/none:1")
+    lib.run_service("web1", image=f"127.0.0.1:{silent.getsockname()[1]}/none:1")
     deadline = time.monotonic() + 60
     while "keeps running" not in lib.roddare("service", "show", "web1").stdout:
         if lib.instance("web1") != current:
@@ -46,7 +46,7 @@ def main() -> None:
         lib.fail("the old Instance did not survive a pull that failed")
     print("PASS: a pull that hangs is given up and reported, and the old Instance keeps serving")
 
-    lib.roddare("service", "run", "web1", "--image", "httpd:alpine")
+    lib.run_service("web1", image="httpd:alpine")
     lib.retry(
         60,
         "the failure is forgotten once the change is taken back",
@@ -54,7 +54,7 @@ def main() -> None:
     )
     if lib.instance("web1") != current:
         lib.fail("taking the change back replaced the Instance")
-    lib.roddare("service", "run", "web1", "--image", "nginx:alpine")
+    lib.run_service("web1")
     lib.retry(60, "web1 is replaced again", lambda: lib.instance("web1") not in (None, current))
     print("PASS: a change that is taken back leaves the Instance alone, and the next one works")
 

@@ -40,11 +40,9 @@ def addresses(service: str) -> dict:
 def main() -> None:
     print("=== Services on two Machines, with only a LAN between them ===")
     lan.boot(images=["nginx:alpine"])
-    nginx = ["--image", "nginx:alpine"]
-    lib.roddare("service", "run", "caller", *nginx, "--on", "m1")
-    lib.roddare("service", "run", "web", *nginx, "--on", "m2", "--port", "80")
-    for service in ("caller", "web"):
-        lib.wait_service_state(service, "running", 60)
+    lib.run_service("caller", on="m1")
+    lib.run_service("web", "--port", "80", on="m2")
+    lib.wait_running("caller", "web")
     caller, web = addresses("caller"), addresses("web")
 
     # Count what comes in from the LAN on m2 and still says it is from caller.
@@ -83,7 +81,7 @@ def main() -> None:
     if lib.instance("web") != running:
         lib.fail("the Instance did not keep running on the Machine that was cut off")
     lan.plug_back("m2")
-    lib.wait_service_state("web", "running", 40)
+    lib.wait_running("web", timeout_secs=40)
     lib.retry(20, "caller reaches web again", lambda: get("http://web/"))
     if lib.instance("web") != running:
         lib.fail("the Instance was replaced when its Machine came back")

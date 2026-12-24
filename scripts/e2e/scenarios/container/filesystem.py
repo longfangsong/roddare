@@ -13,18 +13,12 @@ import lib
 def main() -> None:
     print("=== a container has a writable rootfs, /tmp, /dev and /sys, and loopback ===")
     lib.boot_two_machines()
-    # The command prints the last line only when every check passes. Writing to /etc (not just /tmp) proves the overlay layer is
-    # really there.
-    lib.roddare(
-        "service",
-        "run",
+    # The command prints the last line only when every check passes. Writing to /etc,
+    # not just /tmp, proves that the overlay layer is really there.
+    lib.run_service(
         "fscheck",
-        "--image",
-        "alpine",
-        "--",
-        "sh",
-        "-c",
-        'set -e; echo hi > /tmp/probe; echo hi > /etc/probe; cat /dev/null; '
+        image="alpine",
+        sh='set -e; echo hi > /tmp/probe; echo hi > /etc/probe; cat /dev/null; '
         "head -c 16 /dev/urandom > /dev/null; ls /sys > /dev/null; "
         'grep -q "roddare-fscheck" /etc/hosts; '
         'ip link show lo | grep -q "<LOOPBACK,UP"; '

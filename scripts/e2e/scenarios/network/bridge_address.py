@@ -19,8 +19,8 @@ def ip(*args: str) -> None:
 def main() -> None:
     print("=== a port joins and leaves the bridge; an Instance keeps its gateway ===")
     lib.boot_two_machines()
-    lib.roddare("service", "run", "web", "--image", "nginx:alpine", "--on", "m1")
-    lib.wait_service_state("web", "running", 60)
+    lib.run_service("web", on="m1")
+    lib.wait_running("web")
 
     def reaches_gateway() -> bool:
         ping = ["ping", "-c", "1", "-W", "2", "10.1.0.1"]

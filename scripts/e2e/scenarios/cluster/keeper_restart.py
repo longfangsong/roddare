@@ -14,11 +14,9 @@ import lib
 def main() -> None:
     print("=== a Machine restarts without its Coordinator ===")
     m2 = lan.boot(images=["nginx:alpine"])["m2"]
-    nginx = ["--image", "nginx:alpine"]
-    lib.roddare("service", "run", "caller", *nginx, "--on", "m1")
-    lib.roddare("service", "run", "web", *nginx, "--on", "m2")
-    for service in ("caller", "web"):
-        lib.wait_service_state(service, "running", 60)
+    lib.run_service("caller", on="m1")
+    lib.run_service("web", on="m2")
+    lib.wait_running("caller", "web")
     before = lib.running_instance("web")
     # By address: m1's DNS responder is down together with the Coordinator.
     url = f"http://{lib.instance_ipv4('web')}/"
@@ -53,7 +51,7 @@ def main() -> None:
 
     after = lib.running_instance("web")
     lib.start_init()
-    lib.wait_service_state("web", "running", 30)
+    lib.wait_running("web", timeout_secs=30)
     lib.retry(20, "caller reaches web by name", lambda: lib.reaches("caller", "http://web/"))
     if lib.instance("web") != after:
         lib.fail("the Instance was replaced when the Coordinator returned")

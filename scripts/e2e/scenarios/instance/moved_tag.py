@@ -31,8 +31,8 @@ def main() -> None:
     print("=== a restart keeps the writable layer only on the same image ===")
     lib.boot_two_machines()
     lib.roddare("volume", "create", "data", "--on", "m1")
-    lib.roddare("service", "run", "base", "--image", "nginx:alpine", "--on", "m1")
-    lib.wait_service_state("base", "running", 60)
+    lib.run_service("base", on="m1")
+    lib.wait_running("base")
     store = lib.state_dir("m1") / "images"
     file = lib.volume_dir("m1", "data") / "starts"
 
@@ -44,10 +44,7 @@ def main() -> None:
             lib.fail(f"start {count} was {starts()[count - 1]!r}, not {want!r}")
 
     publish(store, "one")
-    lib.roddare(
-        "service", "run", "web", "--image", IMAGE, "--on", "m1",
-        "--volume", "data:/data", "--", "sh", "-c", SCRIPT,
-    )
+    lib.run_service("web", "--volume", "data:/data", image=IMAGE, on="m1", sh=SCRIPT)
     check_start("one after nothing")
     lib.running_instance("web")
     lib.runc("kill", "web", "KILL")

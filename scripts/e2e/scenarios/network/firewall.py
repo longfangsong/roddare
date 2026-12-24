@@ -14,20 +14,16 @@ import lib
 def main() -> None:
     print("=== Machine ports leave DNS and the API alone; flushed rules return ===")
     lib.boot_two_machines()
-    run = ["service", "run"]
-    refused = lib.roddare(
-        *run, "thief", "--image", "nginx:alpine", "--on", "m1", "--port", str(lib.PORT), check=False
-    )
+    refused = lib.run_service("thief", "--port", str(lib.PORT), on="m1", check=False)
     if refused.returncode == 0 or "reserved for roddare" not in refused.stderr:
         lib.fail(f"a Service was given the Coordinator's port: {refused.stderr}")
     print("PASS: the port the Coordinator listens on is refused")
 
     # On m1, whose bridge gateway answers DNS and the internal API.
     ports = ["--port", "53/udp", "--port", "53", "--port", "7777", "--port", "80"]
-    lib.roddare(*run, "greedy", "--image", "nginx:alpine", "--on", "m1", *ports)
-    lib.roddare(*run, "web", "--image", "nginx:alpine", "--on", "m1")
-    for service in ("greedy", "web"):
-        lib.wait_service_state(service, "running", 60)
+    lib.run_service("greedy", *ports, on="m1")
+    lib.run_service("web", on="m1")
+    lib.wait_running("greedy", "web")
     lib.retry(
         20,
         "the Machine port answers",

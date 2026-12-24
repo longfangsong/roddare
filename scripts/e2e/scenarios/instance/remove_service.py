@@ -12,8 +12,8 @@ import lib
 def main() -> None:
     print("=== remove a Service, its container is gone ===")
     lib.boot_two_machines()
-    lib.roddare("service", "run", "web2", "--image", "nginx:alpine")
-    lib.wait_service_state("web2", "running", 60)
+    lib.run_service("web2")
+    lib.wait_running("web2")
 
     lib.running_instance("web2")
     lib.roddare("service", "rm", "web2")

@@ -24,13 +24,13 @@ if "tun0" in [name for _, name in socket.if_nameindex()]:
 def main() -> None:
     print("=== a Service can open /dev/net/tun and create a tun device ===")
     lib.boot_two_machines()
-    python = ["--image", "python:3-alpine", "--", "python3", "-c", CREATE_TUN]
-    lib.roddare("service", "run", "tuncheck", "--cap-add", "NET_ADMIN", *python)
+    create_tun = {"image": "python:3-alpine", "command": ["python3", "-c", CREATE_TUN]}
+    lib.run_service("tuncheck", "--cap-add", "NET_ADMIN", **create_tun)
     lib.wait_output("tuncheck", "tun0 is there", 90)
     print("PASS: /dev/net/tun opened and tun0 created")
 
     # The capability is what allows it.
-    lib.roddare("service", "run", "without", *python)
+    lib.run_service("without", **create_tun)
     lib.retry(
         60,
         "creating a tun device without NET_ADMIN is refused",

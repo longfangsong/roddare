@@ -13,18 +13,10 @@ def main() -> None:
     print("=== a Volume's data outlives the Service that wrote it ===")
     lib.boot_two_machines()
     lib.roddare("volume", "create", "data", "--on", "m1")
-    lib.roddare(
-        "service",
-        "run",
-        "writer",
-        "--image",
-        "alpine",
-        "--volume",
-        "data:/data",
-        "--",
-        "sh",
-        "-c",
-        "echo kept > /data/marker && echo written && sleep 3600",
+    lib.run_service(
+        "writer", "--volume", "data:/data",
+        image="alpine",
+        sh="echo kept > /data/marker && echo written && sleep 3600",
     )
     lib.wait_output("writer", "written", 90)
     if lib.service("writer")["machine"] != "m1":
@@ -33,18 +25,10 @@ def main() -> None:
 
     # Removing the Service must not touch the Volume (story 40).
     lib.roddare("service", "rm", "writer")
-    lib.roddare(
-        "service",
-        "run",
-        "reader",
-        "--image",
-        "alpine",
-        "--volume",
-        "data:/data",
-        "--",
-        "sh",
-        "-c",
-        "grep -q kept /data/marker && echo found && sleep 3600",
+    lib.run_service(
+        "reader", "--volume", "data:/data",
+        image="alpine",
+        sh="grep -q kept /data/marker && echo found && sleep 3600",
     )
     lib.wait_output("reader", "found", 90)
     print("PASS: data written before service rm was there for the next Service")

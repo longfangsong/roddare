@@ -12,10 +12,9 @@ import lib
 def main() -> None:
     print("=== two Services land on different Machines ===")
     lib.boot_two_machines()
-    lib.roddare("service", "run", "web1", "--image", "nginx:alpine")
-    lib.roddare("service", "run", "web2", "--image", "nginx:alpine")
-    lib.wait_service_state("web1", "running", 60)
-    lib.wait_service_state("web2", "running", 60)
+    lib.run_service("web1")
+    lib.run_service("web2")
+    lib.wait_running("web1", "web2")
     m_web1 = lib.service("web1")["machine"]
     m_web2 = lib.service("web2")["machine"]
     if m_web1 == m_web2:

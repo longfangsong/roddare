@@ -14,11 +14,9 @@ import lib
 def main() -> None:
     print("=== a peer's new LAN address replaces the old route ===")
     m2 = lan.boot(images=["nginx:alpine"])["m2"]
-    nginx = ["--image", "nginx:alpine"]
-    lib.roddare("service", "run", "caller", *nginx, "--on", "m1")
-    lib.roddare("service", "run", "web", *nginx, "--on", "m2")
-    for service in ("caller", "web"):
-        lib.wait_service_state(service, "running", 60)
+    lib.run_service("caller", on="m1")
+    lib.run_service("web", on="m2")
+    lib.wait_running("caller", "web")
     web = lib.running_instance("web")
     # Not by name, which may lead to the IPv6 address: m2 keeps that one.
     url = f"http://{lib.instance_ipv4('web')}/"

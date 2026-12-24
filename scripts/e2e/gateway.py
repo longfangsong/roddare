@@ -20,10 +20,10 @@ def boot_with_backends() -> None:
     if not BIN.exists():
         lib.fail(f"gateway binary missing at {BIN}; run cargo build --release -p roddare-gateway")
     lib.boot_two_machines()
-    lib.roddare("service", "run", "web1", "--image", "nginx:alpine")
-    lib.roddare("service", "run", "web2", "--image", "httpd:alpine")
+    lib.run_service("web1")
+    lib.run_service("web2", image="httpd:alpine")
     for service in ("web1", "web2"):
-        lib.wait_service_state(service, "running", 90)
+        lib.wait_running(service, timeout_secs=90)
         lib.retry(30, f"{service} has a network address", lambda: lib.instance_ipv4(service))
 
 

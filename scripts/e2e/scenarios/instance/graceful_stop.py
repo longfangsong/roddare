@@ -10,22 +10,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 import lib
 
-# nginx's image names SIGQUIT.
+# nginx's image names SIGQUIT. Both say `up` once they have set their traps.
 SAVES = """trap 'sleep 2; echo "$VERSION QUIT" >> /data/said; exit' QUIT
 trap 'echo TERM >> /data/said; exit' TERM
 echo up; while :; do sleep 0.1; done"""
 IGNORES = "trap '' QUIT TERM; echo up; while :; do sleep 0.1; done"
-
-
-def run(name: str, script: str, *options: str) -> None:
-    lib.roddare(
-        "service", "run", name, "--image", "nginx:alpine", "--on", "m1", *options, "--", "sh", "-c", script
-    )
-
-
-def wait_up(name: str) -> None:
-    """The script has set its traps."""
-    lib.retry(60, f"{name} is up", lambda: "up" in lib.roddare("service", "logs", name).stdout)
 
 
 def main() -> None:
@@ -39,20 +28,20 @@ def main() -> None:
         if said != want:
             lib.fail(f"the Instances said {said!r} when stopped, not {want!r}")
 
-    options = ["--volume", "data:/data"]
+    volume = ["--volume", "data:/data"]
 
-    run("saves", SAVES, *options, "--env", "VERSION=1")
-    wait_up("saves")
+    lib.run_service("saves", *volume, "--env", "VERSION=1", on="m1", sh=SAVES)
+    lib.wait_output("saves", "up")
     old = lib.running_instance("saves")
-    run("saves", SAVES, *options, "--env", "VERSION=2")
+    lib.run_service("saves", *volume, "--env", "VERSION=2", on="m1", sh=SAVES)
     lib.retry(30, "saves is replaced", lambda: lib.instance("saves") not in (None, old))
     check_said("1 QUIT\n")
     print("PASS: a replaced Instance finishes, asked with its image's signal")
 
     for name in ("ignores1", "ignores2"):
-        run(name, IGNORES)
-        wait_up(name)
-    wait_up("saves")
+        lib.run_service(name, on="m1", sh=IGNORES)
+        lib.wait_output(name, "up")
+    lib.wait_output("saves", "up")
     started = time.monotonic()
     for name in ("saves", "ignores1", "ignores2"):
         lib.roddare("service", "rm", name)

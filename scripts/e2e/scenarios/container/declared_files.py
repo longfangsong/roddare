@@ -16,18 +16,10 @@ def main() -> None:
 
     local = lib.WORK / "config.yaml"
     local.write_text("listen: 8080\n")
-    lib.roddare(
-        "service",
-        "run",
-        "web",
-        "--image",
-        "alpine",
-        "--file",
-        f"/etc/app/config.yaml={local}",
-        "--",
-        "sh",
-        "-c",
-        "grep -q 'listen: 8080' /etc/app/config.yaml"
+    lib.run_service(
+        "web", "--file", f"/etc/app/config.yaml={local}",
+        image="alpine",
+        sh="grep -q 'listen: 8080' /etc/app/config.yaml"
         # The complaint is dropped: busybox mixes it into the line below.
         " && ! (echo x >> /etc/app/config.yaml) 2>/dev/null"
         " && echo as declared && sleep 3600",
@@ -44,10 +36,11 @@ def main() -> None:
 
     # The user a container runs as reads the file; other users of the Machine, who
     # may have the same id, reach neither it nor the Secrets roddare keeps.
-    lib.roddare(
-        "service", "run", "unprivileged", "--image", "alpine", "--on", "m1", "--user", "1000",
-        "--file", f"/etc/app/config.yaml={local}",
-        "--", "sh", "-c", "cat /etc/app/config.yaml && sleep 3600",
+    lib.run_service(
+        "unprivileged", "--user", "1000", "--file", f"/etc/app/config.yaml={local}",
+        image="alpine",
+        on="m1",
+        sh="cat /etc/app/config.yaml && sleep 3600",
     )
     lib.wait_output("unprivileged", "listen: 8080", 90)
     # The scenario's own directory must not be what keeps them out.
@@ -70,49 +63,28 @@ def main() -> None:
 
     # Changing the content restarts the Instance with the new content.
     local.write_text("listen: 9090\n")
-    lib.roddare(
-        "service",
-        "run",
-        "web",
-        "--image",
-        "alpine",
-        "--file",
-        f"/etc/app/config.yaml={local}",
-        "--",
-        "sh",
-        "-c",
-        "grep -q 'listen: 9090' /etc/app/config.yaml && echo changed && sleep 3600",
+    lib.run_service(
+        "web", "--file", f"/etc/app/config.yaml={local}",
+        image="alpine",
+        sh="grep -q 'listen: 9090' /etc/app/config.yaml && echo changed && sleep 3600",
     )
     lib.wait_output("web", "changed", 90)
     print("PASS: editing the content restarted the Instance with it")
 
     # Removing it from the declaration restarts the Instance without it.
-    lib.roddare(
-        "service",
-        "run",
+    lib.run_service(
         "web",
-        "--image",
-        "alpine",
-        "--",
-        "sh",
-        "-c",
-        "[ ! -e /etc/app/config.yaml ] && echo gone && sleep 3600",
+        image="alpine",
+        sh="[ ! -e /etc/app/config.yaml ] && echo gone && sleep 3600",
     )
     lib.wait_output("web", "gone", 90)
     print("PASS: removing the declaration removed the file")
 
     # A Declared File and a Volume may not claim overlapping paths.
     lib.roddare("volume", "create", "data", "--on", "m1")
-    clash = lib.roddare(
-        "service",
-        "run",
-        "clash",
-        "--image",
-        "alpine",
-        "--volume",
-        "data:/config",
-        "--file",
-        f"/config/app.yaml={local}",
+    clash = lib.run_service(
+        "clash", "--volume", "data:/config", "--file", f"/config/app.yaml={local}",
+        image="alpine",
         check=False,
     )
     if clash.returncode == 0:

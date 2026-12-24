@@ -167,22 +167,12 @@ def main() -> None:
         "m1 visible in machine ls",
         lambda: "m1" in lib.roddare("machine", "ls").stdout,
     )
-    lib.roddare(
-        "service",
-        "run",
-        "udpecho",
-        "--image",
-        "python:3-alpine",
-        "--port",
-        f"{UDP_PORT}/udp",
-        "--",
-        "python3",
-        "-u",
-        "-c",
-        SERVER_CODE,
-        str(UDP_PORT),
+    lib.run_service(
+        "udpecho", "--port", f"{UDP_PORT}/udp",
+        image="python:3-alpine",
+        command=["python3", "-u", "-c", SERVER_CODE, str(UDP_PORT)],
     )
-    lib.wait_service_state("udpecho", "running", 120)
+    lib.wait_running("udpecho", timeout_secs=120)
     machine = lib.machine("m1")
     lan_ipv4, lan_ipv6 = machine["lan_ipv4"], machine.get("lan_ipv6")
 

@@ -12,18 +12,7 @@ import lib
 def main() -> None:
     print("=== gpu constraint waits, then a suitable Machine appears ===")
     lib.boot_two_machines()
-    lib.roddare(
-        "service",
-        "run",
-        "gpujob",
-        "--image",
-        "alpine",
-        "--constraint",
-        "gpu=true",
-        "--",
-        "sleep",
-        "3600",
-    )
+    lib.run_service("gpujob", "--constraint", "gpu=true", image="alpine", command=["sleep", "3600"])
     lib.wait_service_state("gpujob", "waiting: no Machine with label gpu=true", 30)
     print("PASS: gpujob waits with a reason")
     lib.join_machine("m3", "--label", "gpu=true")
@@ -32,7 +21,7 @@ def main() -> None:
         "gpujob placed on m3",
         lambda: lib.service("gpujob")["machine"] == "m3",
     )
-    lib.wait_service_state("gpujob", "running", 90)
+    lib.wait_running("gpujob", timeout_secs=90)
     print("PASS: gpujob started on m3 after it joined with gpu=true")
 
 

@@ -12,8 +12,8 @@ import lib
 def main() -> None:
     print("=== kill a container, check it is restarted ===")
     lib.boot_two_machines()
-    lib.roddare("service", "run", "web1", "--image", "nginx:alpine")
-    lib.wait_service_state("web1", "running", 60)
+    lib.run_service("web1")
+    lib.wait_running("web1")
 
     before = lib.running_instance("web1")
     lib.runc("kill", "web1", "KILL")

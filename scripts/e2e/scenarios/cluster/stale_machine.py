@@ -14,12 +14,10 @@ import lib
 def main() -> None:
     print("=== a Machine goes silent, then the Coordinator restarts ===")
     lan.boot(images=["nginx:alpine"])
-    nginx = ["--image", "nginx:alpine"]
-    lib.roddare("service", "run", "caller", *nginx, "--on", "m1")
+    lib.run_service("caller", on="m1")
     # DNS names have no case; Service names do.
-    lib.roddare("service", "run", "Far", *nginx, "--on", "m2")
-    for service in ("caller", "Far"):
-        lib.wait_service_state(service, "running", 60)
+    lib.run_service("Far", on="m2")
+    lib.wait_running("caller", "Far")
     address = lib.instance_ipv4("Far")
     lib.retry(20, "Far resolves", lambda: lib.resolve_in("caller", "Far") == address)
     lib.retry(20, "caller reaches Far", lambda: lib.reaches("caller", "http://Far/"))
@@ -32,25 +30,25 @@ def main() -> None:
 
     # m1 has more Services than m2 by the second one, and still gets both.
     for name in ("new-1", "new-2"):
-        lib.roddare("service", "run", name, *nginx)
-        lib.wait_service_state(name, "running", 60)
+        lib.run_service(name)
+        lib.wait_running(name)
         if lib.service(name)["machine"] != "m1":
             lib.fail(f"{name} was not placed on m1: {lib.service_line(name)}")
-    lib.roddare("service", "run", "pinned", *nginx, "--on", "m2")
+    lib.run_service("pinned", on="m2")
     lib.wait_service_state("pinned", "no heartbeat from m2", 5)
     print("PASS: new Services go to the Machine that is there")
 
     lib.stop_init()
     lib.start_init()
-    lib.wait_service_state("caller", "running", 30)
+    lib.wait_running("caller", timeout_secs=30)
     lib.retry(20, "DNS answers again", lambda: lib.resolve_in("caller", "coordinator"))
     if lib.resolve_in("caller", "Far") != address:
         lib.fail("Far no longer resolves after the Coordinator restarted")
     print("PASS: the restarted Coordinator did not make a running Service's name vanish")
 
     lan.plug_back("m2")
-    lib.wait_service_state("pinned", "running", 60)
-    lib.wait_service_state("Far", "running", 10)
+    lib.wait_running("pinned")
+    lib.wait_running("Far", timeout_secs=10)
     if lib.instance("Far") != far:
         lib.fail("Far was replaced though it never stopped")
     lib.retry(20, "caller reaches Far again", lambda: lib.reaches("caller", "http://Far/"))

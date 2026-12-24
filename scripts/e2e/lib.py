@@ -20,7 +20,7 @@ import time
 import traceback
 import urllib.request
 from pathlib import Path
-from typing import Callable, Dict, Iterator, List, Optional, Tuple, Union
+from typing import Callable, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
 E2E_DIR = Path(__file__).resolve().parent
 BIN = Path(
@@ -245,6 +245,26 @@ def service(name: str) -> dict:
     raise LookupError(f"no Service named {name}")
 
 
+def run_service(
+    name: str,
+    *options: str,
+    image: str = "nginx:alpine",
+    on: str = "",
+    sh: str = "",
+    command: Sequence[str] = (),
+    check: bool = True,
+) -> subprocess.CompletedProcess:
+    """`service run`: declare a Service, or change it. `sh` is a script to run instead
+    of a `command`."""
+    if on:
+        options += ("--on", on)
+    if sh:
+        command = ["sh", "-c", sh]
+    if command:
+        options += ("--", *command)
+    return roddare("service", "run", name, "--image", image, *options, check=check)
+
+
 def wait_service_state(name: str, want: str, timeout_secs: float = 60) -> str:
     """Wait until the `service ls` line of a Service contains `want`.
 
@@ -259,6 +279,11 @@ def wait_service_state(name: str, want: str, timeout_secs: float = 60) -> str:
         if time.monotonic() >= deadline:
             fail(f"service {name} never reached '{want}' (last: {line or '<missing>'})")
         time.sleep(1)
+
+
+def wait_running(*names: str, timeout_secs: float = 60) -> None:
+    for name in names:
+        wait_service_state(name, "running", timeout_secs)
 
 
 def wait_output(name: str, line: str, timeout_secs: float = 60) -> None:
