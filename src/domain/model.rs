@@ -4,6 +4,7 @@
 //! speak them (`application/keeper/`, `application/coordinator/`).
 
 use serde::{Deserialize, Serialize};
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 pub use roddare_sdk::{
     DeclaredFile, EnvValue, LabelConstraint, MachinePort, Mount, PortBind, PortProtocol, SecretRef,
@@ -33,11 +34,11 @@ pub struct RoutingPeer {
     /// `fe00:<index>::/64` (ADR 0006, ADR 0013).
     pub subnet_index: u8,
     /// The peer's IPv4 LAN address, the next hop for its IPv4 subnet.
-    pub lan_ipv4: String,
+    pub lan_ipv4: Ipv4Addr,
     /// The peer's IPv6 LAN address, the next hop for its IPv6 subnet; absent
     /// on an IPv4-only peer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lan_ipv6: Option<String>,
+    pub lan_ipv6: Option<Ipv6Addr>,
 }
 
 /// What an Instance is doing right now, as seen by its Keeper.

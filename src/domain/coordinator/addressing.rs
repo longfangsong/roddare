@@ -25,8 +25,8 @@ pub fn routing_peers(
             }
             Some(RoutingPeer {
                 subnet_index: m.subnet_index?,
-                lan_ipv4: observed.lan_ipv4_of(&m.name)?.to_string(),
-                lan_ipv6: observed.lan_ipv6_of(&m.name).map(|a| a.to_string()),
+                lan_ipv4: observed.lan_ipv4_of(&m.name)?,
+                lan_ipv6: observed.lan_ipv6_of(&m.name),
             })
         })
         .collect();

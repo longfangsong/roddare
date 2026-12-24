@@ -6,6 +6,8 @@
 //!   serves the HTTP/JSON API.
 //! - [`keeper`]: the Keeper role's application service — it heartbeats to the
 //!   Coordinator and uses runc to carry out the actions the domain decides on.
+//! - [`protocol`]: what the two say to each other, so that neither depends on the
+//!   other.
 //!
 //! Everything here is orchestration; all cluster rules live in `domain/`, and
 //! all container-runtime mechanisms (image pull, network setup, execution) live
@@ -14,3 +16,4 @@
 
 pub mod coordinator;
 pub mod keeper;
+pub mod protocol;

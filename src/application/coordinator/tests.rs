@@ -1,5 +1,5 @@
 use super::*;
-use crate::application::keeper::{CoordinatorMessage, ExecOutputStream, KeeperMessage};
+use crate::application::protocol::{CoordinatorMessage, ExecOutputStream, KeeperMessage};
 use roddare_sdk::parse_declarations;
 use std::net::SocketAddr;
 

@@ -438,25 +438,22 @@ fn local_indices(subnet_index: u8, local_subnets: &[u8]) -> Vec<u8> {
 
 /// Route one peer Machine's subnet through its LAN address, replacing any stale
 /// route (a peer whose LAN IP changed via DHCP keeps working once this runs).
-/// Idempotent: an already-correct route is left alone.
+/// Idempotent, and there is no moment without a route.
 pub fn ensure_route(peer: &crate::domain::RoutingPeer, ipv6: bool) -> Result<()> {
     let dest = subnet_cidr_ipv4(peer.subnet_index);
-    if let Ok(out) = Command::new("ip").args(["route", "get", &dest]).output() {
-        let text = String::from_utf8_lossy(&out.stdout);
-        if text.contains(&format!("via {}", peer.lan_ipv4)) {
-            // IPv4 is already correct; fall through to check IPv6 below.
-        } else {
-            let _ = Command::new("ip").args(["route", "del", &dest]).status();
-            run_ip(&["route", "add", &dest, "via", &peer.lan_ipv4])?;
-        }
-    } else {
-        run_ip(&["route", "add", &dest, "via", &peer.lan_ipv4])?;
-    }
+    let lan_ipv4 = peer.lan_ipv4.to_string();
+    run_ip(&["route", "replace", &dest, "via", &lan_ipv4])?;
     if ipv6 {
         let dest_ipv6 = subnet_cidr_ipv6(peer.subnet_index);
         if let Some(lan_ipv6) = &peer.lan_ipv6 {
-            // `replace` is idempotent and also fixes a stale next hop.
-            run_ip(&["-6", "route", "replace", &dest_ipv6, "via", lan_ipv6])?;
+            run_ip(&[
+                "-6",
+                "route",
+                "replace",
+                &dest_ipv6,
+                "via",
+                &lan_ipv6.to_string(),
+            ])?;
         } else {
             // The peer degraded to IPv4-only: drop any stale IPv6 route.
             let _ = Command::new("ip")
@@ -1452,8 +1449,8 @@ mod tests {
     fn nat_rules_masquerade_both_families_and_exclude_peer_subnets() {
         let peer = RoutingPeer {
             subnet_index: 2,
-            lan_ipv4: "192.168.1.11".into(),
-            lan_ipv6: Some("fe00::11".into()),
+            lan_ipv4: "192.168.1.11".parse().unwrap(),
+            lan_ipv6: Some("fe00::11".parse().unwrap()),
         };
         let dual = nat_rules(1, std::slice::from_ref(&peer), true);
         assert_eq!(
@@ -1479,8 +1476,8 @@ mod tests {
     fn nat_rules_masquerade_every_local_subnet_and_exclude_cluster_subnets() {
         let peer = RoutingPeer {
             subnet_index: 2,
-            lan_ipv4: "192.168.1.11".into(),
-            lan_ipv6: Some("fe00::11".into()),
+            lan_ipv4: "192.168.1.11".parse().unwrap(),
+            lan_ipv6: Some("fe00::11".parse().unwrap()),
         };
         let rules = nat_rules_with_local_subnets(1, &[2], std::slice::from_ref(&peer), false);
         assert_eq!(
