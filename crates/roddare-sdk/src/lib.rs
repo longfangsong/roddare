@@ -474,6 +474,11 @@ pub struct DeclarationDiff {
 
 /// Read a declaration file: one YAML document per object. JSON is a subset of
 /// YAML, so the same reader takes both. Empty documents are skipped.
+///
+/// A field that means nothing is refused, because a declaration is complete: a
+/// misspelt `mounts` would otherwise run the Service without its data. Only files
+/// are read this strictly. The same types also travel between the Coordinator and
+/// Keepers of different versions, where a field one side does not know is normal.
 pub fn parse_declarations(body: &[u8]) -> Result<Vec<Declaration>, String> {
     let mut declarations = Vec::new();
     for document in serde_yaml::Deserializer::from_slice(body) {
@@ -482,11 +487,40 @@ pub fn parse_declarations(body: &[u8]) -> Result<Vec<Declaration>, String> {
         if value.is_null() {
             continue;
         }
-        declarations.push(
-            Declaration::deserialize(value).map_err(|e| format!("invalid declaration: {e}"))?,
-        );
+        let declaration =
+            Declaration::deserialize(&value).map_err(|e| format!("invalid declaration: {e}"))?;
+        let unknown = unknown_fields(&declaration, value);
+        if !unknown.is_empty() {
+            return Err(format!(
+                "invalid declaration: {} has unknown fields: {}",
+                declaration.label(),
+                unknown.join(", ")
+            ));
+        }
+        declarations.push(declaration);
     }
     Ok(declarations)
+}
+
+/// The paths of the fields in `value` that `declaration`, which was read from it,
+/// did not take.
+fn unknown_fields(declaration: &Declaration, mut value: serde_yaml::Value) -> Vec<String> {
+    // `kind` chose the type and is not a field of it.
+    if let Some(fields) = value.as_mapping_mut() {
+        fields.remove("kind");
+    }
+    let mut unknown = Vec::new();
+    let mut note = |path: serde_ignored::Path| unknown.push(path.to_string());
+    let read = match declaration {
+        Declaration::Service(_) => {
+            serde_ignored::deserialize::<_, _, ServiceSpec>(value, &mut note).map(drop)
+        }
+        Declaration::Volume(_) => {
+            serde_ignored::deserialize::<_, _, VolumeRequest>(value, &mut note).map(drop)
+        }
+    };
+    debug_assert!(read.is_ok(), "the declaration was read from this value");
+    unknown
 }
 
 /// Write declarations as a declaration file: one YAML document per object.
@@ -1007,6 +1041,44 @@ mod tests {
         assert!(parse_declarations(b"").unwrap().is_empty());
         let err = parse_declarations(b"kind: task\nname: backup\n").unwrap_err();
         assert!(err.contains("task"), "{err}");
+    }
+
+    #[test]
+    fn a_field_that_means_nothing_is_refused_and_named() {
+        let file = b"kind: service\nname: db\nimage: postgres\nmount:\n  - volume: data\n";
+        let err = parse_declarations(file).unwrap_err();
+        assert!(err.contains("service/db") && err.contains("mount"), "{err}");
+
+        let nested =
+            b"kind: service\nname: db\nimage: postgres\nports:\n  - port: 80\n    protocl: udp\n";
+        let err = parse_declarations(nested).unwrap_err();
+        assert!(err.contains("ports.0.protocl"), "{err}");
+
+        let volume = b"kind: volume\nname: data\nmachine: m1\nsize: 1\n";
+        assert!(parse_declarations(volume).unwrap_err().contains("size"));
+    }
+
+    #[test]
+    fn every_field_a_service_can_have_is_a_known_one() {
+        let file = b"kind: service
+name: db
+image: postgres
+command: [postgres]
+env: {MODE: fast, PASSWORD: {secret: db-password}}
+user: postgres
+on: m1
+constraints: [{key: disk, value: ssd}]
+ports: [{port: 5432, protocol: tcp, bind: loopback}]
+mounts: [{volume: data, path: /data}]
+files: [{path: /etc/db.conf, content: x}]
+cap_add: [SYS_NICE]
+";
+        let declarations = parse_declarations(file).unwrap();
+        let exported = render_declarations(&declarations).unwrap();
+        assert_eq!(
+            parse_declarations(exported.as_bytes()).unwrap(),
+            declarations
+        );
     }
 
     #[test]
