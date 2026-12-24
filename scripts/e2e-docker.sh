@@ -39,7 +39,7 @@ export repo bin gateway image seed logs
 
 # The scenarios to run: a directory stands for those in it, no name at all for every one.
 cd "$repo/scripts/e2e/scenarios"
-[ $# -gt 0 ] || set -- */
+[ $# -gt 0 ] || set -- [a-z]*/
 names=$(for name in "$@"; do
   if [ -d "$name" ]; then (cd "$name" && ls *.py | sed 's/\.py$//'); else echo "$name"; fi
 done | sort -u)
