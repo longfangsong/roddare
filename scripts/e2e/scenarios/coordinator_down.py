@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""Scenario: Coordinator down, containers keep running; restart adopts them
-(step 6 of the original)."""
+"""Scenario: Coordinator down, containers keep running; restart adopts them."""
 
 import sys
 import time

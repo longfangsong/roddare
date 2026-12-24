@@ -2,8 +2,6 @@
 """Scenario: a Service whose image cannot be pulled says why and does not get in
 the way of the other Services on its Machine."""
 
-import json
-import urllib.request
 import sys
 from pathlib import Path
 
@@ -22,17 +20,8 @@ def main() -> None:
 
     lib.roddare("service", "run", "web", "--image", "nginx:alpine", "--on", "m1", "--port", "80")
     lib.wait_service_state("web", "running", 60)
-    address = next(
-        machine["lan_ipv4"]
-        for machine in json.loads(lib.roddare("machine", "ls", "--json").stdout)
-        if machine["name"] == "m1"
-    )
-
-    def answers() -> bool:
-        with urllib.request.urlopen(f"http://{address}/", timeout=2) as reply:
-            return reply.status == 200
-
-    lib.retry(20, "web answers on its Machine port", answers)
+    url = f"http://{lib.lan_ipv4('m1')}/"
+    lib.retry(20, "web answers on its Machine port", lambda: b"nginx" in lib.fetch(url))
     print("PASS: another Service on that Machine started and opened its Machine port")
 
 

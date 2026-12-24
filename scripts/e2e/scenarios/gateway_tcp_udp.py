@@ -6,17 +6,14 @@ import socket
 import ssl
 import sys
 import threading
-import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import gateway
 import lib
+from gateway import FIXTURES
 
-REPO = Path(__file__).resolve().parent.parent.parent.parent
-FIXTURES = REPO / "crates" / "roddare-gateway" / "tests" / "fixtures"
-HTTP_PORT = 18080
-HTTPS_PORT = 18443
 RAW_TCP_PORT = 15432
 SNI_PORT = 18444
 UDP_LISTEN_PORT = 15354
@@ -66,15 +63,7 @@ def read_http_response(sock) -> bytes:
 
 def main() -> None:
     print("=== the gateway forwards raw TCP/UDP and routes HostSNI by TLS termination ===")
-    if not lib.GATEWAY_BIN.exists():
-        lib.fail(f"gateway binary missing at {lib.GATEWAY_BIN}; run cargo build --release -p roddare-gateway")
-    lib.boot_two_machines()
-    lib.roddare("service", "run", "web1", "--image", "nginx:alpine")
-    lib.roddare("service", "run", "web2", "--image", "httpd:alpine")
-    lib.wait_service_state("web1", "running", 90)
-    lib.wait_service_state("web2", "running", 90)
-    lib.retry(30, "web1 has a network address", lambda: lib.instance_ipv4("web1"))
-    lib.retry(30, "web2 has a network address", lambda: lib.instance_ipv4("web2"))
+    gateway.boot_with_backends()
 
     hosts = {
         "web1.roddare": lib.instance_ipv4("web1"),
@@ -149,16 +138,7 @@ udp:
             )
         )
         config.write_text(routes)
-        command = [
-            str(lib.GATEWAY_BIN),
-            "--config",
-            str(config),
-            "--http-port",
-            str(HTTP_PORT),
-            "--https-port",
-            str(HTTPS_PORT),
-        ]
-        gateway = lib.start_process(command, "gateway-tcp-udp.log")
+        process = gateway.start(config, "gateway-tcp-udp.log")
 
         # Raw TCP: wait until the backend answers an HTTP request over the
         # plain TCP route.
@@ -241,9 +221,9 @@ udp:
         print("PASS: a removed route can be added again while an old connection is open")
 
         # A new gateway takes over the ports of one that died with clients connected.
-        gateway.kill()
-        gateway.wait()
-        gateway = lib.start_process(command, "gateway-tcp-udp-restarted.log")
+        process.kill()
+        process.wait()
+        gateway.start(config, "gateway-tcp-udp-restarted.log")
         lib.retry(5, "the gateway is back", lambda: accepts(RAW_TCP_PORT))
         connected.close()
         print("PASS: the gateway restarts while clients of the old one are connected")

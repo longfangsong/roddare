@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Scenario: kill a container, check it is restarted (step 3 of the original)."""
+"""Scenario: kill a container, check it is restarted."""
 
 import sys
 from pathlib import Path

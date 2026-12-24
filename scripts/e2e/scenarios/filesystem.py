@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Scenario: a container has a writable rootfs, /tmp, /dev and /sys, and
-loopback works inside it (step 8 of the original)."""
+loopback works inside it."""
 
 import sys
 from pathlib import Path

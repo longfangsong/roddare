@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""Scenario: gpu constraint waits, then a suitable Machine appears
-(step 5 of the original)."""
+"""Scenario: gpu constraint waits, then a suitable Machine appears."""
 
 import sys
 from pathlib import Path

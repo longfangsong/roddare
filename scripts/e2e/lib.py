@@ -27,10 +27,6 @@ BIN = Path(
     os.environ.get("RODDARE_BIN")
     or E2E_DIR.parent.parent / "target" / "release" / "roddare"
 )
-GATEWAY_BIN = Path(
-    os.environ.get("RODDARE_GATEWAY_BIN")
-    or E2E_DIR.parent.parent / "target" / "release" / "roddare-gateway"
-)
 # Where the Keepers keep runc's records and the bundles (src/infra/container.rs).
 RUNC_ROOT = "/run/roddare/runc"
 BUNDLES = Path("/run/roddare/bundles")
@@ -279,8 +275,9 @@ def instance_exists(service: str) -> bool:
     return any(entry["id"] == service for entry in entries)
 
 
-# Boot the Coordinator on m1 and join m2, waiting until both are visible.
 def boot_two_machines() -> subprocess.Popen:
+    """Boot the Coordinator on m1 and join m2, waiting until both are visible.
+    Returns m2's process."""
     start_init()
     m2 = join_machine("m2")
     retry(15, "m1 visible in machine ls", lambda: "m1" in roddare("machine", "ls").stdout)
@@ -308,12 +305,17 @@ def instance_ipv4(service: str) -> str:
     return ""
 
 
-def lan_ipv4(machine: str) -> str:
-    """The LAN address one Machine reported."""
+def machine(name: str) -> dict:
+    """What the Coordinator says of one Machine (`MachineView` in docs/api.md)."""
     for view in json.loads(roddare("machine", "ls", "--json").stdout):
-        if view["name"] == machine:
-            return view["lan_ipv4"]
-    fail(f"no Machine named {machine}")
+        if view["name"] == name:
+            return view
+    raise LookupError(f"no Machine named {name}")
+
+
+def lan_ipv4(name: str) -> str:
+    """The LAN address one Machine reported."""
+    return machine(name)["lan_ipv4"]
 
 
 def fetch(url: str) -> bytes:

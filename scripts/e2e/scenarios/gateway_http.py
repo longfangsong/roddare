@@ -20,12 +20,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import gateway
 import lib
+from gateway import FIXTURES, HTTP_PORT, HTTPS_PORT
 
-REPO = Path(__file__).resolve().parent.parent.parent.parent
-FIXTURES = REPO / "crates" / "roddare-gateway" / "tests" / "fixtures"
-HTTP_PORT = 18080
-HTTPS_PORT = 18443
 ECHO_PORT = 18090
 
 
@@ -93,15 +91,7 @@ def served_certificate(host: str) -> str:
 
 def main() -> None:
     print("=== the gateway routes HTTP, terminates TLS and hot-reloads ===")
-    if not lib.GATEWAY_BIN.exists():
-        lib.fail(f"gateway binary missing at {lib.GATEWAY_BIN}; run cargo build --release -p roddare-gateway")
-    lib.boot_two_machines()
-    lib.roddare("service", "run", "web1", "--image", "nginx:alpine")
-    lib.roddare("service", "run", "web2", "--image", "httpd:alpine")
-    lib.wait_service_state("web1", "running", 90)
-    lib.wait_service_state("web2", "running", 90)
-    lib.retry(30, "web1 has a network address", lambda: lib.instance_ipv4("web1"))
-    lib.retry(30, "web2 has a network address", lambda: lib.instance_ipv4("web2"))
+    gateway.boot_with_backends()
 
     restore_hosts = lib.add_hosts(
         {
@@ -167,18 +157,7 @@ def main() -> None:
         key: {FIXTURES / "localhost.key"}
 """
         write_config(base_routes)
-        lib.start_process(
-            [
-                str(lib.GATEWAY_BIN),
-                "--config",
-                str(config),
-                "--http-port",
-                str(HTTP_PORT),
-                "--https-port",
-                str(HTTPS_PORT),
-            ],
-            "gateway-http.log",
-        )
+        gateway.start(config, "gateway-http.log")
 
         _, _, body_a = wait_status("a.test", 200)
         _, _, body_b = wait_status("b.test", 200)

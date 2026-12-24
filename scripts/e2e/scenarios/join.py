@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Scenario: init m1 and join m2 (step 1 of the original monolithic e2e.sh)."""
+"""Scenario: init m1 and join m2."""
 
 import sys
 import urllib.request

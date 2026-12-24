@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Scenario: remove a Service, its container is gone (step 7 of the original)."""
+"""Scenario: remove a Service, its container is gone."""
 
 import sys
 from pathlib import Path

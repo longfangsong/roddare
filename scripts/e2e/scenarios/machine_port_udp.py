@@ -106,14 +106,6 @@ def setup_client_netns(ipv6: bool) -> None:
         _ip("netns", "exec", CLIENT_NS, "ip", "-6", "route", "add", "default", "via", HOST_V6)
 
 
-def machine_addresses(name: str):
-    machines = json.loads(lib.roddare("machine", "ls", "--json").stdout)
-    for machine in machines:
-        if machine.get("name") == name:
-            return machine.get("lan_ipv4") or "", machine.get("lan_ipv6") or ""
-    return "", ""
-
-
 def udp_exchange(family: int, dest: str, payload: str):
     result = subprocess.run(
         [
@@ -191,12 +183,8 @@ def main() -> None:
         str(UDP_PORT),
     )
     lib.wait_service_state("udpecho", "running", 120)
-    machine = lib.service("udpecho")["machine"]
-    if not machine:
-        lib.fail("udpecho was not assigned to a Machine")
-    lan_ipv4, lan_ipv6 = machine_addresses(machine)
-    if not lan_ipv4:
-        lib.fail(f"Machine {machine} reported no IPv4 LAN address")
+    machine = lib.machine("m1")
+    lan_ipv4, lan_ipv6 = machine["lan_ipv4"], machine.get("lan_ipv6")
 
     setup_client_netns(bool(lan_ipv6))
     try:

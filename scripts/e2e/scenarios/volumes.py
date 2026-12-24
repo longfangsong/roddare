@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""Scenario: a Volume's data outlives the Service that wrote it
-(step 9 of the original)."""
+"""Scenario: a Volume's data outlives the Service that wrote it."""
 
 import sys
 from pathlib import Path

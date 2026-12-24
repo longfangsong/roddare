@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Scenario: two Services land on different Machines (step 2 of the original)."""
+"""Scenario: two Services land on different Machines."""
 
 import sys
 from pathlib import Path

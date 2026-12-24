@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""Scenario: update a Service's image, check the Instance is replaced
-(step 4 of the original), and that the old one runs until the new image is here."""
+"""Scenario: update a Service's image, check the Instance is replaced, and that the old one runs until the new image is here."""
 
 import socket
 import sys

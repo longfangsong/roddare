@@ -2,6 +2,7 @@
 """Scenario: Instances keep their network when a port joins or leaves the bridge
 they share."""
 
+import atexit
 import subprocess
 import sys
 from pathlib import Path
@@ -28,6 +29,7 @@ def main() -> None:
     lib.retry(10, "web reaches its gateway", reaches_gateway)
 
     # The lowest address there can be, which a bridge would take for its own.
+    atexit.register(subprocess.run, ["ip", "link", "del", "low0"], capture_output=True)
     ip("link", "add", "low0", "address", "02:00:00:00:00:01", "type", "veth", "peer", "low1")
     ip("link", "set", "low0", "master", "roddare0", "up")
     if not reaches_gateway():
