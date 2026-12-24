@@ -1,7 +1,7 @@
 //! Certificate storage, PEM parsing and the SNI certificate resolver.
 
 use crate::config::CertPaths;
-use crate::domain;
+use crate::hostname;
 use crate::private_file::{make_private, write_private};
 use anyhow::{Context, Result, bail};
 use rustls::pki_types::pem::PemObject;
@@ -186,7 +186,7 @@ pub fn lookup_cert(
     if let Some(cert) = map.get(&host) {
         return Some(cert.clone());
     }
-    domain::wildcard_for(&host).and_then(|wildcard| map.get(&wildcard).cloned())
+    hostname::wildcard_for(&host).and_then(|wildcard| map.get(&wildcard).cloned())
 }
 
 #[derive(Debug)]

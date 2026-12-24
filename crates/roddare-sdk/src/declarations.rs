@@ -1,0 +1,395 @@
+//! What an operator declares: Services, Volumes, and the declaration files that
+//! hold them (PRD 0007).
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// A label equality a Machine must satisfy to run a Service.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LabelConstraint {
+    pub key: String,
+    pub value: String,
+}
+
+/// The transport a Machine port carries. TCP unless the operator says UDP.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PortProtocol {
+    #[default]
+    Tcp,
+    Udp,
+}
+
+impl PortProtocol {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            PortProtocol::Tcp => "tcp",
+            PortProtocol::Udp => "udp",
+        }
+    }
+}
+
+/// Which of the Machine's addresses a Machine port answers on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PortBind {
+    /// Every address of the Machine: its LAN address and its loopback.
+    #[default]
+    Any,
+    /// The Machine's loopback address only: only the Machine itself reaches it.
+    Loopback,
+}
+
+/// A port on the Machine that runs the Service, forwarded to its Instance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MachinePort {
+    /// The Service's port, and the number the Machine answers on. Never 0.
+    pub port: u16,
+    #[serde(default)]
+    pub protocol: PortProtocol,
+    #[serde(default)]
+    pub bind: PortBind,
+}
+
+impl MachinePort {
+    /// How the operator writes it: `3425`, `3425/udp`, `127.0.0.1:3430`.
+    pub fn label(&self) -> String {
+        let mut out = String::new();
+        if self.bind == PortBind::Loopback {
+            out.push_str("127.0.0.1:");
+        }
+        out.push_str(&self.port.to_string());
+        if self.protocol == PortProtocol::Udp {
+            out.push_str("/udp");
+        }
+        out
+    }
+}
+
+impl std::fmt::Display for MachinePort {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.label())
+    }
+}
+
+/// A Volume mounted into a Container Service, at a path inside its Instance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Mount {
+    /// The Volume's name. It must already be declared.
+    pub volume: String,
+    /// Where it appears inside the Instance: an absolute path.
+    pub path: String,
+}
+
+impl Mount {
+    /// How the operator writes it: `data:/config`.
+    pub fn label(&self) -> String {
+        format!("{}:{}", self.volume, self.path)
+    }
+}
+
+/// A body of content declared inline in a Service and mounted read-only at a
+/// path in its Instance (PRD 0006). It travels with the Desired state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeclaredFile {
+    /// Where it appears inside the Instance: an absolute path.
+    pub path: String,
+    /// The file's content, written verbatim.
+    pub content: String,
+}
+
+impl DeclaredFile {
+    /// How the operator writes it: `/etc/app/config.yaml`.
+    pub fn label(&self) -> String {
+        self.path.clone()
+    }
+}
+
+/// A reference to a **Secret** by name. Used in a Service declaration where a
+/// value would otherwise be written inline, e.g. `env: { KEY: { secret: "key" } }`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretRef {
+    pub secret: String,
+}
+
+/// An environment value in a Service declaration: either a literal value or a
+/// reference to a **Secret** resolved by the Coordinator at heartbeat time.
+/// Serialises as a plain string for a literal and as `{ "secret": "name" }`
+/// for a reference, so existing declarations stay unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum EnvValue {
+    Literal(String),
+    Secret(SecretRef),
+}
+
+impl EnvValue {
+    /// How the operator writes it in a readable listing. A Secret is shown by
+    /// name, never by value.
+    pub fn label(&self) -> String {
+        match self {
+            EnvValue::Literal(value) => value.clone(),
+            EnvValue::Secret(reference) => format!("secret:{}", reference.secret),
+        }
+    }
+
+    /// The literal value, if this is not a Secret reference.
+    pub fn as_literal(&self) -> Option<&str> {
+        match self {
+            EnvValue::Literal(value) => Some(value),
+            EnvValue::Secret(_) => None,
+        }
+    }
+}
+
+impl From<String> for EnvValue {
+    fn from(value: String) -> Self {
+        EnvValue::Literal(value)
+    }
+}
+
+impl From<&str> for EnvValue {
+    fn from(value: &str) -> Self {
+        EnvValue::Literal(value.to_string())
+    }
+}
+
+/// Canonical OCI capability name: uppercase and prefixed with `CAP_`. Accepts
+/// names such as `SYS_ADMIN`, `CAP_NET_ADMIN` or lowercase variants. Returns
+/// `None` when the name contains characters a capability name cannot have.
+pub fn canonical_capability(name: &str) -> Option<String> {
+    if name.is_empty() {
+        return None;
+    }
+    let upper = name.to_ascii_uppercase();
+    let bare = upper.strip_prefix("CAP_").unwrap_or(&upper);
+    if bare.is_empty() || !bare.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
+    Some(format!("CAP_{bare}"))
+}
+
+/// A Container Service as declared by the operator.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ServiceSpec {
+    /// Unique across the cluster; also the container name suffix (`roddare-<name>`).
+    pub name: String,
+    /// Image from a public registry.
+    pub image: String,
+    /// Overrides the image's `Cmd`; the image's `Entrypoint` still precedes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, EnvValue>,
+    /// Overrides the image's `User`: `uid`, `name`, `uid:gid` or `name:group`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    /// Placement constraint: only this Machine may run the Service.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on: Option<String>,
+    /// Placement constraints: label equalities the Machine must have.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub constraints: Vec<LabelConstraint>,
+    /// Machine ports: ports on the Machine running the Service, forwarded to
+    /// its Instance, for clients outside the cluster (PRD 0002).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ports: Vec<MachinePort>,
+    /// Volumes mounted into the Instance. A Service mounting one is pinned to
+    /// that Volume's Machine.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mounts: Vec<Mount>,
+    /// Declared Files: content declared inline and mounted read-only into the
+    /// Instance (PRD 0006). Unlike a Volume, it does not pin the Service.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<DeclaredFile>,
+    /// Extra Linux capabilities granted to the container beyond roddare's
+    /// defaults, e.g. `SYS_ADMIN` or `CAP_NET_ADMIN`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cap_add: Vec<String>,
+}
+
+impl ServiceSpec {
+    /// Canonical JSON of this declaration alone (used by the Keeper, which only
+    /// holds a `ServiceSpec`).
+    pub fn spec_json(&self) -> String {
+        serde_json::to_string(self).expect("ServiceSpec always serializes")
+    }
+}
+
+/// A Volume to declare: its name and the Machine it lives on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VolumeRequest {
+    pub name: String,
+    pub machine: String,
+}
+
+/// One object in a **Declaration file** (PRD 0007): its `kind` says what it is,
+/// and the object names itself. Order inside a file is irrelevant.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+#[allow(clippy::large_enum_variant)]
+pub enum Declaration {
+    Service(ServiceSpec),
+    Volume(VolumeRequest),
+}
+
+impl Declaration {
+    /// How a diff names it: `service/web`, `volume/data`.
+    pub fn label(&self) -> String {
+        match self {
+            Declaration::Service(spec) => format!("service/{}", spec.name),
+            Declaration::Volume(volume) => format!("volume/{}", volume.name),
+        }
+    }
+}
+
+/// What submitting a declaration file would add and change, by kind and name.
+/// `apply` removes nothing, so there is no removal column.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeclarationDiff {
+    #[serde(default)]
+    pub add: Vec<String>,
+    #[serde(default)]
+    pub change: Vec<String>,
+}
+
+/// Read a declaration file: one YAML document per object. JSON is a subset of
+/// YAML, so the same reader takes both. Empty documents are skipped.
+///
+/// A field that means nothing is refused, because a declaration is complete: a
+/// misspelt `mounts` would otherwise run the Service without its data. Only files
+/// are read this strictly. The same types also travel between the Coordinator and
+/// Keepers of different versions, where a field one side does not know is normal.
+pub fn parse_declarations(body: &[u8]) -> Result<Vec<Declaration>, String> {
+    let mut declarations = Vec::new();
+    for document in serde_yaml::Deserializer::from_slice(body) {
+        let value = serde_yaml::Value::deserialize(document)
+            .map_err(|e| format!("invalid declaration file: {e}"))?;
+        if value.is_null() {
+            continue;
+        }
+        let declaration =
+            Declaration::deserialize(&value).map_err(|e| format!("invalid declaration: {e}"))?;
+        let unknown = unknown_fields(&declaration, value);
+        if !unknown.is_empty() {
+            return Err(format!(
+                "invalid declaration: {} has unknown fields: {}",
+                declaration.label(),
+                unknown.join(", ")
+            ));
+        }
+        declarations.push(declaration);
+    }
+    Ok(declarations)
+}
+
+/// The paths of the fields in `value` that `declaration`, which was read from it,
+/// did not take.
+fn unknown_fields(declaration: &Declaration, mut value: serde_yaml::Value) -> Vec<String> {
+    // `kind` chose the type and is not a field of it.
+    if let Some(fields) = value.as_mapping_mut() {
+        fields.remove("kind");
+    }
+    let mut unknown = Vec::new();
+    let mut note = |path: serde_ignored::Path| unknown.push(path.to_string());
+    let read = match declaration {
+        Declaration::Service(_) => {
+            serde_ignored::deserialize::<_, _, ServiceSpec>(value, &mut note).map(drop)
+        }
+        Declaration::Volume(_) => {
+            serde_ignored::deserialize::<_, _, VolumeRequest>(value, &mut note).map(drop)
+        }
+    };
+    debug_assert!(read.is_ok(), "the declaration was read from this value");
+    unknown
+}
+
+/// Write declarations as a declaration file: one YAML document per object.
+pub fn render_declarations(declarations: &[Declaration]) -> Result<String, String> {
+    let mut file = String::new();
+    for declaration in declarations {
+        if !file.is_empty() {
+            file.push_str("---\n");
+        }
+        file.push_str(
+            &serde_yaml::to_string(declaration)
+                .map_err(|e| format!("writing declarations: {e}"))?,
+        );
+    }
+    Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_declaration_file_round_trips_and_skips_empty_documents() {
+        let file = b"kind: volume\nname: data\nmachine: m1\n---\n\n---\nkind: service\nname: web\nimage: nginx:alpine\n";
+        let declarations = parse_declarations(file).unwrap();
+        assert_eq!(declarations.len(), 2);
+        assert_eq!(declarations[0].label(), "volume/data");
+        assert_eq!(declarations[1].label(), "service/web");
+
+        let rendered = render_declarations(&declarations).unwrap();
+        assert!(rendered.contains("kind: volume"), "{rendered}");
+        assert!(rendered.contains("---"), "{rendered}");
+        assert_eq!(
+            parse_declarations(rendered.as_bytes()).unwrap(),
+            declarations
+        );
+    }
+
+    #[test]
+    fn json_is_a_declaration_file_too() {
+        let file = br#"{"kind":"service","name":"web","image":"nginx:alpine"}"#;
+        let declarations = parse_declarations(file).unwrap();
+        assert_eq!(declarations.len(), 1);
+        assert_eq!(declarations[0].label(), "service/web");
+    }
+
+    #[test]
+    fn an_empty_file_declares_nothing_and_an_unknown_kind_is_refused() {
+        assert!(parse_declarations(b"").unwrap().is_empty());
+        let err = parse_declarations(b"kind: task\nname: backup\n").unwrap_err();
+        assert!(err.contains("task"), "{err}");
+    }
+
+    #[test]
+    fn a_field_that_means_nothing_is_refused_and_named() {
+        let file = b"kind: service\nname: db\nimage: postgres\nmount:\n  - volume: data\n";
+        let err = parse_declarations(file).unwrap_err();
+        assert!(err.contains("service/db") && err.contains("mount"), "{err}");
+
+        let nested =
+            b"kind: service\nname: db\nimage: postgres\nports:\n  - port: 80\n    protocl: udp\n";
+        let err = parse_declarations(nested).unwrap_err();
+        assert!(err.contains("ports.0.protocl"), "{err}");
+
+        let volume = b"kind: volume\nname: data\nmachine: m1\nsize: 1\n";
+        assert!(parse_declarations(volume).unwrap_err().contains("size"));
+    }
+
+    #[test]
+    fn every_field_a_service_can_have_is_a_known_one() {
+        let file = b"kind: service
+name: db
+image: postgres
+command: [postgres]
+env: {MODE: fast, PASSWORD: {secret: db-password}}
+user: postgres
+on: m1
+constraints: [{key: disk, value: ssd}]
+ports: [{port: 5432, protocol: tcp, bind: loopback}]
+mounts: [{volume: data, path: /data}]
+files: [{path: /etc/db.conf, content: x}]
+cap_add: [SYS_NICE]
+";
+        let declarations = parse_declarations(file).unwrap();
+        let exported = render_declarations(&declarations).unwrap();
+        assert_eq!(
+            parse_declarations(exported.as_bytes()).unwrap(),
+            declarations
+        );
+    }
+}

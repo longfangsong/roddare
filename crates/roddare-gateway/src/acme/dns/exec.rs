@@ -1,8 +1,8 @@
 //! The generic `exec` DNS provider: operator commands receive the record
 //! values in environment variables.
 
+use crate::acme::dns::{BoxFuture, DnsHooks};
 use crate::config::ExecHooks;
-use crate::dns::{BoxFuture, DnsHooks};
 use anyhow::{Context, Result, bail};
 use std::time::Duration;
 

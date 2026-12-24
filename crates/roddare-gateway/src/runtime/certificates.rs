@@ -1,13 +1,14 @@
 //! Certificate lifecycle: building the serving map, ACME renewal, and logging
 //! certificate status.
 
-use crate::acme;
-use crate::address::ServiceAddr;
+use crate::acme::{
+    self,
+    dns::{self, DnsHooks},
+};
 use crate::certs::{
     PemPair, StoredCert, load_manual, load_manual_if_changed, load_stored, save_cert,
 };
 use crate::config::{ResolvedAcme, ResolvedConfig};
-use crate::dns::{self, DnsHooks};
 use crate::runtime::GatewayState;
 use anyhow::{Context, Result};
 use rustls::sign::CertifiedKey;
@@ -103,36 +104,6 @@ pub(super) fn reload_manual(state: &GatewayState, unusable: &mut Unusable) {
                 }
             }
         }
-    }
-}
-
-pub(super) fn log_routes(config: &ResolvedConfig) {
-    for route in &config.http_routes {
-        log!(
-            "  http {}://{} -> {}",
-            route.tls.scheme(),
-            route.host,
-            ServiceAddr::new(&route.service, route.port)
-        );
-    }
-    for route in &config.tcp_routes {
-        log!(
-            "  tcp :{}{} -> {}",
-            route.listen,
-            route
-                .sni
-                .as_ref()
-                .map(|s| format!(" (sni {s})"))
-                .unwrap_or_default(),
-            ServiceAddr::new(&route.service, route.port)
-        );
-    }
-    for route in &config.udp_routes {
-        log!(
-            "  udp :{} -> {}",
-            route.listen,
-            ServiceAddr::new(&route.service, route.port)
-        );
     }
 }
 

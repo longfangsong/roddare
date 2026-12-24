@@ -1,6 +1,6 @@
 //! The built-in Dynu DNS provider: REST API v2 with an `API-Key` header.
 
-use crate::dns::{BoxFuture, DnsHooks};
+use crate::acme::dns::{BoxFuture, DnsHooks};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use serde_json::json;
