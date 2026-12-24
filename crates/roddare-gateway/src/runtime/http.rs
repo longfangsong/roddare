@@ -5,17 +5,20 @@ use crate::address::ServiceAddr;
 use crate::config::ResolvedHttpRoute;
 use crate::runtime::{GatewayBody, GatewayState};
 use bytes::Bytes;
-use http::{HeaderMap, Request, Response, StatusCode, Uri, header};
+use http::{
+    HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri, header,
+};
 use http_body::{Body, Frame, SizeHint};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::client::legacy::connect::HttpConnector;
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use std::convert::Infallible;
 use std::error::Error;
 use std::future::Future;
+use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -29,6 +32,22 @@ const UPSTREAM_REACHABLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long either side may stay silent when it is its turn: an upstream that owes
 /// a response, or whoever is sending a body.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+/// How long a client may take to send a request's headers, counted from the
+/// connection's start or the end of the previous request: also how long an unused
+/// connection is kept.
+const REQUEST_HEADERS_TIMEOUT: Duration = Duration::from_secs(60);
+
+const X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
+const X_FORWARDED_PROTO: HeaderName = HeaderName::from_static("x-forwarded-proto");
+const X_FORWARDED_HOST: HeaderName = HeaderName::from_static("x-forwarded-host");
+
+/// Who a request comes from, and how. A backend sees neither for itself: its
+/// connection is the gateway's, and never encrypted.
+#[derive(Clone, Copy)]
+pub(super) struct Origin {
+    pub client: IpAddr,
+    pub is_https: bool,
+}
 
 /// Connects to upstreams, and notices when one vanishes without closing its
 /// connections: a kept-alive connection to it would otherwise look usable.
@@ -42,21 +61,25 @@ pub(super) fn upstream_connector() -> HttpConnector {
     connector
 }
 
-pub(super) async fn serve_connection<S>(io: S, state: Arc<GatewayState>, is_https: bool)
+pub(super) async fn serve_connection<S>(io: S, state: Arc<GatewayState>, origin: Origin)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let service = service_fn(move |req: Request<Incoming>| {
         let state = state.clone();
         async move {
-            let response = handle_request(req, state, is_https).await;
+            let response = handle_request(req, state, origin).await;
             Ok::<_, Infallible>(response)
         }
     });
     if let Err(e) = http1::Builder::new()
+        .timer(TokioTimer::new())
+        .header_read_timeout(REQUEST_HEADERS_TIMEOUT)
         .serve_connection(TokioIo::new(io), service)
         .with_upgrades()
         .await
+        // This is how every connection a client keeps but no longer uses ends.
+        && !e.is_timeout()
     {
         log!("HTTP connection ended: {e}");
     }
@@ -65,7 +88,7 @@ where
 async fn handle_request(
     req: Request<Incoming>,
     state: Arc<GatewayState>,
-    is_https: bool,
+    origin: Origin,
 ) -> Response<GatewayBody> {
     let path = req
         .uri()
@@ -94,7 +117,11 @@ async fn handle_request(
         return text_response(StatusCode::NOT_FOUND, format!("no route for {host}"));
     };
 
-    if !is_https && !route.tls.is_off() && route.redirect_https && state.cert_for(&host).is_some() {
+    if !origin.is_https
+        && !route.tls.is_off()
+        && route.redirect_https
+        && state.cert_for(&host).is_some()
+    {
         let location = https_redirect_location(&host, &path, config.ports.https);
         return Response::builder()
             .status(StatusCode::MOVED_PERMANENTLY)
@@ -105,13 +132,14 @@ async fn handle_request(
             });
     }
 
-    proxy_http(req, route, &path, &state).await
+    proxy_http(req, route, &path, origin, &state).await
 }
 
 async fn proxy_http(
     mut req: Request<Incoming>,
     route: &ResolvedHttpRoute,
     path: &str,
+    origin: Origin,
     state: &GatewayState,
 ) -> Response<GatewayBody> {
     let wants_upgrade = is_upgrade_request(req.headers());
@@ -145,7 +173,9 @@ async fn proxy_http(
             );
         }
     };
-    *upstream_req.headers_mut() = end_to_end_headers(&parts.headers, wants_upgrade);
+    let mut headers = end_to_end_headers(&parts.headers, wants_upgrade);
+    tell_origin(&mut headers, origin);
+    *upstream_req.headers_mut() = headers;
 
     let mut upstream_response =
         match await_response(state.client().request(upstream_req), turn_rx, IDLE_TIMEOUT).await {
@@ -173,6 +203,15 @@ async fn proxy_http(
         Err(_) => return text_response(StatusCode::INTERNAL_SERVER_ERROR, "response".into()),
     };
     *response.headers_mut() = end_to_end_headers(&headers, is_upgrade_response);
+    // There is no body to work the length out from: it is that of the one a GET
+    // would return.
+    if parts.method == Method::HEAD
+        && let Some(length) = headers.get(header::CONTENT_LENGTH)
+    {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_LENGTH, length.clone());
+    }
 
     if let (Some(client_upgrade), Some(upstream_upgrade)) = (client_upgrade, upstream_upgrade) {
         tokio::spawn(tunnel_upgrade(client_upgrade, upstream_upgrade));
@@ -263,22 +302,56 @@ async fn tunnel_upgrade(client: hyper::upgrade::OnUpgrade, upstream: hyper::upgr
 }
 
 /// The headers to forward in either direction: everything but hop-by-hop
-/// headers and the original Content-Length, so Hyper frames the body from its
-/// size hint (Content-Length or chunked) as it streams. Connection and Upgrade
-/// are kept for protocol upgrades.
+/// headers, those `Connection` names included, and the original Content-Length,
+/// so Hyper frames the body from its size hint (Content-Length or chunked) as it
+/// streams. For a protocol upgrade, Upgrade is kept and Connection names it.
 fn end_to_end_headers(headers: &HeaderMap, keep_upgrade: bool) -> HeaderMap {
+    let named_by_connection: Vec<&str> = headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(',').map(str::trim))
+        .collect();
     let mut out = HeaderMap::new();
     for (name, value) in headers {
-        if name == header::CONTENT_LENGTH {
-            continue;
-        }
-        let is_upgrade_header = name == header::CONNECTION || name == header::UPGRADE;
-        if is_hop_by_hop(name.as_str()) && !(keep_upgrade && is_upgrade_header) {
+        let is_for_this_connection = is_hop_by_hop(name.as_str())
+            || named_by_connection
+                .iter()
+                .any(|named| named.eq_ignore_ascii_case(name.as_str()));
+        let is_kept = keep_upgrade && name == header::UPGRADE;
+        if name == header::CONTENT_LENGTH || (is_for_this_connection && !is_kept) {
             continue;
         }
         out.append(name.clone(), value.clone());
     }
+    if keep_upgrade {
+        out.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
+    }
     out
+}
+
+/// Tell the backend where a request comes from. What the client says about that
+/// itself is dropped: a backend that trusts these headers would believe it.
+fn tell_origin(headers: &mut HeaderMap, origin: Origin) {
+    let claimed: Vec<HeaderName> = headers
+        .keys()
+        .filter(|name| {
+            let name = name.as_str();
+            name.starts_with("x-forwarded-") || name == "x-real-ip" || name == "forwarded"
+        })
+        .cloned()
+        .collect();
+    for name in claimed {
+        headers.remove(name);
+    }
+    if let Ok(client) = HeaderValue::from_str(&origin.client.to_string()) {
+        headers.insert(X_FORWARDED_FOR, client);
+    }
+    let scheme = if origin.is_https { "https" } else { "http" };
+    headers.insert(X_FORWARDED_PROTO, HeaderValue::from_static(scheme));
+    if let Some(host) = headers.get(header::HOST).cloned() {
+        headers.insert(X_FORWARDED_HOST, host);
+    }
 }
 
 fn is_upgrade_request(headers: &HeaderMap) -> bool {
@@ -391,6 +464,7 @@ fn is_hop_by_hop(name: &str) -> bool {
         name.to_ascii_lowercase().as_str(),
         "connection"
             | "keep-alive"
+            | "proxy-connection"
             | "proxy-authenticate"
             | "proxy-authorization"
             | "te"
@@ -411,7 +485,6 @@ fn text_response(status: StatusCode, text: String) -> Response<GatewayBody> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use http::HeaderValue;
 
     const TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -473,25 +546,69 @@ mod tests {
     #[test]
     fn end_to_end_headers_drop_hop_by_hop_and_content_length() {
         let mut headers = HeaderMap::new();
-        headers.insert(header::CONNECTION, HeaderValue::from_static("keep-alive"));
+        headers.insert(
+            header::CONNECTION,
+            HeaderValue::from_static("keep-alive, X-Secret"),
+        );
+        headers.append(header::CONNECTION, HeaderValue::from_static("x-other"));
+        headers.insert("x-secret", HeaderValue::from_static("1"));
+        headers.insert("x-other", HeaderValue::from_static("1"));
         headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("999"));
         headers.insert(header::HOST, HeaderValue::from_static("a.example.com"));
         let out = end_to_end_headers(&headers, false);
-        assert!(!out.contains_key(header::CONNECTION));
-        assert!(!out.contains_key(header::CONTENT_LENGTH));
+        assert_eq!(out.len(), 1);
         assert_eq!(out.get(header::HOST).unwrap(), "a.example.com");
     }
 
     #[test]
     fn end_to_end_headers_keep_upgrade_headers_when_requested() {
         let mut headers = HeaderMap::new();
-        headers.insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
+        headers.insert(
+            header::CONNECTION,
+            HeaderValue::from_static("keep-alive, Upgrade, X-Secret"),
+        );
+        headers.insert("x-secret", HeaderValue::from_static("1"));
         headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
         headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
         let out = end_to_end_headers(&headers, true);
-        assert_eq!(out.get(header::CONNECTION).unwrap(), "Upgrade");
+        assert_eq!(out.len(), 2);
+        assert_eq!(out.get(header::CONNECTION).unwrap(), "upgrade");
         assert_eq!(out.get(header::UPGRADE).unwrap(), "websocket");
-        assert!(!out.contains_key(header::CONTENT_LENGTH));
         assert!(is_upgrade_request(&headers));
+    }
+
+    #[test]
+    fn a_client_cannot_say_where_it_comes_from() {
+        let mut headers = HeaderMap::new();
+        for name in [
+            "x-forwarded-for",
+            "x-forwarded-proto",
+            "x-forwarded-port",
+            "x-real-ip",
+            "forwarded",
+        ] {
+            headers.append(name, HeaderValue::from_static("made up"));
+            headers.append(name, HeaderValue::from_static("made up again"));
+        }
+        headers.insert(header::HOST, HeaderValue::from_static("a.example.com:8443"));
+        let origin = Origin {
+            client: "2001:db8::7".parse().unwrap(),
+            is_https: true,
+        };
+        tell_origin(&mut headers, origin);
+        let mut told: Vec<_> = headers
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.to_str().unwrap()))
+            .collect();
+        told.sort();
+        assert_eq!(
+            told,
+            [
+                ("host", "a.example.com:8443"),
+                ("x-forwarded-for", "2001:db8::7"),
+                ("x-forwarded-host", "a.example.com:8443"),
+                ("x-forwarded-proto", "https"),
+            ]
+        );
     }
 }

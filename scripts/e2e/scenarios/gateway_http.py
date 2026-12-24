@@ -1,14 +1,20 @@
 #!/usr/bin/env python3
 """Scenario: the gateway routes HTTP by domain, terminates TLS, reloads its
-config without a restart and keeps the previous routes on an invalid file.
+config and manual certificates without a restart, keeps the previous routes on an
+invalid file, tells backends where a request comes from and drops stalled clients.
 
 The gateway binary runs on the host (so it uses the host's glibc); cluster DNS
 names are mapped in /etc/hosts to the backend Instances' bridge addresses.
 """
 
 import http.client
+import http.server
+import shutil
+import socket
 import ssl
+import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -20,9 +26,24 @@ REPO = Path(__file__).resolve().parent.parent.parent.parent
 FIXTURES = REPO / "crates" / "roddare-gateway" / "tests" / "fixtures"
 HTTP_PORT = 18080
 HTTPS_PORT = 18443
+ECHO_PORT = 18090
 
 
-def request(host: str, path: str = "/", https: bool = False, connect_host=None):
+class Echo(http.server.BaseHTTPRequestHandler):
+    """A backend that returns the headers it was sent."""
+
+    def do_GET(self) -> None:
+        body = str(self.headers).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args) -> None:
+        pass
+
+
+def request(host: str, path: str = "/", https: bool = False, connect_host=None, method="GET", headers=None):
     target = connect_host or host
     if https:
         ctx = ssl._create_unverified_context()
@@ -30,7 +51,7 @@ def request(host: str, path: str = "/", https: bool = False, connect_host=None):
     else:
         conn = http.client.HTTPConnection(target, HTTP_PORT, timeout=10)
     try:
-        conn.request("GET", path, headers={"Host": host})
+        conn.request(method, path, headers={"Host": host, **(headers or {})})
         response = conn.getresponse()
         body = response.read()
         return response.status, dict(response.getheaders()), body
@@ -54,6 +75,22 @@ def wait_status(host: str, want: int, timeout: float = 30, https: bool = False, 
         time.sleep(0.5)
 
 
+def make_certificate(cert: Path, key: Path, name: str) -> None:
+    subprocess.run(
+        ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2"]
+        + ["-subj", f"/CN={name}", "-keyout", str(key), "-out", str(cert)],
+        check=True,
+        capture_output=True,
+    )
+
+
+def served_certificate(host: str) -> str:
+    ctx = ssl._create_unverified_context()
+    with socket.create_connection(("127.0.0.1", HTTPS_PORT), 10) as sock:
+        with ctx.wrap_socket(sock, server_hostname=host) as tls:
+            return ssl.DER_cert_to_PEM_cert(tls.getpeercert(binary_form=True))
+
+
 def main() -> None:
     print("=== the gateway routes HTTP, terminates TLS and hot-reloads ===")
     if not lib.GATEWAY_BIN.exists():
@@ -70,6 +107,9 @@ def main() -> None:
         {
             "web1.roddare": lib.instance_ipv4("web1"),
             "web2.roddare": lib.instance_ipv4("web2"),
+            "echo.roddare": "127.0.0.1",
+            "echo.test": "127.0.0.1",
+            "late.test": "127.0.0.1",
             "a.test": "127.0.0.1",
             "b.test": "127.0.0.1",
             "c.test": "127.0.0.1",
@@ -89,6 +129,12 @@ def main() -> None:
                 "http:\n  routes:\n" + routes,
             )
 
+        cert, key = work / "secure.crt", work / "secure.key"
+        shutil.copy(FIXTURES / "localhost.crt", cert)
+        shutil.copy(FIXTURES / "localhost.key", key)
+        echo = http.server.ThreadingHTTPServer(("127.0.0.1", ECHO_PORT), Echo)
+        threading.Thread(target=echo.serve_forever, daemon=True).start()
+
         base_routes = f"""    - host: a.test
       service: web1
       port: 80
@@ -101,13 +147,17 @@ def main() -> None:
       service: web1
       port: 9
       tls: off
+    - host: echo.test
+      service: echo
+      port: {ECHO_PORT}
+      tls: off
     - host: secure.test
       service: web1
       port: 80
       tls:
         mode: manual
-        cert: {FIXTURES / "localhost.crt"}
-        key: {FIXTURES / "localhost.key"}
+        cert: {cert}
+        key: {key}
     - host: "*.wild.test"
       service: web1
       port: 80
@@ -158,6 +208,33 @@ def main() -> None:
         status, _, _ = wait_status("secure.test", 200, https=True)
         print("PASS: HTTP redirects to HTTPS and the gateway terminates TLS")
 
+        forged = {"X-Forwarded-For": "6.6.6.6", "Connection": "X-Hop", "X-Hop": "1"}
+        _, _, body = request("echo.test", headers=forged)
+        told = {k.lower(): v for k, v in (line.split(": ", 1) for line in body.decode().split("\n") if line)}
+        want = {"x-forwarded-for": "127.0.0.1", "x-forwarded-proto": "http", "x-forwarded-host": "echo.test"}
+        if {k: told.get(k) for k in want} != want or "x-hop" in told:
+            lib.fail(f"the backend was sent {told}")
+        print("PASS: a backend is told where a request comes from, whatever the client says")
+
+        _, got, body = request("a.test")
+        _, head, _ = request("a.test", method="HEAD")
+        if head.get("content-length") != str(len(body)):
+            lib.fail(f"HEAD has not the length of GET, {len(body)}: {head}")
+        status, _, _ = request("a.test", headers={"If-None-Match": got["etag"]})
+        if status != 304:
+            lib.fail(f"a conditional request returned {status}")
+        print("PASS: HEAD returns the length of the body")
+
+        with socket.create_connection(("127.0.0.1", HTTPS_PORT), 10) as stalled:
+            stalled.settimeout(20)
+            if stalled.recv(1) != b"":
+                lib.fail("a client that never starts TLS was answered")
+        print("PASS: a client that stalls in the TLS handshake is dropped")
+
+        make_certificate(cert, key, "secure.test")
+        lib.retry(10, "the replaced certificate is served", lambda: served_certificate("secure.test") == cert.read_text())
+        print("PASS: a replaced manual certificate is served without a restart")
+
         # Hot reload: a new route appears without restarting the process.
         write_config(base_routes + "    - host: c.test\n      service: web1\n      port: 80\n      tls: off\n")
         wait_status("c.test", 200)
@@ -171,6 +248,18 @@ def main() -> None:
         if "config rejected" not in log:
             lib.fail("invalid config did not log a rejection reason")
         print("PASS: an invalid config keeps the previous routes and reports a reason")
+
+        late_cert, late_key = work / "late.crt", work / "late.key"
+        write_config(
+            base_routes
+            + "    - host: late.test\n      service: web1\n      port: 80\n"
+            + f"      tls: {{mode: manual, cert: {late_cert}, key: {late_key}}}\n"
+        )
+        time.sleep(2.5)
+        wait_status("late.test", 404)
+        make_certificate(late_cert, late_key, "late.test")
+        wait_status("late.test", 200, https=True)
+        print("PASS: a config that lacked a certificate applies once it is there")
     finally:
         restore_hosts()
 

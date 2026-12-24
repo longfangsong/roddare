@@ -19,15 +19,14 @@ const DNS_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const DNS_QUERY_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// The DNS lookups the check needs: finding a zone's authoritative nameservers
-/// through the system's resolvers, and asking one of them directly. A name that
-/// has no such records is an error or an empty list; the check treats both alike.
+/// through the system's resolvers, and asking one of them directly.
 pub trait Resolver: Send + Sync {
     /// The names of `zone`'s nameservers.
     fn nameservers(&self, zone: &str) -> impl Future<Output = Result<Vec<String>>> + Send;
     /// The IPv4 and IPv6 addresses of `host`.
     fn addresses(&self, host: &str) -> impl Future<Output = Result<Vec<IpAddr>>> + Send;
     /// The TXT values at `name` as `server` itself serves them now, never from a
-    /// cache.
+    /// cache. None is an empty list; an error means that the server did not say.
     fn txt_values(
         &self,
         server: IpAddr,
@@ -92,7 +91,10 @@ async fn txt_values_from(server: NameServerConfig, name: &str) -> Result<Vec<Str
     // The check polls, so the next poll is the retry.
     builder.options_mut().attempts = 0;
     let resolver = builder.build().context("building the DNS resolver")?;
-    let lookup = resolver.txt_lookup(absolute(name)?).await?;
+    let lookup = match resolver.txt_lookup(absolute(name)?).await {
+        Err(e) if e.is_no_records_found() => return Ok(Vec::new()),
+        lookup => lookup?,
+    };
     Ok(lookup
         .answers()
         .iter()
@@ -120,9 +122,12 @@ fn absolute(name: &str) -> Result<Name> {
     Ok(name)
 }
 
-/// Poll a zone's authoritative nameservers until `value` is served as the TXT
-/// record at `record_name`. Returns whether the record showed up before the
-/// timeout.
+/// Poll a zone's authoritative nameservers until they all serve `value` as the TXT
+/// record at `record_name`: the CA may ask any of them. Returns whether that was so
+/// before the timeout.
+///
+/// One that does not answer is not waited for while another has the record. This
+/// Machine may just not reach it, as a nameserver's IPv6 address without IPv6.
 pub struct TxtPropagation<R: Resolver> {
     resolver: R,
     timeout: Duration,
@@ -139,18 +144,28 @@ impl<R: Resolver> TxtPropagation<R> {
     }
 
     pub async fn wait_for_txt(&self, record_name: &str, value: &str) -> bool {
-        let servers = self.authoritative_servers(record_name).await;
-        if servers.is_empty() {
+        // The servers not seen to have the record yet.
+        let mut pending = self.authoritative_servers(record_name).await;
+        if pending.is_empty() {
             return false;
         }
+        let mut seen = false;
         let deadline = tokio::time::Instant::now() + self.timeout;
         loop {
-            for server in &servers {
-                if let Ok(values) = self.resolver.txt_values(*server, record_name).await
-                    && values.iter().any(|v| v == value)
-                {
-                    return true;
+            let mut lacking = false;
+            for server in std::mem::take(&mut pending) {
+                match self.resolver.txt_values(server, record_name).await {
+                    Ok(values) if values.iter().any(|v| v == value) => {
+                        seen = true;
+                        continue;
+                    }
+                    Ok(_) => lacking = true,
+                    Err(_) => {}
                 }
+                pending.push(server);
+            }
+            if seen && !lacking {
+                return true;
             }
             if tokio::time::Instant::now() >= deadline {
                 return false;
@@ -193,21 +208,18 @@ mod tests {
     use std::net::Ipv4Addr;
     use std::sync::Mutex;
 
-    const NAMESERVER: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7));
-
+    /// How a zone's nameservers answer: each one's TXT queries that find nothing
+    /// before the value appears, or `None` for one that never answers.
     struct FakeResolver {
-        /// How many TXT queries return an empty answer before the value appears.
-        empty_txt_polls: usize,
-        txt_polls: Mutex<usize>,
+        empty_txt_polls: Vec<Option<usize>>,
+        txt_polls: Mutex<Vec<usize>>,
     }
 
-    impl FakeResolver {
-        fn new(empty_txt_polls: usize) -> Self {
-            FakeResolver {
-                empty_txt_polls,
-                txt_polls: Mutex::new(0),
-            }
-        }
+    fn propagation(empty_txt_polls: &[Option<usize>]) -> TxtPropagation<FakeResolver> {
+        TxtPropagation::new(FakeResolver {
+            empty_txt_polls: empty_txt_polls.to_vec(),
+            txt_polls: Mutex::new(vec![0; empty_txt_polls.len()]),
+        })
     }
 
     impl Resolver for FakeResolver {
@@ -220,47 +232,60 @@ mod tests {
 
         async fn addresses(&self, host: &str) -> Result<Vec<IpAddr>> {
             assert_eq!(host, "ns.example.com.");
-            Ok(vec![NAMESERVER])
+            Ok((0..self.empty_txt_polls.len())
+                .map(|server| Ipv4Addr::new(192, 0, 2, server as u8).into())
+                .collect())
         }
 
         async fn txt_values(&self, server: IpAddr, _name: &str) -> Result<Vec<String>> {
-            assert_eq!(server, NAMESERVER);
-            let mut polls = self.txt_polls.lock().unwrap();
-            *polls += 1;
-            if *polls <= self.empty_txt_polls {
-                return Ok(Vec::new());
+            let IpAddr::V4(server) = server else {
+                unreachable!()
+            };
+            let server = server.octets()[3] as usize;
+            let polls = {
+                let mut polls = self.txt_polls.lock().unwrap();
+                polls[server] += 1;
+                polls[server]
+            };
+            match self.empty_txt_polls[server] {
+                None => bail!("no answer"),
+                Some(empty) if polls <= empty => Ok(Vec::new()),
+                Some(_) => Ok(vec!["another challenge".to_string(), "value".to_string()]),
             }
-            Ok(vec!["another challenge".to_string(), "value".to_string()])
         }
     }
 
-    #[tokio::test]
-    async fn waits_until_the_txt_record_is_visible() {
-        let propagation = TxtPropagation {
-            resolver: FakeResolver::new(2),
-            timeout: Duration::from_secs(1),
-            interval: Duration::from_millis(5),
-        };
+    #[tokio::test(start_paused = true)]
+    async fn waits_until_every_nameserver_has_the_txt_record() {
+        let propagation = propagation(&[Some(0), Some(2), Some(1)]);
         assert!(
             propagation
                 .wait_for_txt("_acme-challenge.example.com", "value")
                 .await
         );
-        assert_eq!(*propagation.resolver.txt_polls.lock().unwrap(), 3);
+        assert_eq!(*propagation.resolver.txt_polls.lock().unwrap(), [1, 3, 2]);
     }
 
-    #[tokio::test]
-    async fn gives_up_after_the_timeout() {
-        let propagation = TxtPropagation {
-            resolver: FakeResolver::new(1000),
-            timeout: Duration::from_millis(30),
-            interval: Duration::from_millis(5),
-        };
+    #[tokio::test(start_paused = true)]
+    async fn a_nameserver_that_does_not_answer_is_not_waited_for() {
+        let propagation = propagation(&[None, Some(2)]);
         assert!(
-            !propagation
+            propagation
                 .wait_for_txt("_acme-challenge.example.com", "value")
                 .await
         );
+        assert_eq!(*propagation.resolver.txt_polls.lock().unwrap(), [3, 3]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gives_up_after_the_timeout() {
+        for servers in [&[Some(0), Some(1000)][..], &[None], &[]] {
+            assert!(
+                !propagation(servers)
+                    .wait_for_txt("_acme-challenge.example.com", "value")
+                    .await
+            );
+        }
     }
 
     #[tokio::test]
@@ -287,5 +312,24 @@ mod tests {
                 .unwrap(),
             vec!["value"]
         );
+    }
+
+    #[tokio::test]
+    async fn a_nameserver_without_the_record_answers_with_none() {
+        let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut config = NameServerConfig::udp(Ipv4Addr::LOCALHOST.into());
+        config.connections[0].port = server.local_addr().unwrap().port();
+        let resolved =
+            tokio::spawn(
+                async move { txt_values_from(config, "_acme-challenge.example.com").await },
+            );
+        let mut buf = [0u8; 512];
+        let (_, client) = server.recv_from(&mut buf).await.unwrap();
+        let question_len = b"\x0f_acme-challenge\x07example\x03com\x00".len() + 4;
+        // The query's ID and question, as an authoritative NXDOMAIN.
+        let mut reply = buf[..12 + question_len].to_vec();
+        reply[2..12].copy_from_slice(&[0x84, 3, 0, 1, 0, 0, 0, 0, 0, 0]);
+        server.send_to(&reply, client).await.unwrap();
+        assert!(resolved.await.unwrap().unwrap().is_empty());
     }
 }
