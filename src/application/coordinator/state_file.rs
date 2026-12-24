@@ -8,7 +8,7 @@ use std::path::Path;
 /// Load the state file; a missing file means an empty cluster. A corrupt file
 /// is an error rather than a silent reset: losing the Desired state is only
 /// ever an explicit act.
-pub async fn load(path: &Path) -> Result<DesiredState> {
+pub(super) async fn load(path: &Path) -> Result<DesiredState> {
     match tokio::fs::read(path).await {
         Ok(bytes) => serde_json::from_slice(&bytes)
             .with_context(|| format!("state file {} is corrupt", path.display())),
@@ -18,7 +18,7 @@ pub async fn load(path: &Path) -> Result<DesiredState> {
 }
 
 /// Write the state file whole, readable by its owner only: it holds the Secrets.
-pub async fn save(path: &Path, state: &DesiredState) -> Result<()> {
+pub(super) async fn save(path: &Path, state: &DesiredState) -> Result<()> {
     let json = serde_json::to_string_pretty(state)?;
     let path = path.to_path_buf();
     tokio::task::spawn_blocking(move || {

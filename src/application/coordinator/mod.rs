@@ -20,36 +20,46 @@
 //! `desired` before `observed`, never the reverse.
 //!
 //! Submodules:
+//! - [`startup`]: the state it starts from and the addresses it listens on.
 //! - [`http`]: the HTTP/JSON API over the application service.
 //! - [`state_file`]: the Desired state on disk.
-//! - [`streams`]: the streams Keepers hold open, and the commands and log reads
-//!   that travel over them. It knows Machines, not the two states.
+//! - [`keeper_streams`]: the streams Keepers hold open, and the commands and log
+//!   reads that travel over them. It knows Machines, not the two states.
+//! - [`exec_session`]: one interactive command, between its caller and its Keeper.
+//! - [`views`]: the two states as the command line shows them.
 
+mod exec_session;
 mod http;
-pub mod state_file;
-mod streams;
+mod keeper_streams;
+mod startup;
+mod state_file;
+mod views;
 
 pub use http::router;
+pub use startup::{Config, start};
 
+use crate::application::protocol::{CoordinatorMessage, HeartbeatResponse};
 use crate::domain::coordinator::{
-    self, AccessKeyHash, DesiredState, ObservedState, Refusal, ReservedPort, ServiceStatus,
+    self, AccessKeyHash, DesiredState, ObservedState, Refusal, ReservedPort,
 };
-use crate::domain::{DnsEntry, InstanceReport, PortProtocol, RoutingPeer, ServiceSpec};
+use crate::domain::{DnsEntry, InstanceReport, PortProtocol, ServiceSpec};
 use crate::infra::network;
 use crate::infra::random::random_token;
 use anyhow::Result;
+use bytes::Bytes;
+use futures_util::Stream;
+use keeper_streams::{ExecEvent, KeeperStreams};
 use roddare_sdk::{
     AccessKeyCreated, AccessKeyView, COORDINATOR_NAME, Declaration, DeclarationDiff, ExecResult,
-    MachineView, SecretView, ServiceStateView, ServiceView, VolumeState, VolumeView,
-    render_declarations,
+    MachineView, SecretView, ServiceView, VolumeState, VolumeView, render_declarations,
 };
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
-use streams::{ExecEvent, KeeperStreams};
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+use views::{machine_view, secret_view, service_view, volume_view};
 
 pub type CoordinatorAppServiceRef = Arc<CoordinatorAppService>;
 
@@ -264,7 +274,7 @@ impl CoordinatorAppService {
         lan_ipv4: Option<Ipv4Addr>,
         lan_ipv6: Option<Ipv6Addr>,
         deleted_volumes: Vec<String>,
-    ) -> Result<Option<HeartbeatReply>> {
+    ) -> Result<Option<HeartbeatResponse>> {
         let mut desired = self.desired.lock().await;
         let mut working = desired.clone();
         if !working.merge_detected_labels(&name, labels) {
@@ -304,7 +314,7 @@ impl CoordinatorAppService {
         // Peers are computed after recording this heartbeat so a Machine that has
         // just reported its LAN address becomes a route target immediately.
         let peers = coordinator::routing_peers(&desired, &observed, &name);
-        Ok(Some(HeartbeatReply {
+        Ok(Some(HeartbeatResponse {
             services,
             dns_entries,
             subnet_index,
@@ -316,9 +326,25 @@ impl CoordinatorAppService {
         }))
     }
 
-    /// Whether a Machine has joined the cluster.
-    async fn has_machine(&self, name: &str) -> bool {
-        self.desired.lock().await.machines.contains_key(name)
+    /// Take over `messages` as what the Keeper of Machine `name` sends up its stream.
+    /// Returns what to send down it.
+    async fn open_keeper_stream<E: Send>(
+        self: &Arc<Self>,
+        name: String,
+        messages: impl Stream<Item = Result<Bytes, E>> + Send + Unpin + 'static,
+    ) -> Result<UnboundedReceiver<CoordinatorMessage>, AppError> {
+        if !self.desired.lock().await.machines.contains_key(&name) {
+            return Err(Refusal::machine_not_joined(&name).into());
+        }
+        let (tx, rx) = unbounded_channel();
+        let connection_id = self.streams.register(name.clone(), tx.clone()).await;
+        let _ = tx.send(CoordinatorMessage::Hello);
+        let app = self.clone();
+        tokio::spawn(async move {
+            app.streams.receive(&name, messages).await;
+            app.streams.unregister(&name, connection_id).await;
+        });
+        Ok(rx)
     }
 
     /// The Machine a Service is assigned to.
@@ -360,7 +386,7 @@ impl CoordinatorAppService {
         command: Vec<String>,
     ) -> Result<ExecResult, AppError> {
         let (_id, events) = self.start_exec(&name, command, false, false).await?;
-        Ok(streams::collect_exec(events).await?)
+        Ok(keeper_streams::collect_exec(events).await?)
     }
 
     /// Read the logs of Service `name` from the Machine running it. `previous`
@@ -526,7 +552,7 @@ impl CoordinatorAppService {
         desired
             .services
             .keys()
-            .map(|name| self.service_view(name, &desired, &observed))
+            .map(|name| service_view(name, &desired, &observed, &self.reserved_port))
             .collect()
     }
 
@@ -537,7 +563,12 @@ impl CoordinatorAppService {
             return Err(Refusal::not_found("service", &name).into());
         }
         let observed = self.observed.lock().await;
-        Ok(self.service_view(&name, &desired, &observed))
+        Ok(service_view(
+            &name,
+            &desired,
+            &observed,
+            &self.reserved_port,
+        ))
     }
 
     /// Everything `machine ls` shows. Machines cannot be removed.
@@ -548,16 +579,7 @@ impl CoordinatorAppService {
         desired
             .machines
             .keys()
-            .map(|name| MachineView {
-                name: name.clone(),
-                labels: desired.machines[name].labels.clone(),
-                heartbeat_age_secs: observed.heartbeat_age_secs(name, now),
-                stale: observed.machine_is_stale(name, now),
-                services: desired.service_names_assigned_to(name),
-                subnet_index: desired.machines[name].subnet_index,
-                lan_ipv4: observed.lan_ipv4_of(name).map(|a| a.to_string()),
-                lan_ipv6: observed.lan_ipv6_of(name).map(|a| a.to_string()),
-            })
+            .map(|name| machine_view(name, &desired, &observed, now))
             .collect()
     }
 
@@ -567,88 +589,6 @@ impl CoordinatorAppService {
     async fn save(&self, desired: &DesiredState) -> Result<()> {
         state_file::save(&self.state_path, desired).await
     }
-
-    /// Project one Service into what the command line shows: its declaration
-    /// plus its status and restart count from the observed state.
-    fn service_view(
-        &self,
-        name: &str,
-        desired: &DesiredState,
-        observed: &ObservedState,
-    ) -> ServiceView {
-        let service = &desired.services[name];
-        let spec = service.spec();
-        let last_exit_reason = service.last_exit_reason(observed);
-        let state = match service.status(desired, observed, &self.reserved_port, Instant::now()) {
-            ServiceStatus::Waiting { reason } => ServiceStateView::Waiting { reason },
-            ServiceStatus::Unknown => ServiceStateView::Unknown,
-            ServiceStatus::Starting => ServiceStateView::Starting,
-            ServiceStatus::Pulling => ServiceStateView::Pulling,
-            ServiceStatus::Running => ServiceStateView::Running,
-            ServiceStatus::Restarting => ServiceStateView::Restarting {
-                last_exit_reason: last_exit_reason.clone(),
-            },
-        };
-        // The count outlives the exit: it stays visible while the Instance runs.
-        let restarts = service.restart_count(observed).unwrap_or(0);
-        ServiceView {
-            name: spec.name.clone(),
-            image: spec.image.clone(),
-            command: spec.command.clone(),
-            env: spec.env.clone(),
-            user: spec.user.clone(),
-            on: spec.on.clone(),
-            constraints: spec.constraints.clone(),
-            ports: spec.ports.clone(),
-            mounts: spec.mounts.clone(),
-            files: spec.files.clone(),
-            cap_add: spec.cap_add.clone(),
-            machine: service.machine().map(str::to_string),
-            state,
-            restarts,
-            last_exit_reason,
-        }
-    }
-}
-
-/// Project one Volume into what `volume ls` shows.
-fn volume_view(name: &str, desired: &DesiredState) -> VolumeView {
-    VolumeView {
-        name: name.to_string(),
-        machine: desired.volumes[name].machine.clone(),
-        users: desired.volume_users(name),
-        state: desired.volumes[name].state,
-    }
-}
-
-/// Project one Secret into what `secret ls` shows: its name and users, never its
-/// value.
-fn secret_view(name: &str, desired: &DesiredState) -> SecretView {
-    SecretView {
-        name: name.to_string(),
-        users: desired.secret_users(name),
-    }
-}
-
-// ---- Coordinator wire shapes ------------------------------------------------
-
-/// Everything one heartbeat response carries back to its Keeper.
-pub struct HeartbeatReply {
-    pub services: Vec<ServiceSpec>,
-    pub dns_entries: Vec<DnsEntry>,
-    /// The requesting Machine's subnet index, if the Coordinator assigned one.
-    pub subnet_index: Option<u8>,
-    /// Other Machines to route to, with the LAN address each is reached through.
-    pub peers: Vec<RoutingPeer>,
-    /// The Volumes whose data lives on this Machine: their Keeper keeps a
-    /// directory for each of them.
-    pub volumes: Vec<String>,
-    /// The Volumes removed from this Machine whose data is still to be deleted.
-    pub removed_volumes: Vec<String>,
-    /// What this reply leaves out only because this Coordinator has not heard of
-    /// it yet: Services missing from `dns_entries`, subnets missing from `peers`.
-    pub unreported_services: Vec<String>,
-    pub unreported_subnets: Vec<u8>,
 }
 
 fn tail_lines(text: &str, tail: Option<usize>) -> String {
