@@ -2,7 +2,7 @@
 //! the requests that are answered over it: commands to run and logs to read. All
 //! of it is in memory only; a caller whose Keeper goes away is told so.
 
-use crate::application::keeper::{CoordinatorMessage, ExecOutputStream, KeeperMessage};
+use crate::application::protocol::{CoordinatorMessage, ExecOutputStream, KeeperMessage};
 use anyhow::Result;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;

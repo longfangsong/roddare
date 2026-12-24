@@ -1,15 +1,13 @@
 //! Talking to the Coordinator: joining, the heartbeat and what its answers teach
-//! this Machine, and the wire shapes of both (ADR 0001 — Keepers initiate all
-//! communication).
+//! this Machine (ADR 0001 — Keepers initiate all communication).
 
 use super::{Assignment, CoordinatorClient, MachineNetwork, SharedReports, VolumeAssignment};
-use crate::domain::{DnsEntry, InstanceReport, RoutingPeer, ServiceSpec};
+use crate::application::protocol::{HeartbeatRequest, HeartbeatResponse, JoinRequest};
+use crate::domain::DnsEntry;
 use crate::infra::dns;
 use crate::infra::private_file::write_private;
 use anyhow::{Context, Result};
-use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::watch;
@@ -247,83 +245,11 @@ pub(super) fn format_labels(labels: &BTreeMap<String, String>) -> String {
         .join(",")
 }
 
-// ---- Heartbeat protocol (Keeper -> Coordinator) ---------------------------
-// The wire shapes between the two application services; they carry domain
-// types (ServiceSpec, InstanceReport) across the boundary.
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct HeartbeatRequest {
-    /// Labels detected from the kernel (`os`, `arch`). Operator-set
-    /// labels are not sent here, so they survive across heartbeats.
-    pub labels: BTreeMap<String, String>,
-    pub instances: Vec<InstanceReport>,
-    /// The removed Volumes whose data this Machine no longer has, so the
-    /// Coordinator can stop asking for their deletion.
-    #[serde(default)]
-    pub deleted_volumes: Vec<String>,
-    /// This Machine's IPv4 LAN address, as detected by its Keeper.
-    #[serde(default)]
-    pub lan_ipv4: Option<Ipv4Addr>,
-    /// This Machine's IPv6 LAN address, when the Machine has one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lan_ipv6: Option<Ipv6Addr>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct JoinRequest {
-    pub name: String,
-    /// Detected and custom (`--label`) labels at join time.
-    #[serde(default)]
-    pub labels: BTreeMap<String, String>,
-    /// This Machine's IPv4 LAN address, so its heartbeats count as in-cluster.
-    #[serde(default)]
-    pub lan_ipv4: Option<Ipv4Addr>,
-    /// This Machine's IPv6 LAN address, when the Machine has one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lan_ipv6: Option<Ipv6Addr>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct HeartbeatResponse {
-    /// Every Service assigned to the Machine, in full (ADR 0001).
-    pub services: Vec<ServiceSpec>,
-    /// The cluster-wide DNS mapping: every running Service → its Instance's
-    /// bridge IP. Sent in full on every heartbeat so a missed response is
-    /// harmless.
-    #[serde(default)]
-    pub dns_entries: Vec<DnsEntry>,
-    /// This Machine's subnet index, assigned when it joined (ADR 0006). Absent
-    /// only if the Coordinator could not hand out one.
-    #[serde(default)]
-    pub subnet_index: Option<u8>,
-    /// The other Machines whose subnets must be routed to, and the LAN address
-    /// each is reached through. Sent in full so a Machine that joins or changes
-    /// its LAN IP is picked up without any push from the Coordinator.
-    #[serde(default)]
-    pub peers: Vec<RoutingPeer>,
-    /// The Volumes whose data lives on this Machine: the Keeper keeps a
-    /// directory for each of them under its volume store. Sent in full every
-    /// heartbeat, like the assignment.
-    #[serde(default)]
-    pub volumes: Vec<String>,
-    /// The Volumes the operator removed from this Machine: the Keeper deletes
-    /// their data. Repeated until the Keeper confirms, so a missed response or
-    /// a Machine that was down is harmless.
-    #[serde(default)]
-    pub removed_volumes: Vec<String>,
-    /// The Services missing from `dns_entries` only because their Machine has not
-    /// been heard from since the Coordinator started: their last known addresses
-    /// still stand.
-    #[serde(default)]
-    pub unreported_services: Vec<String>,
-    /// The subnets missing from `peers` for the same reason.
-    #[serde(default)]
-    pub unreported_subnets: Vec<u8>,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::RoutingPeer;
+    use std::net::Ipv4Addr;
 
     fn assignment() -> HeartbeatResponse {
         HeartbeatResponse {

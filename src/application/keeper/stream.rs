@@ -6,87 +6,18 @@
 //! Coordinator a reverse path for on-demand operations such as `exec`.
 
 use super::CoordinatorClient;
+use crate::application::protocol::{CoordinatorMessage, ExecOutputStream, KeeperMessage};
 use crate::infra::container;
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
 use bytes::Bytes;
 use futures_util::StreamExt;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
-
-/// Messages the Coordinator sends down a Keeper's stream.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum CoordinatorMessage {
-    Hello,
-    ExecStart {
-        id: u64,
-        service: String,
-        command: Vec<String>,
-        #[serde(default)]
-        tty: bool,
-        #[serde(default)]
-        interactive: bool,
-    },
-    ExecStdin {
-        id: u64,
-        /// Base64-encoded bytes to write to the command's stdin.
-        data: String,
-    },
-    ExecCloseStdin {
-        id: u64,
-    },
-    ExecCancel {
-        id: u64,
-    },
-    LogsRequest {
-        id: u64,
-        service: String,
-        #[serde(default)]
-        previous: bool,
-    },
-}
-
-/// Which output stream a chunk of an exec came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ExecOutputStream {
-    Stdout,
-    Stderr,
-}
-
-/// Messages a Keeper sends up its stream.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum KeeperMessage {
-    Hello,
-    ExecOutput {
-        id: u64,
-        stream: ExecOutputStream,
-        /// Base64-encoded output bytes.
-        data: String,
-    },
-    ExecFinished {
-        id: u64,
-        exit_code: i32,
-    },
-    ExecFailed {
-        id: u64,
-        message: String,
-    },
-    LogsResult {
-        id: u64,
-        logs: String,
-    },
-    LogsFailed {
-        id: u64,
-        message: String,
-    },
-}
 
 enum StdinCommand {
     Data(Vec<u8>),

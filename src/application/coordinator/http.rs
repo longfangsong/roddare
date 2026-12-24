@@ -3,7 +3,7 @@
 
 use super::streams::ExecEvent;
 use super::{AppError, CoordinatorAppServiceRef};
-use crate::application::keeper::{
+use crate::application::protocol::{
     CoordinatorMessage, ExecOutputStream, HeartbeatRequest, HeartbeatResponse, JoinRequest,
     KeeperMessage,
 };

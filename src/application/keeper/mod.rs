@@ -14,8 +14,8 @@
 //!
 //! Split by the question each file answers:
 //!
-//! - [`heartbeat`]: how the Keeper talks to the Coordinator — the wire shapes
-//!   of the heartbeat and the join, and the loop that sends them;
+//! - [`heartbeat`]: the join, the heartbeat, and what the Coordinator's
+//!   answers teach this Machine;
 //! - [`stream`]: the long-lived bidirectional stream for on-demand operations
 //!   such as `exec`;
 //! - [`reconcile`]: one reconciliation pass — the domain's decisions, and the
@@ -30,9 +30,6 @@ mod host_network;
 mod instance;
 mod reconcile;
 mod stream;
-
-pub use heartbeat::{HeartbeatRequest, HeartbeatResponse, JoinRequest};
-pub use stream::{CoordinatorMessage, ExecOutputStream, KeeperMessage};
 
 use crate::domain::keeper::restart::RestartTracker;
 use crate::domain::{InstanceReport, RoutingPeer, ServiceSpec};
