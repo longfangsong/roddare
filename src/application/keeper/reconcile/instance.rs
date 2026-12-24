@@ -4,6 +4,7 @@
 
 use crate::application::keeper::Keeper;
 use crate::domain::{DeclaredFile, InstancePhase, ServiceSpec};
+use crate::infra::image::{self, Image};
 use crate::infra::{container, network};
 use anyhow::{Context, Result};
 use std::collections::BTreeMap;
@@ -34,17 +35,12 @@ impl Keeper {
         Ok(observed)
     }
 
-    /// Pull the image if needed, wire up the Instance's network namespace,
-    /// then create and start the container via runc. Stamps the spec into the
-    /// state dir so the next reconciliation (or a restarted Keeper) can adopt
-    /// this Instance instead of recreating it (ADR 0003).
+    /// Pull the image if needed, then create and start the Instance from it.
     pub(super) async fn create_instance(
         &mut self,
         spec: &ServiceSpec,
         subnet_index: Option<u8>,
     ) -> Result<()> {
-        let store = self.state_dir.join("images");
-
         // Pull is a no-op when the digest is already in the store (image.rs),
         // so calling it unconditionally keeps this simple; report Pulling only
         // when extraction actually happens, which image.rs signals by taking
@@ -52,11 +48,28 @@ impl Keeper {
         // Pulling before the call — a skipped pull is instant and the phase is
         // overwritten on the next observation.
         self.report(&spec.name, InstancePhase::Pulling, 0, None);
+        let image = self.pull_image(spec).await?;
+        self.start_instance(spec, &image, subnet_index)
+    }
+
+    pub(super) async fn pull_image(&self, spec: &ServiceSpec) -> Result<Image> {
         eprintln!(
             "roddare: ensuring image {} for '{}/{}'",
             spec.image, self.machine, spec.name
         );
-        let image = crate::infra::image::pull(&spec.image, &store).await?;
+        image::pull(&spec.image, &self.state_dir.join("images")).await
+    }
+
+    /// Wire up the Instance's network namespace, then create and start the
+    /// container via runc. Stamps the spec into the state dir so the next
+    /// reconciliation (or a restarted Keeper) can adopt this Instance instead of
+    /// recreating it (ADR 0003).
+    pub(super) fn start_instance(
+        &mut self,
+        spec: &ServiceSpec,
+        image: &Image,
+        subnet_index: Option<u8>,
+    ) -> Result<()> {
         let rootfs = &image.rootfs;
 
         // What the image declares is the base; the declaration overrides it.
@@ -75,7 +88,7 @@ impl Keeper {
             .collect();
         let env = image.config.env_with(&declared_env);
         let user = match spec.user.as_deref().or(image.config.user.as_deref()) {
-            Some(user) => crate::infra::image::resolve_user(rootfs, user).with_context(|| {
+            Some(user) => image::resolve_user(rootfs, user).with_context(|| {
                 format!("resolving the user of '{}/{}'", self.machine, spec.name)
             })?,
             None => (0, 0),

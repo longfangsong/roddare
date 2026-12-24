@@ -20,17 +20,25 @@
 //! will add per-layer storage and overlay mounts so images can be shared.
 
 use anyhow::{Context, Result, bail};
+use futures_util::{Stream, StreamExt as _, TryStreamExt as _, stream};
+use oci_distribution::client::DEFAULT_MAX_CONCURRENT_DOWNLOAD;
+use oci_distribution::manifest::OciImageManifest;
 use oci_distribution::{Client, Reference, secrets::RegistryAuth};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
 /// Name of the raw config blob kept in each image's store directory.
 const CONFIG_BLOB: &str = "config.blob";
 
 /// The PATH roddare gives an image that declares none.
 pub const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+/// How long a registry may stay silent before a pull is given up. There is no limit
+/// on the whole pull: a large image on a slow line takes as long as it takes.
+const REGISTRY_SILENCE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Media types we ask the registry for, in preference order. The first is the
 /// OCI standard; the second is Docker's gzip variant, which most images on
@@ -169,11 +177,10 @@ pub async fn pull(image_ref: &str, store_dir: &Path) -> Result<Image> {
         }
         // `latest` may have moved in the registry. Resolve the platform
         // manifest digest (a manifest fetch, not a full layer download) and
-        // reuse the cached image when it still points at the same digest.
-        match client
-            .pull_manifest(&reference, &RegistryAuth::Anonymous)
-            .await
-        {
+        // reuse the cached image when it still points at the same digest. It has
+        // to be the platform's: the manifest list has a digest of its own, which
+        // never names a store directory.
+        match answer(client.pull_image_manifest(&reference, &RegistryAuth::Anonymous)).await {
             Ok((_manifest, digest)) => {
                 if image_dir(store_dir, &digest) == *dir {
                     return Ok(Image {
@@ -194,23 +201,14 @@ pub async fn pull(image_ref: &str, store_dir: &Path) -> Result<Image> {
         }
     }
 
-    let image_data = client
-        .pull(
-            &reference,
-            &RegistryAuth::Anonymous,
-            LAYER_MEDIA_TYPES.to_vec(),
-        )
+    let download = download(&client, &reference)
         .await
         .with_context(|| format!("pulling image '{image_ref}'"))?;
 
     // The digest the registry reported for the manifest we actually got. This
     // is what names the store directory, so a tag that moves to a new manifest
     // lands in a fresh directory instead of corrupting an old one.
-    let digest = image_data
-        .digest
-        .as_deref()
-        .context("registry returned no manifest digest")?;
-    let dir = image_dir(store_dir, digest);
+    let dir = image_dir(store_dir, &download.digest);
     // Layers are staged in a temporary directory beside the final one and only
     // renamed into place once every layer has extracted successfully — the same
     // write-then-rename discipline `private_file` uses for the Desired state. An
@@ -229,21 +227,21 @@ pub async fn pull(image_ref: &str, store_dir: &Path) -> Result<Image> {
     // with out of it. The blob is also what a later feature reads `EXPOSE` and
     // `HEALTHCHECK` from without a re-pull. It is written into the staging
     // directory, so it is published together with the rootfs.
-    std::fs::write(tmp.join(CONFIG_BLOB), &image_data.config.data)
+    std::fs::write(tmp.join(CONFIG_BLOB), &download.config)
         .with_context(|| format!("writing config blob in {}", tmp.display()))?;
-    let config = ImageConfig::parse(&image_data.config.data)
+    let config = ImageConfig::parse(download.config.as_bytes())
         .with_context(|| format!("reading the config of '{image_ref}'"))?;
 
-    // Verify and order every layer before unpacking anything: the pull
-    // implementation downloads layers concurrently and returns them in
-    // completion order, while the rootfs is only right when a later layer
-    // overwrites an earlier one.
-    let manifest = image_data
+    // Verify every layer before unpacking anything, in the order in which they
+    // are unpacked: the rootfs is only right when a later layer overwrites an
+    // earlier one.
+    let digests: Vec<&str> = download
         .manifest
-        .as_ref()
-        .context("registry returned no manifest")?;
-    let digests: Vec<&str> = manifest.layers.iter().map(|d| d.digest.as_str()).collect();
-    let received: Vec<&[u8]> = image_data.layers.iter().map(|l| &l.data[..]).collect();
+        .layers
+        .iter()
+        .map(|d| d.digest.as_str())
+        .collect();
+    let received: Vec<&[u8]> = download.layers.iter().map(|l| &l[..]).collect();
     let layers = layers_in_manifest_order(&digests, &received)
         .with_context(|| format!("verifying the layers of '{image_ref}'"))?;
 
@@ -296,6 +294,70 @@ pub async fn pull(image_ref: &str, store_dir: &Path) -> Result<Image> {
         rootfs: dir.join("rootfs"),
         config,
     })
+}
+
+/// An image as the registry sent it, not verified yet.
+struct Download {
+    manifest: OciImageManifest,
+    /// The digest of this platform's manifest.
+    digest: String,
+    config: String,
+    layers: Vec<Vec<u8>>,
+}
+
+/// Fetch everything an image consists of. The client's own `pull` does the same but
+/// waits for ever on a registry that stops sending.
+async fn download(client: &Client, reference: &Reference) -> Result<Download> {
+    let (manifest, digest, config) =
+        answer(client.pull_manifest_and_config(reference, &RegistryAuth::Anonymous)).await?;
+    if manifest.layers.is_empty() {
+        bail!("the image has no layers");
+    }
+    if let Some(layer) = manifest
+        .layers
+        .iter()
+        .find(|layer| !LAYER_MEDIA_TYPES.contains(&layer.media_type.as_str()))
+    {
+        bail!("unsupported layer media type '{}'", layer.media_type);
+    }
+    let layers = stream::iter(&manifest.layers)
+        .map(|layer| async move {
+            receive(answer(client.pull_blob_stream(reference, layer)).await?).await
+        })
+        .boxed()
+        .buffered(DEFAULT_MAX_CONCURRENT_DOWNLOAD)
+        .try_collect()
+        .await?;
+    Ok(Download {
+        manifest,
+        digest,
+        config,
+        layers,
+    })
+}
+
+/// Read one blob to its end, for as long as the registry keeps sending.
+async fn receive<B: AsRef<[u8]>>(blob: impl Stream<Item = std::io::Result<B>>) -> Result<Vec<u8>> {
+    let mut blob = std::pin::pin!(blob);
+    let mut data = Vec::new();
+    while let Some(chunk) = answer(async { blob.next().await.transpose() }).await? {
+        data.extend_from_slice(chunk.as_ref());
+    }
+    Ok(data)
+}
+
+/// Wait for one thing the registry owes us, unless it has gone silent.
+async fn answer<T, E>(owed: impl Future<Output = Result<T, E>>) -> Result<T>
+where
+    E: std::error::Error + Send + Sync + 'static,
+{
+    match tokio::time::timeout(REGISTRY_SILENCE_TIMEOUT, owed).await {
+        Ok(answer) => Ok(answer?),
+        Err(_) => bail!(
+            "the registry sent nothing for {} seconds",
+            REGISTRY_SILENCE_TIMEOUT.as_secs()
+        ),
+    }
 }
 
 /// The config stored for one image directory. A directory pulled before
@@ -754,6 +816,30 @@ fn sanitize_entry_path(path: &Path) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_registry_that_never_answers_is_given_up() {
+        // Connections are accepted by the kernel; nothing ever reads them.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let image = format!("{}/none:1", silent.local_addr().unwrap());
+        let error = pull(&image, Path::new("/nonexistent")).await.err().unwrap();
+        assert!(format!("{error:#}").contains("sent nothing"), "{error:#}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_layer_may_take_long_but_not_stop() {
+        let chunks = |last_delay| {
+            stream::iter([REGISTRY_SILENCE_TIMEOUT / 2; 10])
+                .chain(stream::iter([last_delay]))
+                .then(|delay| async move {
+                    tokio::time::sleep(delay).await;
+                    Ok(b"x")
+                })
+        };
+        let slow = receive(chunks(Duration::ZERO)).await.unwrap();
+        assert_eq!(slow, b"xxxxxxxxxxx");
+        assert!(receive(chunks(REGISTRY_SILENCE_TIMEOUT * 2)).await.is_err());
+    }
 
     #[test]
     fn image_dir_uses_algorithm_and_short_digest() {
