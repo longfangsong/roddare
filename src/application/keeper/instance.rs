@@ -2,13 +2,11 @@
 //! removing it, and reading the spec stamps that let a restarted Keeper adopt
 //! the Instances that outlived it (ADR 0003).
 
-use super::SharedKeeperState;
-use super::reconcile::{Keeper, set_start_error};
-use crate::domain::keeper::restart::RestartTracker;
+use super::Keeper;
 use crate::domain::{DeclaredFile, InstancePhase, Mount, ServiceSpec};
 use crate::infra::{container, image, network};
 use anyhow::{Context, Result, bail};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -42,10 +40,9 @@ impl Keeper {
     /// state dir so the next reconciliation (or a restarted Keeper) can adopt
     /// this Instance instead of recreating it (ADR 0003).
     pub(super) async fn create_instance(
-        &self,
+        &mut self,
         spec: &ServiceSpec,
-        shared: &SharedKeeperState,
-        trackers: &mut HashMap<String, RestartTracker>,
+        subnet_index: Option<u8>,
     ) -> Result<()> {
         let store = self.state_dir.join("images");
 
@@ -55,8 +52,7 @@ impl Keeper {
         // longer than the resolve-and-skip path. Simpler still: always report
         // Pulling before the call — a skipped pull is instant and the phase is
         // overwritten on the next observation.
-        self.report(shared, &spec.name, InstancePhase::Pulling, 0, None)
-            .await;
+        self.report(&spec.name, InstancePhase::Pulling, 0, None);
         eprintln!(
             "roddare: ensuring image {} for '{}/{}'",
             spec.image, self.machine, spec.name
@@ -89,7 +85,7 @@ impl Keeper {
         // Network namespace + address on this Machine's subnet. Reused across
         // restarts of the same Service (network.rs keeps allocations stable), so
         // DNS entries do not flap when an Instance is rebuilt.
-        let subnet_index = self.subnet_index(shared).await.with_context(|| {
+        let subnet_index = subnet_index.with_context(|| {
             format!(
                 "cannot wire up '{}/{}': the Coordinator has not assigned this Machine a subnet yet",
                 self.machine, spec.name
@@ -149,9 +145,9 @@ impl Keeper {
         std::fs::write(instance_dir.join("spec.json"), spec.spec_json())
             .with_context(|| format!("stamping spec in {}", instance_dir.display()))?;
 
-        let tracker = trackers.entry(spec.name.clone()).or_default();
+        let tracker = self.trackers.entry(spec.name.clone()).or_default();
         tracker.record_created();
-        set_start_error(shared, &spec.name, None).await;
+        self.set_start_error(&spec.name, None);
         Ok(())
     }
 
@@ -295,12 +291,13 @@ mod tests {
         std::fs::write(rootfs.join("config/b"), "default b").unwrap();
         let owner = state_dir.metadata().unwrap();
         let user = (owner.uid(), owner.gid());
-        let keeper = Keeper {
-            machine: "m1".to_string(),
-            state_dir: state_dir.clone(),
-            lan_ipv4: None,
-            ipv6: false,
-        };
+        let keeper = Keeper::new(
+            "m1".to_string(),
+            state_dir.clone(),
+            None,
+            false,
+            Default::default(),
+        );
         let mount = Mount {
             volume: "data".to_string(),
             path: "/config".to_string(),

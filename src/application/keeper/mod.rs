@@ -39,14 +39,11 @@ use crate::domain::{InstanceReport, RoutingPeer, ServiceSpec};
 use crate::infra::utils::create_private_dir;
 use crate::infra::{dns, network};
 use anyhow::{Context, Result};
-use heartbeat::{
-    accept_assignment, format_labels, heartbeat_once, join, learn_addresses, load_assignment,
-};
-use reconcile::Keeper;
+use heartbeat::{Inbox, format_labels, heartbeat_once, join, load_assignment};
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(3);
@@ -86,26 +83,28 @@ pub(super) fn build_http(cfg: &Config) -> Result<reqwest::Client> {
     builder.build().context("building HTTP client")
 }
 
-#[derive(Default)]
-struct KeeperState {
-    /// Whether an assignment has arrived. An empty one is an answer — "run
-    /// nothing" — so emptiness cannot stand in for this.
-    assignment_received: bool,
-    /// The assignment as last written to disk, to write it only when it changes.
-    saved_assignment: String,
-    /// Services assigned by the Coordinator, from the last heartbeat.
-    assigned: Vec<ServiceSpec>,
-    /// The Volumes this Machine holds or must delete, from the last heartbeat.
+/// What the Coordinator last told this Machine to run and hold. A pass follows one
+/// of these from beginning to end, however many arrive in the meantime.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Assignment {
+    services: Vec<ServiceSpec>,
     volumes: VolumeAssignment,
-    /// The removed Volumes whose data is gone; sent at the next heartbeat.
-    deleted_volumes: Vec<String>,
-    /// What each Instance is doing right now; sent at the next heartbeat.
-    instances: HashMap<String, InstanceReport>,
-    /// This Machine's subnet index and the peers to route to, both learned from
-    /// the first heartbeat response (ADR 0006). `None` until one arrives: before
-    /// that the Keeper does not know which subnet its Instances belong on.
+    /// `None` if the Coordinator has not handed out a subnet: the Keeper then does
+    /// not know where its Instances belong (ADR 0006).
     network: Option<MachineNetwork>,
 }
+
+/// What the Keeper has to tell the Coordinator, sent with the next heartbeat.
+#[derive(Default)]
+struct Reports {
+    /// What each Instance is doing right now.
+    instances: HashMap<String, InstanceReport>,
+    /// The removed Volumes whose data is gone.
+    deleted_volumes: Vec<String>,
+}
+
+/// Written by the reconciliation loop and read by the heartbeat task.
+type SharedReports = Arc<Mutex<Reports>>;
 
 /// What the Coordinator says about the Volumes on this Machine.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -133,7 +132,54 @@ struct PortForwarding {
     gateways: Vec<u8>,
 }
 
-type SharedKeeperState = Arc<tokio::sync::Mutex<KeeperState>>;
+/// One Machine's Keeper: what it knows about the Machine and what it has done there
+/// so far. Only the reconciliation loop has it, so none of this is locked.
+struct Keeper {
+    machine: String,
+    state_dir: PathBuf,
+    /// This Machine's reported IPv4 LAN address, used to recognise peers on the
+    /// same host (the two-Machine e2e cluster).
+    lan_ipv4: Option<String>,
+    /// Whether this Machine has an IPv6 LAN address (ADR 0013). An IPv4-only
+    /// Machine degrades cleanly: no IPv6 bridge address, routes, ports or AAAA.
+    ipv6: bool,
+    /// How the Instance of each assigned Service has been faring.
+    trackers: HashMap<String, RestartTracker>,
+    applied: Applied,
+    reports: SharedReports,
+}
+
+/// What the Machine was last brought in line with. Each part is only touched again
+/// when the assignment differs from this, so a steady cluster does no work.
+#[derive(Default)]
+struct Applied {
+    /// What the host's routing table and NAT rules were built from.
+    network: Option<MachineNetwork>,
+    /// The Machine ports forwarded.
+    ports: Option<PortForwarding>,
+    /// The Volumes that have a directory, or had theirs deleted.
+    volumes: Option<VolumeAssignment>,
+}
+
+impl Keeper {
+    fn new(
+        machine: String,
+        state_dir: PathBuf,
+        lan_ipv4: Option<String>,
+        ipv6: bool,
+        reports: SharedReports,
+    ) -> Self {
+        Self {
+            machine,
+            state_dir,
+            lan_ipv4,
+            ipv6,
+            trackers: HashMap::new(),
+            applied: Applied::default(),
+            reports,
+        }
+    }
+}
 
 /// Runs forever: joins, then heartbeats and reconciles until the process dies.
 /// A Coordinator that cannot be reached or refuses the join is retried; the
@@ -161,11 +207,11 @@ pub async fn run(cfg: Config) -> Result<()> {
     }
     let lan_ipv6 = detect_lan_ipv6();
 
-    let shared: SharedKeeperState = Arc::new(tokio::sync::Mutex::new(KeeperState::default()));
+    let reports = SharedReports::default();
     // The cluster DNS mapping, written by the heartbeat task and read by the DNS
-    // responder. Separate from `shared` because the responder needs a
-    // synchronous read inside its packet handler.
+    // responder.
     let dns_entries: dns::Entries = Default::default();
+    let (mut inbox, assignments) = Inbox::new(dns_entries.clone());
 
     // Holds each Instance's stamp, with the Secrets in its environment, and its
     // Declared Files. Those keep the usual mode, because the user a container runs
@@ -190,7 +236,7 @@ pub async fn run(cfg: Config) -> Result<()> {
             // The Coordinator is about to say what to run. If it has just started
             // too, it does not know yet where everything is.
             if let Some(assignment) = last_assignment {
-                learn_addresses(&mut *shared.lock().await, &dns_entries, assignment);
+                inbox.learn_addresses(assignment);
             }
         }
         Err(e) => {
@@ -202,7 +248,7 @@ pub async fn run(cfg: Config) -> Result<()> {
             // the Coordinator says otherwise (ADR 0003).
             if let Some(assignment) = last_assignment {
                 eprintln!("roddare: following the last assignment received");
-                accept_assignment(&mut *shared.lock().await, &dns_entries, assignment);
+                inbox.accept(assignment);
             }
         }
     }
@@ -213,8 +259,7 @@ pub async fn run(cfg: Config) -> Result<()> {
         let http = http.clone();
         let cfg = cfg.clone();
         let detected = detected.clone();
-        let shared = shared.clone();
-        let dns_entries = dns_entries.clone();
+        let reports = reports.clone();
         tokio::spawn(async move {
             while joined.is_err() {
                 tokio::time::sleep(HEARTBEAT_INTERVAL).await;
@@ -229,13 +274,7 @@ pub async fn run(cfg: Config) -> Result<()> {
             }
             loop {
                 heartbeat_once(
-                    &http,
-                    &cfg,
-                    &detected,
-                    &shared,
-                    lan_ipv4,
-                    lan_ipv6,
-                    &dns_entries,
+                    &http, &cfg, &detected, &reports, lan_ipv4, lan_ipv6, &mut inbox,
                 )
                 .await;
                 tokio::time::sleep(HEARTBEAT_INTERVAL).await;
@@ -265,78 +304,35 @@ pub async fn run(cfg: Config) -> Result<()> {
     // Reconciliation loop (ADR 0002): close the gap between assignment and reality.
     // Nothing is reconciled before an assignment is known: "not heard yet" is not
     // "everything is unassigned", which would remove Instances that are ours.
-    let keeper = Keeper {
-        machine: cfg.machine.clone(),
-        state_dir: cfg.state_dir.clone(),
-        lan_ipv4: lan_ipv4.map(|a| a.to_string()),
-        ipv6: lan_ipv6.is_some(),
-    };
-    // The bridge cannot come up before the first heartbeat: the Coordinator is
-    // what assigns this Machine its subnet index (ADR 0006). Reconciliation
-    // applies the network as soon as that arrives, and again whenever the peer
-    // list changes.
-    let mut trackers: HashMap<String, RestartTracker> = HashMap::new();
-    // What the host's routing table and NAT rules were last built from. Reconcile
-    // only touches them when this differs from what the Coordinator now says, or
-    // when something else emptied the rules.
-    let mut applied_network: Option<MachineNetwork> = None;
-    // The Machine ports currently forwarded, rewritten under the same conditions.
-    let mut applied_ports: Option<PortForwarding> = None;
-    // The Volumes this Machine's directories were last brought in line with.
-    let mut applied_volumes: Option<VolumeAssignment> = None;
+    let mut keeper = Keeper::new(
+        cfg.machine.clone(),
+        cfg.state_dir.clone(),
+        lan_ipv4.map(|a| a.to_string()),
+        lan_ipv6.is_some(),
+        reports,
+    );
     let mut responder: Option<DnsResponder> = None;
     loop {
-        if !shared.lock().await.assignment_received {
-            tokio::time::sleep(RECONCILE_INTERVAL).await;
-            continue;
-        }
-        forget_lost_rules(&mut applied_network, &mut applied_ports);
-        if let Err(e) = keeper.apply_network(&shared, &mut applied_network).await {
-            eprintln!("roddare: network error on {}: {e:#}", keeper.machine);
-        }
-        // The responder binds the bridge gateway, which only exists once
-        // `apply_network` has brought the bridge up, and moves with it.
-        let index = shared.lock().await.network.as_ref().map(|n| n.subnet_index);
-        if let Some(index) = index
-            && responder.as_ref().is_none_or(|r| r.subnet_index != index)
-        {
-            responder = Some(DnsResponder::start(index, keeper.ipv6, &dns_entries)?);
-        }
-        if let Err(e) = keeper.apply_volumes(&shared, &mut applied_volumes).await {
-            eprintln!("roddare: volume error on {}: {e:#}", keeper.machine);
-        }
-        if let Err(e) = keeper
-            .reconcile(&shared, &mut trackers, &mut applied_ports)
-            .await
-        {
-            eprintln!("roddare: reconcile error on {}: {e:#}", keeper.machine);
+        let assignment = assignments.borrow().clone();
+        if let Some(assignment) = assignment {
+            keeper.apply_network(&assignment);
+            // The responder binds the bridge gateway, which only exists once
+            // `apply_network` has brought the bridge up, and moves with it.
+            if let Some(network) = &assignment.network
+                && responder
+                    .as_ref()
+                    .is_none_or(|r| r.subnet_index != network.subnet_index)
+            {
+                responder = Some(DnsResponder::start(
+                    network.subnet_index,
+                    lan_ipv6.is_some(),
+                    &dns_entries,
+                )?);
+            }
+            keeper.apply_volumes(&assignment.volumes);
+            keeper.reconcile(&assignment).await;
         }
         tokio::time::sleep(RECONCILE_INTERVAL).await;
-    }
-}
-
-/// Forget what was applied if its rules are gone from the kernel: an operator's
-/// `nft flush ruleset`, or a firewall service that starts with one, takes
-/// roddare's table with it (ADR 0012).
-fn forget_lost_rules(network: &mut Option<MachineNetwork>, ports: &mut Option<PortForwarding>) {
-    let forwards_ports = ports.as_ref().is_some_and(|p| !p.services.is_empty());
-    if network.is_none() && !forwards_ports {
-        return;
-    }
-    let present = match network::rules_present() {
-        Ok(present) => present,
-        Err(e) => {
-            eprintln!("roddare: cannot check the firewall rules: {e:#}");
-            return;
-        }
-    };
-    if network.is_some() && !present.network {
-        eprintln!("roddare: the NAT and DNS firewall rules are gone; restoring them");
-        *network = None;
-    }
-    if forwards_ports && !present.machine_ports {
-        eprintln!("roddare: the Machine port firewall rules are gone; restoring them");
-        *ports = None;
     }
 }
 

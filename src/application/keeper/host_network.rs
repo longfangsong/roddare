@@ -6,10 +6,10 @@
 //! Mechanism lives in [`crate::infra::network`]; this is the orchestration:
 //! when to touch the host, and with what.
 
-use super::reconcile::Keeper;
-use super::{MachineNetwork, SharedKeeperState};
+use super::{Assignment, Keeper, MachineNetwork, PortForwarding};
 use crate::infra::network;
 use anyhow::{Context, Result, bail};
+use std::collections::BTreeMap;
 
 impl Keeper {
     /// Bring the host's networking in line with what the Coordinator reports:
@@ -17,26 +17,29 @@ impl Keeper {
     /// subnet, and NAT that leaves cluster traffic alone (ADR 0006).
     ///
     /// Runs before reconciliation so an Instance is never created onto a bridge
-    /// that does not exist yet or a route that is missing. Does nothing until the
-    /// first heartbeat has supplied a subnet index — the Coordinator, not the
-    /// Machine, decides which slice of the subnet space is ours.
+    /// that does not exist yet or a route that is missing. Does nothing without
+    /// a subnet index — the Coordinator, not the Machine, decides which slice of
+    /// the subnet space is ours. The host is only touched when the network differs
+    /// from what was last applied, or when something else emptied the rules.
     ///
     /// Each concern is applied independently: a peer route that cannot be
     /// installed must not leave the Machine without NAT or DNS reachability.
-    pub(super) async fn apply_network(
-        &self,
-        shared: &SharedKeeperState,
-        applied: &mut Option<MachineNetwork>,
-    ) -> Result<()> {
-        let current = shared.lock().await.network.clone();
-        let Some(network) = current else {
-            return Ok(());
+    pub(super) fn apply_network(&mut self, assignment: &Assignment) {
+        self.forget_lost_rules();
+        let Some(network) = &assignment.network else {
+            return;
         };
-        if applied.as_ref() == Some(&network) {
-            return Ok(());
+        if self.applied.network.as_ref() == Some(network) {
+            return;
         }
+        match self.set_up_network(network) {
+            Ok(()) => self.applied.network = Some(network.clone()),
+            Err(e) => eprintln!("roddare: network error on {}: {e:#}", self.machine),
+        }
+    }
 
-        let local_subnets = self.local_subnets(&network);
+    fn set_up_network(&self, network: &MachineNetwork) -> Result<()> {
+        let local_subnets = self.local_subnets(network);
 
         let mut errors: Vec<String> = Vec::new();
         if let Err(e) = network::ensure_bridge_with_local_subnets(
@@ -104,7 +107,6 @@ impl Keeper {
             network.subnet_index,
             network.peers.len()
         );
-        *applied = Some(network);
         Ok(())
     }
 
@@ -112,7 +114,7 @@ impl Keeper {
     /// address. Their subnets share this host's bridge and nft table, so each
     /// keeps the other's gateway and firewall rules rather than fighting over
     /// them; no peer route is needed because both subnets are directly attached.
-    pub(super) fn local_subnets(&self, network: &MachineNetwork) -> Vec<u8> {
+    fn local_subnets(&self, network: &MachineNetwork) -> Vec<u8> {
         network
             .peers
             .iter()
@@ -121,16 +123,83 @@ impl Keeper {
             .collect()
     }
 
-    /// This Machine's subnet index, as the Coordinator assigned it. `Err` until
-    /// the first heartbeat response arrives: the index is not discoverable
-    /// locally, so nothing may be wired up before then (ADR 0006).
-    pub(super) async fn subnet_index(&self, shared: &SharedKeeperState) -> Result<u8> {
-        shared
-            .lock()
-            .await
+    /// Bring the Machine's Machine-port forwarding in line with the assignment.
+    ///
+    /// Only a Service that declares Machine ports *and* has an address (its
+    /// Instance's network exists) is forwarded: while an image is pulling, or
+    /// after its Instance is removed, nothing answers on the Machine — which is
+    /// what makes a closed port read as connection refused rather than as a
+    /// black hole (PRD 0002).
+    pub(super) fn apply_machine_ports(&mut self, assignment: &Assignment) -> Result<()> {
+        let gateways = assignment
             .network
             .as_ref()
-            .map(|n| n.subnet_index)
-            .context("no subnet index from the Coordinator yet")
+            .map_or_else(Vec::new, |network| {
+                let mut gateways = self.local_subnets(network);
+                gateways.push(network.subnet_index);
+                gateways
+            });
+        let services: BTreeMap<String, network::PortForward> = assignment
+            .services
+            .iter()
+            .filter(|spec| !spec.ports.is_empty())
+            .filter_map(|spec| {
+                let allocation = network::instance_addresses(&spec.name, &self.state_dir)?;
+                Some((
+                    spec.name.clone(),
+                    (allocation.ipv4, allocation.ipv6, spec.ports.clone()),
+                ))
+            })
+            .collect();
+        let desired = PortForwarding { services, gateways };
+        if self.applied.ports.as_ref() == Some(&desired) {
+            return Ok(());
+        }
+        // The whole set is written in one transaction: a port that is gone is
+        // closed in the same commit that opens the new one.
+        network::apply_machine_ports(&desired.services, &desired.gateways)
+            .with_context(|| format!("forwarding the Machine ports on {}", self.machine))?;
+        let count: usize = desired
+            .services
+            .values()
+            .map(|(_, _, ports)| ports.len())
+            .sum();
+        if count > 0 {
+            eprintln!(
+                "roddare: {} Machine port(s) forwarded on {}",
+                count, self.machine
+            );
+        }
+        self.applied.ports = Some(desired);
+        Ok(())
+    }
+
+    /// Forget what was applied if its rules are gone from the kernel: an operator's
+    /// `nft flush ruleset`, or a firewall service that starts with one, takes
+    /// roddare's table with it (ADR 0012).
+    fn forget_lost_rules(&mut self) {
+        let applied = &mut self.applied;
+        let forwards_ports = applied
+            .ports
+            .as_ref()
+            .is_some_and(|p| !p.services.is_empty());
+        if applied.network.is_none() && !forwards_ports {
+            return;
+        }
+        let present = match network::rules_present() {
+            Ok(present) => present,
+            Err(e) => {
+                eprintln!("roddare: cannot check the firewall rules: {e:#}");
+                return;
+            }
+        };
+        if applied.network.is_some() && !present.network {
+            eprintln!("roddare: the NAT and DNS firewall rules are gone; restoring them");
+            applied.network = None;
+        }
+        if forwards_ports && !present.machine_ports {
+            eprintln!("roddare: the Machine port firewall rules are gone; restoring them");
+            applied.ports = None;
+        }
     }
 }
