@@ -5,7 +5,7 @@
 //! 0001 intact (Keepers initiate every connection) while giving the
 //! Coordinator a reverse path for on-demand operations such as `exec`.
 
-use super::Config;
+use super::CoordinatorClient;
 use crate::infra::container;
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
@@ -96,57 +96,61 @@ enum StdinCommand {
 
 type RunningExecs = Arc<tokio::sync::Mutex<HashMap<u64, mpsc::UnboundedSender<StdinCommand>>>>;
 
-/// Open one stream and keep reading commands until the Coordinator closes it.
-/// The caller reconnects in a loop after this returns.
-pub(super) async fn run_stream(http: &reqwest::Client, cfg: &Config) -> Result<()> {
-    let (out_tx, out_rx) = mpsc::unbounded_channel::<Bytes>();
-    let _ = out_tx.send(encode_message(&KeeperMessage::Hello)?);
-    let body_stream = futures_util::stream::unfold(out_rx, |mut rx| async move {
-        rx.recv()
-            .await
-            .map(|chunk| (Ok::<_, std::io::Error>(chunk), rx))
-    });
-    let url = format!("{}/api/v1/machines/{}/stream", cfg.coordinator, cfg.machine);
-    let mut request = http
-        .post(&url)
-        .body(reqwest::Body::wrap_stream(body_stream));
-    if let Some(key) = &cfg.access_key {
-        request = request.bearer_auth(key);
-    }
-    let response = request.send().await.context("opening Coordinator stream")?;
-    if !response.status().is_success() {
-        bail!(
-            "stream rejected: HTTP {} {}",
-            response.status(),
-            response.text().await.unwrap_or_default()
-        );
-    }
-
-    let running: RunningExecs = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
-    let mut stream = response.bytes_stream();
-    let mut buffer = Vec::new();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.context("reading Coordinator stream")?;
-        buffer.extend_from_slice(&chunk);
-        while let Some(pos) = buffer.iter().position(|b| *b == b'\n') {
-            let line: Vec<u8> = buffer.drain(..=pos).collect();
-            let line = &line[..line.len() - 1];
-            if line.is_empty() {
-                continue;
-            }
-            let message: CoordinatorMessage =
-                serde_json::from_slice(line).context("parsing Coordinator stream message")?;
-            handle_coordinator_message(message, &out_tx, &running, &cfg.state_dir).await;
+impl CoordinatorClient {
+    /// Open one stream and keep reading commands until the Coordinator closes it.
+    /// The caller reconnects in a loop after this returns.
+    pub(super) async fn run_stream(&self) -> Result<()> {
+        let cfg = &self.cfg;
+        let (out_tx, out_rx) = mpsc::unbounded_channel::<Bytes>();
+        let _ = out_tx.send(encode_message(&KeeperMessage::Hello)?);
+        let body_stream = futures_util::stream::unfold(out_rx, |mut rx| async move {
+            rx.recv()
+                .await
+                .map(|chunk| (Ok::<_, std::io::Error>(chunk), rx))
+        });
+        let url = format!("{}/api/v1/machines/{}/stream", cfg.coordinator, cfg.machine);
+        let mut request = self
+            .http
+            .post(&url)
+            .body(reqwest::Body::wrap_stream(body_stream));
+        if let Some(key) = &cfg.access_key {
+            request = request.bearer_auth(key);
         }
-    }
+        let response = request.send().await.context("opening Coordinator stream")?;
+        if !response.status().is_success() {
+            bail!(
+                "stream rejected: HTTP {} {}",
+                response.status(),
+                response.text().await.unwrap_or_default()
+            );
+        }
 
-    // The stream is gone, so no result can reach the Coordinator any more;
-    // stop any commands still attached to it.
-    let mut running = running.lock().await;
-    for (_, tx) in running.drain() {
-        let _ = tx.send(StdinCommand::Cancel);
+        let running: RunningExecs = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+        let mut stream = response.bytes_stream();
+        let mut buffer = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.context("reading Coordinator stream")?;
+            buffer.extend_from_slice(&chunk);
+            while let Some(pos) = buffer.iter().position(|b| *b == b'\n') {
+                let line: Vec<u8> = buffer.drain(..=pos).collect();
+                let line = &line[..line.len() - 1];
+                if line.is_empty() {
+                    continue;
+                }
+                let message: CoordinatorMessage =
+                    serde_json::from_slice(line).context("parsing Coordinator stream message")?;
+                handle_coordinator_message(message, &out_tx, &running, &cfg.state_dir).await;
+            }
+        }
+
+        // The stream is gone, so no result can reach the Coordinator any more;
+        // stop any commands still attached to it.
+        let mut running = running.lock().await;
+        for (_, tx) in running.drain() {
+            let _ = tx.send(StdinCommand::Cancel);
+        }
+        bail!("Coordinator closed the stream")
     }
-    bail!("Coordinator closed the stream")
 }
 
 fn encode_message<T: Serialize>(message: &T) -> Result<Bytes> {
@@ -388,6 +392,7 @@ async fn read_output<R: AsyncReadExt + Unpin + Send + 'static>(
 
 #[cfg(test)]
 mod tests {
+    use super::super::Config;
     use super::*;
     use crate::application::coordinator::{CoordinatorAppService, router};
     use crate::domain::coordinator::DesiredState;
@@ -446,9 +451,9 @@ mod tests {
             access_key: Some(app.issue_local_keeper_key().unwrap()),
             coordinator_cert: None,
         };
-        let http = super::super::build_http(&cfg).unwrap();
+        let client = CoordinatorClient::new(cfg, BTreeMap::new(), None, None).unwrap();
         let stream_task = tokio::spawn(async move {
-            let _ = run_stream(&http, &cfg).await;
+            let _ = client.run_stream().await;
         });
 
         let result = tokio::time::timeout(Duration::from_secs(5), async {

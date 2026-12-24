@@ -39,9 +39,9 @@ use crate::domain::{InstanceReport, RoutingPeer, ServiceSpec};
 use crate::infra::utils::create_private_dir;
 use crate::infra::{dns, machine_facts, network};
 use anyhow::{Context, Result};
-use heartbeat::{Inbox, format_labels, heartbeat_once, join, load_assignment};
+use heartbeat::{Inbox, format_labels, load_assignment};
 use std::collections::{BTreeMap, HashMap};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -67,20 +67,43 @@ pub struct Config {
     pub coordinator_cert: Option<PathBuf>,
 }
 
-/// Build the HTTP client the Keeper uses to talk to the Coordinator, trusting
-/// an operator-provided certificate if one was configured.
-pub(super) fn build_http(cfg: &Config) -> Result<reqwest::Client> {
-    // A Coordinator host that is down answers nothing at all; do not wait out the
-    // kernel's own connect timeout, which is minutes.
-    let mut builder = reqwest::Client::builder().connect_timeout(CONNECT_TIMEOUT);
-    if let Some(path) = &cfg.coordinator_cert {
-        let pem = std::fs::read(path)
-            .with_context(|| format!("reading Coordinator certificate {}", path.display()))?;
-        let cert = reqwest::Certificate::from_pem(&pem)
-            .with_context(|| format!("parsing Coordinator certificate {}", path.display()))?;
-        builder = builder.add_root_certificate(cert);
+/// How this Machine talks to its Coordinator, and what it says about itself when it
+/// does. None of it changes while the Keeper runs.
+struct CoordinatorClient {
+    http: reqwest::Client,
+    cfg: Config,
+    /// Labels detected from the Machine itself (`os`, `arch`).
+    detected: BTreeMap<String, String>,
+    lan_ipv4: Option<Ipv4Addr>,
+    lan_ipv6: Option<Ipv6Addr>,
+}
+
+impl CoordinatorClient {
+    /// Trusts an operator-provided certificate if one was configured.
+    fn new(
+        cfg: Config,
+        detected: BTreeMap<String, String>,
+        lan_ipv4: Option<Ipv4Addr>,
+        lan_ipv6: Option<Ipv6Addr>,
+    ) -> Result<Self> {
+        // A Coordinator host that is down answers nothing at all; do not wait out the
+        // kernel's own connect timeout, which is minutes.
+        let mut builder = reqwest::Client::builder().connect_timeout(CONNECT_TIMEOUT);
+        if let Some(path) = &cfg.coordinator_cert {
+            let pem = std::fs::read(path)
+                .with_context(|| format!("reading Coordinator certificate {}", path.display()))?;
+            let cert = reqwest::Certificate::from_pem(&pem)
+                .with_context(|| format!("parsing Coordinator certificate {}", path.display()))?;
+            builder = builder.add_root_certificate(cert);
+        }
+        Ok(Self {
+            http: builder.build().context("building HTTP client")?,
+            cfg,
+            detected,
+            lan_ipv4,
+            lan_ipv6,
+        })
     }
-    builder.build().context("building HTTP client")
 }
 
 /// What the Coordinator last told this Machine to run and hold. A pass follows one
@@ -190,9 +213,6 @@ pub async fn run(cfg: Config) -> Result<()> {
     detected.insert("os".to_string(), std::env::consts::OS.to_string());
     detected.insert("arch".to_string(), machine_facts::detect_arch());
 
-    let http = build_http(&cfg)?;
-    let cfg = Arc::new(cfg);
-
     // Detect this Machine's LAN addresses so peers can route to its subnets (ADR
     // 0006, ADR 0013) and the Coordinator recognises its heartbeats as
     // in-cluster (ADR 0008). IPv4 uses a UDP route probe; IPv6 enumerates
@@ -206,6 +226,8 @@ pub async fn run(cfg: Config) -> Result<()> {
         );
     }
     let lan_ipv6 = machine_facts::detect_lan_ipv6();
+    let client = Arc::new(CoordinatorClient::new(cfg, detected, lan_ipv4, lan_ipv6)?);
+    let cfg = &client.cfg;
 
     let reports = SharedReports::default();
     // The cluster DNS mapping, written by the heartbeat task and read by the DNS
@@ -222,14 +244,14 @@ pub async fn run(cfg: Config) -> Result<()> {
         eprintln!("roddare: cannot use the last assignment: {e:#}");
         None
     });
-    let mut joined = join(&http, &cfg, &detected, lan_ipv4, lan_ipv6).await;
+    let mut joined = client.join().await;
     match &joined {
         Ok(()) => {
             eprintln!(
                 "roddare: Keeper for Machine '{}' joined {} (labels: {}, lan_ipv4: {}, lan_ipv6: {})",
                 cfg.machine,
                 cfg.coordinator,
-                format_labels(&detected),
+                format_labels(&client.detected),
                 lan_ipv4.map_or("-".to_string(), |a| a.to_string()),
                 lan_ipv6.map_or("-".to_string(), |a| a.to_string())
             );
@@ -256,27 +278,22 @@ pub async fn run(cfg: Config) -> Result<()> {
     // Heartbeat task. It runs independently of reconciliation so a slow image
     // pull does not make the Machine look stale.
     {
-        let http = http.clone();
-        let cfg = cfg.clone();
-        let detected = detected.clone();
+        let client = client.clone();
         let reports = reports.clone();
         tokio::spawn(async move {
             while joined.is_err() {
                 tokio::time::sleep(HEARTBEAT_INTERVAL).await;
-                joined = join(&http, &cfg, &detected, lan_ipv4, lan_ipv6).await;
+                joined = client.join().await;
                 match &joined {
-                    Ok(()) => eprintln!("roddare: joined {}", cfg.coordinator),
+                    Ok(()) => eprintln!("roddare: joined {}", client.cfg.coordinator),
                     Err(e) => eprintln!(
                         "roddare: could not join {}: {e:#}; retrying",
-                        cfg.coordinator
+                        client.cfg.coordinator
                     ),
                 }
             }
             loop {
-                heartbeat_once(
-                    &http, &cfg, &detected, &reports, lan_ipv4, lan_ipv6, &mut inbox,
-                )
-                .await;
+                client.heartbeat(&reports, &mut inbox).await;
                 tokio::time::sleep(HEARTBEAT_INTERVAL).await;
             }
         });
@@ -286,14 +303,13 @@ pub async fn run(cfg: Config) -> Result<()> {
     // demand (exec). Reconnect forever if it drops; heartbeats keep the
     // Machine's assignment and observed state flowing independently.
     {
-        let http = http.clone();
-        let cfg = cfg.clone();
+        let client = client.clone();
         tokio::spawn(async move {
             loop {
-                if let Err(e) = stream::run_stream(&http, &cfg).await {
+                if let Err(e) = client.run_stream().await {
                     eprintln!(
                         "roddare: stream to Coordinator for Machine '{}' closed: {e:#}",
-                        cfg.machine
+                        client.cfg.machine
                     );
                 }
                 tokio::time::sleep(Duration::from_secs(1)).await;

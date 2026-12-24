@@ -1,7 +1,8 @@
-//! Talking to the Coordinator: the heartbeat and join wire shapes, and the
-//! loop that sends them (ADR 0001 — Keepers initiate all communication).
+//! Talking to the Coordinator: joining, the heartbeat and what its answers teach
+//! this Machine, and the wire shapes of both (ADR 0001 — Keepers initiate all
+//! communication).
 
-use super::{Assignment, Config, MachineNetwork, SharedReports, VolumeAssignment};
+use super::{Assignment, CoordinatorClient, MachineNetwork, SharedReports, VolumeAssignment};
 use crate::domain::{DnsEntry, InstanceReport, RoutingPeer, ServiceSpec};
 use crate::infra::dns;
 use crate::infra::private_file::write_private;
@@ -13,65 +14,100 @@ use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::watch;
 
-pub(super) async fn heartbeat_once(
-    http: &reqwest::Client,
-    cfg: &Config,
-    detected: &BTreeMap<String, String>,
-    reports: &SharedReports,
-    lan_ipv4: Option<Ipv4Addr>,
-    lan_ipv6: Option<Ipv6Addr>,
-    inbox: &mut Inbox,
-) {
-    let (instances, deleted_volumes) = {
-        let reports = reports.lock().unwrap();
-        (
-            reports.instances.values().cloned().collect(),
-            reports.deleted_volumes.clone(),
-        )
-    };
-    let body = HeartbeatRequest {
-        labels: detected.clone(),
-        instances,
-        deleted_volumes,
-        lan_ipv4,
-        lan_ipv6,
-    };
-    let url = format!(
-        "{}/api/v1/machines/{}/heartbeat",
-        cfg.coordinator, cfg.machine
-    );
-    let mut resp = http.post(&url).json(&body).send().await;
-    if let Ok(r) = &resp
-        && r.status() == reqwest::StatusCode::UNAUTHORIZED
-        && let Some(key) = &cfg.access_key
-    {
-        // A Machine whose LAN address changed looks external; re-authenticate
-        // with its Access key, which also lets the Coordinator learn the new
-        // address from the heartbeat body (ADR 0008).
-        resp = http.post(&url).bearer_auth(key).json(&body).send().await;
-    }
-    match resp {
-        Ok(resp) if resp.status() == reqwest::StatusCode::NOT_FOUND => {
-            // The Coordinator lost its state; re-join as the same Machine.
-            if let Err(e) = join(http, cfg, detected, lan_ipv4, lan_ipv6).await {
-                eprintln!("roddare: could not re-join {}: {e:#}", cfg.coordinator);
-            }
+impl CoordinatorClient {
+    /// Join the cluster under this Machine's name, or join again as the same one.
+    pub(super) async fn join(&self) -> Result<()> {
+        let cfg = &self.cfg;
+        let mut labels = self.detected.clone();
+        for (k, v) in &cfg.labels {
+            labels.insert(k.clone(), v.clone());
         }
-        Ok(resp) if resp.status().is_success() => match resp.json::<HeartbeatResponse>().await {
-            Ok(mut assignment) => {
-                inbox.keep_unreported(&mut assignment);
-                if let Err(e) = inbox.save(&cfg.state_dir, &assignment) {
-                    eprintln!("roddare: could not save the assignment: {e:#}");
+        let mut req = self
+            .http
+            .post(format!("{}/api/v1/join", cfg.coordinator))
+            .json(&JoinRequest {
+                name: cfg.machine.clone(),
+                labels,
+                lan_ipv4: self.lan_ipv4,
+                lan_ipv6: self.lan_ipv6,
+            });
+        if let Some(key) = &cfg.access_key {
+            req = req.bearer_auth(key);
+        }
+        let resp = req.send().await?;
+        if !resp.status().is_success() {
+            anyhow::bail!(
+                "join rejected: HTTP {} {}",
+                resp.status(),
+                resp.text().await.unwrap_or_default()
+            );
+        }
+        Ok(())
+    }
+
+    /// Send one heartbeat and take in the answer. A failure is only logged: the
+    /// next heartbeat says everything again.
+    pub(super) async fn heartbeat(&self, reports: &SharedReports, inbox: &mut Inbox) {
+        let cfg = &self.cfg;
+        let (instances, deleted_volumes) = {
+            let reports = reports.lock().unwrap();
+            (
+                reports.instances.values().cloned().collect(),
+                reports.deleted_volumes.clone(),
+            )
+        };
+        let body = HeartbeatRequest {
+            labels: self.detected.clone(),
+            instances,
+            deleted_volumes,
+            lan_ipv4: self.lan_ipv4,
+            lan_ipv6: self.lan_ipv6,
+        };
+        let url = format!(
+            "{}/api/v1/machines/{}/heartbeat",
+            cfg.coordinator, cfg.machine
+        );
+        let mut resp = self.http.post(&url).json(&body).send().await;
+        if let Ok(r) = &resp
+            && r.status() == reqwest::StatusCode::UNAUTHORIZED
+            && let Some(key) = &cfg.access_key
+        {
+            // A Machine whose LAN address changed looks external; re-authenticate
+            // with its Access key, which also lets the Coordinator learn the new
+            // address from the heartbeat body (ADR 0008).
+            resp = self
+                .http
+                .post(&url)
+                .bearer_auth(key)
+                .json(&body)
+                .send()
+                .await;
+        }
+        match resp {
+            Ok(resp) if resp.status() == reqwest::StatusCode::NOT_FOUND => {
+                // The Coordinator lost its state; re-join as the same Machine.
+                if let Err(e) = self.join().await {
+                    eprintln!("roddare: could not re-join {}: {e:#}", cfg.coordinator);
                 }
-                inbox.accept(assignment);
             }
-            Err(e) => eprintln!("roddare: bad heartbeat response: {e}"),
-        },
-        Ok(resp) => eprintln!("roddare: heartbeat rejected: HTTP {}", resp.status()),
-        Err(e) => eprintln!(
-            "roddare: Coordinator unreachable ({e}); Instances on {} keep running",
-            cfg.machine
-        ),
+            Ok(resp) if resp.status().is_success() => {
+                match resp.json::<HeartbeatResponse>().await {
+                    Ok(mut assignment) => {
+                        inbox.keep_unreported(&mut assignment);
+                        if let Err(e) = inbox.save(&cfg.state_dir, &assignment) {
+                            eprintln!("roddare: could not save the assignment: {e:#}");
+                        }
+                        inbox.accept(assignment);
+                    }
+                    Err(e) => eprintln!("roddare: bad heartbeat response: {e}"),
+                }
+            }
+            Ok(resp) => eprintln!("roddare: heartbeat rejected: HTTP {}", resp.status()),
+            Err(e) => eprintln!(
+                "roddare: Coordinator unreachable ({e}); Instances on {} keep running",
+                cfg.machine
+            ),
+        }
     }
 }
 
@@ -201,39 +237,6 @@ pub(super) fn load_assignment(state_dir: &Path) -> Result<Option<HeartbeatRespon
         serde_json::from_slice(&json).with_context(|| format!("parsing {}", path.display()))?;
     assignment.removed_volumes.clear();
     Ok(Some(assignment))
-}
-
-pub(super) async fn join(
-    http: &reqwest::Client,
-    cfg: &Config,
-    detected: &BTreeMap<String, String>,
-    lan_ipv4: Option<Ipv4Addr>,
-    lan_ipv6: Option<Ipv6Addr>,
-) -> Result<()> {
-    let mut labels = detected.clone();
-    for (k, v) in &cfg.labels {
-        labels.insert(k.clone(), v.clone());
-    }
-    let mut req = http
-        .post(format!("{}/api/v1/join", cfg.coordinator))
-        .json(&JoinRequest {
-            name: cfg.machine.clone(),
-            labels,
-            lan_ipv4,
-            lan_ipv6,
-        });
-    if let Some(key) = &cfg.access_key {
-        req = req.bearer_auth(key);
-    }
-    let resp = req.send().await?;
-    if !resp.status().is_success() {
-        anyhow::bail!(
-            "join rejected: HTTP {} {}",
-            resp.status(),
-            resp.text().await.unwrap_or_default()
-        );
-    }
-    Ok(())
 }
 
 pub(super) fn format_labels(labels: &BTreeMap<String, String>) -> String {
