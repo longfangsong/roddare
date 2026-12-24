@@ -11,11 +11,13 @@ import atexit
 import json
 import os
 import shutil
+import signal
 import socket
 import subprocess
 import sys
 import tempfile
 import time
+import traceback
 import urllib.request
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple, Union
@@ -71,8 +73,26 @@ atexit.register(_cleanup)
 
 
 def fail(message: str) -> None:
+    """End the scenario, with the logs that say why: the cleanup deletes them."""
     print(f"FAIL: {message}", file=sys.stderr)
+    for log in sorted(WORK.glob("*.log")):
+        lines = log.read_text(errors="replace").splitlines()
+        print(f"--- the last lines of {log.name}", *lines[-40:], sep="\n", file=sys.stderr)
     sys.exit(1)
+
+
+def _fail_on_exception(kind, error, trace) -> None:
+    traceback.print_exception(kind, error, trace)
+    # Python is on its way out with status 1, and the cleanup comes after this.
+    try:
+        fail(f"{kind.__name__}: {error}")
+    except SystemExit:
+        pass
+
+
+sys.excepthook = _fail_on_exception
+# Python would die on the spot, without the cleanup.
+signal.signal(signal.SIGTERM, lambda *_: fail("the scenario was stopped from outside"))
 
 
 def _run(cmd: List[str], check: bool = True) -> subprocess.CompletedProcess:
@@ -176,16 +196,18 @@ def ipv6_available() -> bool:
 
 
 def retry(timeout_secs: float, description: str, check: Callable[[], object]) -> None:
-    """Wait until `check()` returns a truthy value (or does not raise), up to a timeout."""
+    """Wait until `check()` returns a truthy value, up to a timeout. While it
+    raises, the answer is no."""
     deadline = time.monotonic() + timeout_secs
     while True:
+        error = ""
         try:
             if check():
                 return
-        except Exception:
-            pass
+        except Exception as e:
+            error = f" ({type(e).__name__}: {e})"
         if time.monotonic() >= deadline:
-            fail(description)
+            fail(f"not within {timeout_secs}s: {description}{error}")
         time.sleep(0.5)
 
 
@@ -199,27 +221,20 @@ def service_line(name: str) -> str:
     return ""
 
 
-def service_field(name: str, column: str) -> str:
-    """The value of `column` (a `service ls` header, e.g. "MACHINE") for `name`."""
-    lines = roddare("service", "ls", check=False).stdout.splitlines()
-    if not lines:
-        return ""
-    header = lines[0].split()
-    try:
-        index = header.index(column)
-    except ValueError:
-        return ""
-    for row in lines[1:]:
-        fields = row.split()
-        if fields and fields[0] == name:
-            return fields[index] if len(fields) > index else ""
-    return ""
+def service(name: str) -> dict:
+    """What the Coordinator says of one Service (`ServiceView` in docs/api.md)."""
+    for view in json.loads(roddare("service", "ls", "--json").stdout):
+        if view["name"] == name:
+            return view
+    raise LookupError(f"no Service named {name}")
 
 
-# Wait until `service ls` shows a given state for a service. The state column
-# may contain spaces (e.g. "restarting (last exit 137)"), so match against the
-# whole line, not a single field.
 def wait_service_state(name: str, want: str, timeout_secs: float = 60) -> str:
+    """Wait until the `service ls` line of a Service contains `want`.
+
+    `running` only says that a process was there: one that is about to fail, or
+    after an update the old one. What an Instance found out takes `wait_output`.
+    """
     deadline = time.monotonic() + timeout_secs
     while True:
         line = service_line(name)
@@ -228,6 +243,17 @@ def wait_service_state(name: str, want: str, timeout_secs: float = 60) -> str:
         if time.monotonic() >= deadline:
             fail(f"service {name} never reached '{want}' (last: {line or '<missing>'})")
         time.sleep(1)
+
+
+def wait_output(name: str, line: str, timeout_secs: float = 60) -> None:
+    """Wait until a Service's current Instance has printed `line`, as a command does
+    after its last check: `sh -c "check && echo line && sleep 3600"`. After an
+    update it has to be another line, or the old Instance's would do."""
+    retry(
+        timeout_secs,
+        f"{name} prints {line!r}",
+        lambda: line in roddare("service", "logs", name).stdout.splitlines(),
+    )
 
 
 def instance(service: str) -> Optional[Tuple[int, str]]:

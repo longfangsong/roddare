@@ -25,14 +25,11 @@ def main() -> None:
         "--",
         "sh",
         "-c",
-        "echo kept > /data/marker; sleep 3600",
+        "echo kept > /data/marker && echo written && sleep 3600",
     )
-    lib.wait_service_state("writer", "running", 90)
-    lib.retry(
-        30,
-        "writer placed on m1 (its Volume's Machine)",
-        lambda: lib.service_field("writer", "MACHINE") == "m1",
-    )
+    lib.wait_output("writer", "written", 90)
+    if lib.service("writer")["machine"] != "m1":
+        lib.fail("writer is not on m1, its Volume's Machine")
     print("PASS: writer pinned to m1 by its Volume")
 
     # Removing the Service must not touch the Volume (story 40).
@@ -48,9 +45,9 @@ def main() -> None:
         "--",
         "sh",
         "-c",
-        "grep -q kept /data/marker && sleep 3600",
+        "grep -q kept /data/marker && echo found && sleep 3600",
     )
-    lib.wait_service_state("reader", "running", 90)
+    lib.wait_output("reader", "found", 90)
     print("PASS: data written before service rm was there for the next Service")
 
     # A Volume in use cannot be deleted: data loss is always deliberate (story 43).

@@ -9,29 +9,38 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import lib
 
+CREATE_TUN = """
+import fcntl, socket, struct, time
+
+TUNSETIFF, IFF_TUN = 0x400454CA, 1
+tun = open("/dev/net/tun", "r+b", buffering=0)
+fcntl.ioctl(tun, TUNSETIFF, struct.pack("16sH22x", b"tun0", IFF_TUN))
+if "tun0" in [name for _, name in socket.if_nameindex()]:
+    print("tun0 is there", flush=True)
+    time.sleep(3600)
+"""
+
 
 def main() -> None:
     print("=== a Service can open /dev/net/tun and create a tun device ===")
     lib.boot_two_machines()
-    lib.roddare(
-        "service",
-        "run",
-        "tuncheck",
-        "--image",
-        "alpine",
-        "--cap-add",
-        "NET_ADMIN",
-        "--",
-        "sh",
-        "-c",
-        "set -e; [ -c /dev/net/tun ]; exec 3<>/dev/net/tun; "
-        "if ! ip tuntap add dev tun0 mode tun 2>/dev/null; then "
-        "apk add --no-cache iproute2 >/dev/null; "
-        "ip tuntap add dev tun0 mode tun; fi; "
-        "ip link show tun0 >/dev/null; sleep 3600",
-    )
-    lib.wait_service_state("tuncheck", "running", 90)
+    python = ["--image", "python:3-alpine", "--", "python3", "-c", CREATE_TUN]
+    lib.roddare("service", "run", "tuncheck", "--cap-add", "NET_ADMIN", *python)
+    lib.wait_output("tuncheck", "tun0 is there", 90)
     print("PASS: /dev/net/tun opened and tun0 created")
+
+    # The capability is what allows it.
+    lib.roddare("service", "run", "without", *python)
+    lib.retry(
+        60,
+        "creating a tun device without NET_ADMIN is refused",
+        lambda: "PermissionError"
+        in "".join(
+            lib.roddare("service", "logs", "without", *previous).stdout
+            for previous in ([], ["--previous"])
+        ),
+    )
+    print("PASS: without NET_ADMIN it is refused")
 
 
 if __name__ == "__main__":

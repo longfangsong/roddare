@@ -16,8 +16,8 @@ def main() -> None:
     lib.roddare("service", "run", "web2", "--image", "nginx:alpine")
     lib.wait_service_state("web1", "running", 60)
     lib.wait_service_state("web2", "running", 60)
-    m_web1 = lib.service_field("web1", "MACHINE")
-    m_web2 = lib.service_field("web2", "MACHINE")
+    m_web1 = lib.service("web1")["machine"]
+    m_web2 = lib.service("web2")["machine"]
     if m_web1 == m_web2:
         lib.fail(f"both Services landed on {m_web1}")
     print(f"PASS: web1 on {m_web1}, web2 on {m_web2}")

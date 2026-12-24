@@ -31,7 +31,7 @@ def main() -> None:
     lib.retry(
         60,
         "gpujob placed on m3",
-        lambda: lib.service_field("gpujob", "MACHINE") == "m3",
+        lambda: lib.service("gpujob")["machine"] == "m3",
     )
     lib.wait_service_state("gpujob", "running", 90)
     print("PASS: gpujob started on m3 after it joined with gpu=true")

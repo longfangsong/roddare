@@ -191,7 +191,7 @@ def main() -> None:
         str(UDP_PORT),
     )
     lib.wait_service_state("udpecho", "running", 120)
-    machine = lib.service_field("udpecho", "MACHINE")
+    machine = lib.service("udpecho")["machine"]
     if not machine:
         lib.fail("udpecho was not assigned to a Machine")
     lan_ipv4, lan_ipv6 = machine_addresses(machine)

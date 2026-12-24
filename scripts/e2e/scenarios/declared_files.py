@@ -28,10 +28,11 @@ def main() -> None:
         "sh",
         "-c",
         "grep -q 'listen: 8080' /etc/app/config.yaml"
-        " && ! echo x >> /etc/app/config.yaml"
-        " && sleep 3600",
+        # The complaint is dropped: busybox mixes it into the line below.
+        " && ! (echo x >> /etc/app/config.yaml) 2>/dev/null"
+        " && echo as declared && sleep 3600",
     )
-    lib.wait_service_state("web", "running", 90)
+    lib.wait_output("web", "as declared", 90)
     # `service show` lists the declared paths; `service ls` has no FILES column.
     lib.retry(
         30,
@@ -48,7 +49,7 @@ def main() -> None:
         "--file", f"/etc/app/config.yaml={local}",
         "--", "sh", "-c", "cat /etc/app/config.yaml && sleep 3600",
     )
-    lib.wait_service_state("unprivileged", "running", 90)
+    lib.wait_output("unprivileged", "listen: 8080", 90)
     # The scenario's own directory must not be what keeps them out.
     lib.WORK.chmod(0o755)
     local.chmod(0o644)
@@ -80,9 +81,9 @@ def main() -> None:
         "--",
         "sh",
         "-c",
-        "grep -q 'listen: 9090' /etc/app/config.yaml && sleep 3600",
+        "grep -q 'listen: 9090' /etc/app/config.yaml && echo changed && sleep 3600",
     )
-    lib.wait_service_state("web", "running", 90)
+    lib.wait_output("web", "changed", 90)
     print("PASS: editing the content restarted the Instance with it")
 
     # Removing it from the declaration restarts the Instance without it.
@@ -95,9 +96,9 @@ def main() -> None:
         "--",
         "sh",
         "-c",
-        "[ ! -e /etc/app/config.yaml ] && sleep 3600",
+        "[ ! -e /etc/app/config.yaml ] && echo gone && sleep 3600",
     )
-    lib.wait_service_state("web", "running", 90)
+    lib.wait_output("web", "gone", 90)
     print("PASS: removing the declaration removed the file")
 
     # A Declared File and a Volume may not claim overlapping paths.

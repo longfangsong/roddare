@@ -32,7 +32,7 @@ def main() -> None:
     for name in ("new-1", "new-2"):
         lib.roddare("service", "run", name, *nginx)
         lib.wait_service_state(name, "running", 60)
-        if lib.service_field(name, "MACHINE") != "m1":
+        if lib.service(name)["machine"] != "m1":
             lib.fail(f"{name} was not placed on m1: {lib.service_line(name)}")
     lib.roddare("service", "run", "pinned", *nginx, "--on", "m2")
     lib.wait_service_state("pinned", "no heartbeat from m2", 5)

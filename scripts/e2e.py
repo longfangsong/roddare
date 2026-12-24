@@ -12,6 +12,7 @@ Usage:
 
 from __future__ import annotations
 
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -19,9 +20,28 @@ from pathlib import Path
 SCENARIOS = Path(__file__).resolve().parent / "e2e" / "scenarios"
 
 
-def run_scenario(path: Path) -> int:
+# The slowest takes about 80 seconds.
+TIMEOUT_SECS = 300
+# For a scenario that is told to stop to remove what it made.
+CLEANUP_SECS = 30
+
+
+def run_scenario(path: Path) -> bool:
+    """Whether the scenario passed."""
     print(f"\n### {path.stem}", flush=True)
-    return subprocess.call([sys.executable, str(path)])
+    scenario = subprocess.Popen([sys.executable, str(path)])
+    try:
+        return scenario.wait(TIMEOUT_SECS) == 0
+    except subprocess.TimeoutExpired:
+        print(f"FAIL: {path.stem} took more than {TIMEOUT_SECS}s", file=sys.stderr, flush=True)
+        return False
+    finally:
+        if scenario.poll() is None:
+            scenario.terminate()
+            try:
+                scenario.wait(CLEANUP_SECS)
+            except subprocess.TimeoutExpired:
+                scenario.kill()
 
 
 def main(argv: list[str]) -> int:
@@ -40,11 +60,12 @@ def main(argv: list[str]) -> int:
             )
             return 1
 
-    for name in names:
-        code = run_scenario(SCENARIOS / f"{name}.py")
-        if code != 0:
-            return code
-
+    # Stopped from outside, still stop the scenario that runs.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
+    failed = [name for name in names if not run_scenario(SCENARIOS / f"{name}.py")]
+    if failed:
+        print(f"\nFAILED: {' '.join(failed)}", file=sys.stderr, flush=True)
+        return 1
     print("\nALL SCENARIOS PASSED", flush=True)
     return 0
 

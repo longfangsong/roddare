@@ -2,7 +2,6 @@
 """Scenario: kill a container, check it is restarted (step 3 of the original)."""
 
 import sys
-import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -22,22 +21,14 @@ def main() -> None:
     # phase may be missed entirely (heartbeats carry observed state every 3 s and
     # the back-off can be shorter than one heartbeat interval), so the restart
     # count is the only reliable signal.
-    deadline = time.monotonic() + 60
-    while True:
-        line = lib.service_line("web1")
-        fields = line.split()
-        try:
-            rc = int(fields[-1]) if fields else 0
-        except ValueError:
-            rc = 0
-        if "running" in line and rc >= 1:
-            break
-        if time.monotonic() >= deadline:
-            lib.fail(f"web1 never restarted (last: {line or '<missing>'})")
-        time.sleep(0.5)
+    def restarted() -> bool:
+        view = lib.service("web1")
+        return view["state"]["kind"] == "running" and view["restarts"] >= 1
+
+    lib.retry(60, "web1 runs again and its restart is counted", restarted)
     if lib.running_instance("web1") == before:
         lib.fail("the restart count grew but the same process is running")
-    print(f"PASS: web1 restarted (count={rc})")
+    print(f"PASS: web1 restarted (count={lib.service('web1')['restarts']})")
 
 
 if __name__ == "__main__":

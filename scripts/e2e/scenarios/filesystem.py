@@ -13,9 +13,7 @@ import lib
 def main() -> None:
     print("=== a container has a writable rootfs, /tmp, /dev and /sys, and loopback ===")
     lib.boot_two_machines()
-    # The container only stays running when every check passes: if one fails
-    # the command exits at once and the Service shows as restarting instead of
-    # running. Writing to /etc (not just /tmp) proves the overlay layer is
+    # The command prints the last line only when every check passes. Writing to /etc (not just /tmp) proves the overlay layer is
     # really there.
     lib.roddare(
         "service",
@@ -35,9 +33,9 @@ def main() -> None:
         # Owner, group and mode as the image has them.
         'test "$(stat -c %u:%g:%a /etc/shadow)" = 0:42:640; '
         'test "$(stat -c %a /var/tmp)" = 1777; '
-        "sleep 3600",
+        "echo all good; sleep 3600",
     )
-    lib.wait_service_state("fscheck", "running", 90)
+    lib.wait_output("fscheck", "all good", 90)
     print(
         "PASS: container wrote to its rootfs and /tmp, opened /dev/null, "
         "read /sys and /etc/hosts, and reached 127.0.0.1 over loopback"

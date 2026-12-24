@@ -44,7 +44,9 @@ fi
 # The Keeper needs to create namespaces, mounts, cgroups and firewall rules. That
 # is every capability inside the container, but not --privileged: no host device
 # is exposed, and the cgroup and network namespaces are the container's own.
-if printf '%s\n' "$@" | xargs -P "${JOBS:-4}" -I{} sh -c '
+# Each name is an argument of the script and not pasted into it: macOS limits how
+# long that may get.
+if printf '%s\n' "$@" | xargs -P "${JOBS:-4}" -n 1 sh -c '
   if docker run --rm --init --cap-add ALL --cgroupns private \
       --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
       --security-opt systempaths=unconfined --device /dev/net/tun \
@@ -52,10 +54,10 @@ if printf '%s\n' "$@" | xargs -P "${JOBS:-4}" -I{} sh -c '
       -v "$seed:/seed:ro" -v /tmp \
       -e RODDARE_BIN=/roddare -e RODDARE_GATEWAY_BIN=/gateway \
       -e RODDARE_E2E_IMAGES=/seed -e PYTHONDONTWRITEBYTECODE=1 \
-      "$image" sh /repo/scripts/e2e/container.sh {} >"$logs/{}" 2>&1
-  then echo "ok    {}"
-  else echo "FAIL  {}"; sed "s/^/      /" "$logs/{}"; exit 1
-  fi'
+      "$image" sh /repo/scripts/e2e/container.sh "$1" >"$logs/$1" 2>&1
+  then echo "ok    $1"
+  else echo "FAIL  $1"; sed "s/^/      /" "$logs/$1"; exit 1
+  fi' sh
 then echo "ALL SCENARIOS PASSED"
 else exit 1
 fi
