@@ -9,7 +9,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 import gateway
-import lib
+import harness
 
 
 def main() -> None:
@@ -27,16 +27,16 @@ def main() -> None:
         gateway.wait_status(host, 301)
         _, headers, _ = gateway.request(host)
         if headers.get("location") != f"https://{host}:{gateway.HTTPS_PORT}/":
-            lib.fail(f"{host} redirects elsewhere: {headers}")
+            harness.fail(f"{host} redirects elsewhere: {headers}")
         body = gateway.wait_status(host, 200, https=True)
         if b"x-forwarded-proto: https" not in body.lower():
-            lib.fail(f"the backend of {host} was not told of HTTPS: {body}")
+            harness.fail(f"the backend of {host} was not told of HTTPS: {body}")
     print("PASS: HTTP redirects to HTTPS and the gateway terminates TLS, also under a wildcard")
 
     with socket.create_connection(("127.0.0.1", gateway.HTTPS_PORT), 10) as stalled:
         stalled.settimeout(20)
         if stalled.recv(1) != b"":
-            lib.fail("a client that never starts TLS was answered")
+            harness.fail("a client that never starts TLS was answered")
     print("PASS: a client that stalls in the TLS handshake is dropped")
 
 

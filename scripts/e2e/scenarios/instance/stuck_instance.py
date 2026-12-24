@@ -9,15 +9,17 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-import lib
+import cluster
+import harness
+import services
 
 
 def main() -> None:
     print("=== an Instance that cannot be stopped is not lost track of ===")
     # A runc that can neither signal nor delete while the flag file exists, as if the
     # process does not die. Only the Keepers get it.
-    stuck = lib.WORK / "stuck"
-    wrapper = lib.WORK / "bin" / "runc"
+    stuck = harness.WORK / "stuck"
+    wrapper = harness.WORK / "bin" / "runc"
     wrapper.parent.mkdir()
     wrapper.write_text(
         "#!/bin/sh\n"
@@ -28,40 +30,40 @@ def main() -> None:
     wrapper.chmod(0o755)
     path = os.environ["PATH"]
     os.environ["PATH"] = f"{wrapper.parent}:{path}"
-    lib.start_init()
+    cluster.start_init()
     os.environ["PATH"] = path
 
-    lib.run_service("web")
-    lib.wait_running("web")
-    old = lib.running_instance("web")
-    record = lib.state_dir("m1") / "instances" / "web"
-    log = lib.WORK / "m1.log"
+    services.run("web")
+    services.wait_running("web")
+    old = services.running_instance("web")
+    record = cluster.state_dir("m1") / "instances" / "web"
+    log = harness.WORK / "m1.log"
 
     def refusals() -> int:
         return log.read_text().count("cannot reconcile 'web'")
 
     stuck.touch()
-    lib.run_service("web", image="httpd:alpine")
-    lib.retry(30, "the Keeper tried twice to replace web", lambda: refusals() >= 2)
-    if lib.instance("web") != old:
-        lib.fail("the stuck Instance is not the one that is running")
+    services.run("web", image="httpd:alpine")
+    harness.retry(30, "the Keeper tried twice to replace web", lambda: refusals() >= 2)
+    if services.instance("web") != old:
+        harness.fail("the stuck Instance is not the one that is running")
     if "nginx" not in (record / "spec.json").read_text():
-        lib.fail("the old Instance is recorded as the new one")
+        harness.fail("the old Instance is recorded as the new one")
     print("PASS: the old Instance is not taken for the new one")
 
     stuck.unlink()
-    lib.retry(60, "web replaced", lambda: lib.instance("web") not in (None, old))
-    lib.runc("exec", "web", "sh", "-c", "command -v httpd")
+    harness.retry(60, "web replaced", lambda: services.instance("web") not in (None, old))
+    cluster.runc("exec", "web", "sh", "-c", "command -v httpd")
     print("PASS: it is replaced once it can be stopped")
 
     stuck.touch()
     before = refusals()
-    lib.roddare("service", "rm", "web")
-    lib.retry(30, "the Keeper tried twice to remove web", lambda: refusals() >= before + 2)
+    cluster.roddare("service", "rm", "web")
+    harness.retry(30, "the Keeper tried twice to remove web", lambda: refusals() >= before + 2)
     if not record.exists():
-        lib.fail("the Keeper forgot an Instance that is still running")
+        harness.fail("the Keeper forgot an Instance that is still running")
     stuck.unlink()
-    lib.retry(30, "web removed", lambda: not lib.instance_exists("web"))
+    harness.retry(30, "web removed", lambda: not services.instance_exists("web"))
     print("PASS: a removed Service's Instance is not forgotten while it runs")
 
 

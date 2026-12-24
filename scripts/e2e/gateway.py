@@ -13,9 +13,12 @@ import threading
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-import lib
+import cluster
+import harness
+import localhost
+import services
 
-REPO = lib.E2E_DIR.parent.parent
+REPO = harness.REPO
 BIN = Path(os.environ.get("RODDARE_GATEWAY_BIN") or REPO / "target" / "release" / "roddare-gateway")
 # A certificate for localhost and its key.
 FIXTURES = REPO / "crates" / "roddare-gateway" / "tests" / "fixtures"
@@ -23,8 +26,8 @@ CERT, KEY = FIXTURES / "localhost.crt", FIXTURES / "localhost.key"
 HTTP_PORT = 18080
 HTTPS_PORT = 18443
 ECHO_PORT = 18090
-CONFIG = lib.WORK / "gateway.yaml"
-LOG = lib.WORK / "gateway.log"
+CONFIG = harness.WORK / "gateway.yaml"
+LOG = harness.WORK / "gateway.log"
 
 
 class Echo(http.server.BaseHTTPRequestHandler):
@@ -45,19 +48,19 @@ def start_echo() -> None:
     """Start Echo as the backend `echo`."""
     server = http.server.ThreadingHTTPServer(("127.0.0.1", ECHO_PORT), Echo)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    lib.add_hosts({"echo.roddare": "127.0.0.1"})
+    localhost.add_hosts({"echo.roddare": "127.0.0.1"})
 
 
 def boot_with_backends() -> None:
     """Boot a cluster with the Services web1 (nginx) and web2 (httpd) as backends."""
-    lib.boot_two_machines()
-    lib.run_service("web1")
-    lib.run_service("web2", image="httpd:alpine")
+    cluster.boot_two_machines()
+    services.run("web1")
+    services.run("web2", image="httpd:alpine")
     names = ("web1", "web2")
-    lib.wait_running(*names, timeout_secs=90)
+    services.wait_running(*names, timeout_secs=90)
     for name in names:
-        lib.retry(30, f"{name} has a network address", lambda: lib.instance_ipv4(name))
-    lib.add_hosts({f"{name}.roddare": lib.instance_ipv4(name) for name in names})
+        harness.retry(30, f"{name} has a network address", lambda: services.instance_ipv4(name))
+    localhost.add_hosts({f"{name}.roddare": services.instance_ipv4(name) for name in names})
 
 
 def manual_tls(cert: Path = CERT, key: Path = KEY) -> dict:
@@ -75,9 +78,9 @@ def write_config(**routes: List[dict]) -> None:
 
 def start() -> subprocess.Popen:
     if not BIN.exists():
-        lib.fail(f"gateway binary missing at {BIN}; run cargo build --release -p roddare-gateway")
+        harness.fail(f"gateway binary missing at {BIN}; run cargo build --release -p roddare-gateway")
     ports = ["--http-port", str(HTTP_PORT), "--https-port", str(HTTPS_PORT)]
-    return lib.start_process([str(BIN), "--config", str(CONFIG), *ports], LOG.name)
+    return harness.start_process([str(BIN), "--config", str(CONFIG), *ports], LOG.name)
 
 
 def rejections() -> int:
@@ -122,5 +125,5 @@ def wait_status(host: str, want: int, timeout_secs: float = 30, **how) -> bytes:
             raise RuntimeError(f"status {status}")
         return True
 
-    lib.retry(timeout_secs, f"{host} returns {want}", answers)
+    harness.retry(timeout_secs, f"{host} returns {want}", answers)
     return last

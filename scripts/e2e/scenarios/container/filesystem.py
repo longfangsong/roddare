@@ -7,15 +7,17 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-import lib
+import cluster
+import harness
+import services
 
 
 def main() -> None:
     print("=== a container has a writable rootfs, /tmp, /dev and /sys, and loopback ===")
-    lib.boot_two_machines()
+    cluster.boot_two_machines()
     # The command prints the last line only when every check passes. Writing to /etc,
     # not just /tmp, proves that the overlay layer is really there.
-    lib.run_service(
+    services.run(
         "fscheck",
         image="alpine",
         sh='set -e; echo hi > /tmp/probe; echo hi > /etc/probe; cat /dev/null; '
@@ -29,15 +31,15 @@ def main() -> None:
         'test "$(stat -c %a /var/tmp)" = 1777; '
         "echo all good; sleep 3600",
     )
-    lib.wait_output("fscheck", "all good", 90)
+    services.wait_output("fscheck", "all good", 90)
     print(
         "PASS: container wrote to its rootfs and /tmp, opened /dev/null, "
         "read /sys and /etc/hosts, and reached 127.0.0.1 over loopback"
     )
-    for private in (lib.state_dir("m1") / "images", lib.state_dir("m2") / "images", lib.BUNDLES):
-        for path in private.iterdir() if private == lib.BUNDLES else [private]:
+    for private in (cluster.state_dir("m1") / "images", cluster.state_dir("m2") / "images", cluster.BUNDLES):
+        for path in private.iterdir() if private == cluster.BUNDLES else [private]:
             if path.stat().st_mode & 0o077:
-                lib.fail(f"other users of the Machine can enter {path}")
+                harness.fail(f"other users of the Machine can enter {path}")
     print("PASS: files keep their owner and mode, out of reach of the Machine's other users")
 
 

@@ -12,7 +12,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-import lib
+import cluster
+import harness
+import services
 
 UDP_PORT = 15353
 CLIENT_NS = "roddare-e2e-client"
@@ -68,7 +70,7 @@ print(json.dumps({"data": data.decode(), "host": addr[0], "port": addr[1]}))
 def _ip(*args: str, check: bool = True) -> None:
     result = subprocess.run(["ip", *args], capture_output=True, text=True)
     if check and result.returncode != 0:
-        lib.fail(f"ip {' '.join(args)} failed: {result.stderr.strip()}")
+        harness.fail(f"ip {' '.join(args)} failed: {result.stderr.strip()}")
 
 
 def cleanup_client_netns() -> None:
@@ -144,36 +146,36 @@ def wait_for_echo(family: int, dest: str, payload: str, description: str):
             reply = None
         return reply is not None and reply.get("data") == payload
 
-    lib.retry(30, description, check)
+    harness.retry(30, description, check)
     return reply
 
 
 def check_reply(reply, dest: str, payload: str, family: str) -> None:
     if reply["data"] != payload:
-        lib.fail(f"{family} UDP echo returned {reply['data']!r}")
+        harness.fail(f"{family} UDP echo returned {reply['data']!r}")
     if ipaddress.ip_address(reply["host"]) != ipaddress.ip_address(dest):
-        lib.fail(
+        harness.fail(
             f"{family} UDP reply came from {reply['host']}, not the Machine's address {dest}"
         )
     if reply["port"] != UDP_PORT:
-        lib.fail(f"{family} UDP reply came from port {reply['port']}, not {UDP_PORT}")
+        harness.fail(f"{family} UDP reply came from port {reply['port']}, not {UDP_PORT}")
 
 
 def main() -> None:
     print("=== a UDP Machine port answers from outside the Machine ===")
-    lib.start_init()
-    lib.retry(
+    cluster.start_init()
+    harness.retry(
         15,
         "m1 visible in machine ls",
-        lambda: "m1" in lib.roddare("machine", "ls").stdout,
+        lambda: "m1" in cluster.roddare("machine", "ls").stdout,
     )
-    lib.run_service(
+    services.run(
         "udpecho", "--port", f"{UDP_PORT}/udp",
         image="python:3-alpine",
         command=["python3", "-u", "-c", SERVER_CODE, str(UDP_PORT)],
     )
-    lib.wait_running("udpecho", timeout_secs=120)
-    machine = lib.machine("m1")
+    services.wait_running("udpecho", timeout_secs=120)
+    machine = cluster.machine("m1")
     lan_ipv4, lan_ipv6 = machine["lan_ipv4"], machine.get("lan_ipv6")
 
     setup_client_netns(bool(lan_ipv6))

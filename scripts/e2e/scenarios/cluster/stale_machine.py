@@ -7,51 +7,53 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+import cluster
+import harness
 import lan
-import lib
+import services
 
 
 def main() -> None:
     print("=== a Machine goes silent, then the Coordinator restarts ===")
     lan.boot(images=["nginx:alpine"])
-    lib.run_service("caller", on="m1")
+    services.run("caller", on="m1")
     # DNS names have no case; Service names do.
-    lib.run_service("Far", on="m2")
-    lib.wait_running("caller", "Far")
-    address = lib.instance_ipv4("Far")
-    lib.retry(20, "Far resolves", lambda: lib.resolve_in("caller", "Far") == address)
-    lib.retry(20, "caller reaches Far", lambda: lib.reaches("caller", "http://Far/"))
+    services.run("Far", on="m2")
+    services.wait_running("caller", "Far")
+    address = services.instance_ipv4("Far")
+    harness.retry(20, "Far resolves", lambda: services.resolve_in("caller", "Far") == address)
+    harness.retry(20, "caller reaches Far", lambda: services.reaches("caller", "http://Far/"))
     print("PASS: a Service with a capital in its name resolves")
 
-    far = lib.running_instance("Far")
+    far = services.running_instance("Far")
     lan.unplug("m2")
-    lib.wait_service_state("Far", "unknown", 30)
+    services.wait_state("Far", "unknown", 30)
     print("PASS: a Service on a silent Machine is not called running")
 
     # m1 has more Services than m2 by the second one, and still gets both.
     for name in ("new-1", "new-2"):
-        lib.run_service(name)
-        lib.wait_running(name)
-        if lib.service(name)["machine"] != "m1":
-            lib.fail(f"{name} was not placed on m1: {lib.service_line(name)}")
-    lib.run_service("pinned", on="m2")
-    lib.wait_service_state("pinned", "no heartbeat from m2", 5)
+        services.run(name)
+        services.wait_running(name)
+        if services.view(name)["machine"] != "m1":
+            harness.fail(f"{name} was not placed on m1: {services.line(name)}")
+    services.run("pinned", on="m2")
+    services.wait_state("pinned", "no heartbeat from m2", 5)
     print("PASS: new Services go to the Machine that is there")
 
-    lib.stop_init()
-    lib.start_init()
-    lib.wait_running("caller", timeout_secs=30)
-    lib.retry(20, "DNS answers again", lambda: lib.resolve_in("caller", "coordinator"))
-    if lib.resolve_in("caller", "Far") != address:
-        lib.fail("Far no longer resolves after the Coordinator restarted")
+    cluster.stop_init()
+    cluster.start_init()
+    services.wait_running("caller", timeout_secs=30)
+    harness.retry(20, "DNS answers again", lambda: services.resolve_in("caller", "coordinator"))
+    if services.resolve_in("caller", "Far") != address:
+        harness.fail("Far no longer resolves after the Coordinator restarted")
     print("PASS: the restarted Coordinator did not make a running Service's name vanish")
 
     lan.plug_back("m2")
-    lib.wait_running("pinned")
-    lib.wait_running("Far", timeout_secs=10)
-    if lib.instance("Far") != far:
-        lib.fail("Far was replaced though it never stopped")
-    lib.retry(20, "caller reaches Far again", lambda: lib.reaches("caller", "http://Far/"))
+    services.wait_running("pinned")
+    services.wait_running("Far", timeout_secs=10)
+    if services.instance("Far") != far:
+        harness.fail("Far was replaced though it never stopped")
+    harness.retry(20, "caller reaches Far again", lambda: services.reaches("caller", "http://Far/"))
     print("PASS: the Machine came back and took what waited for it")
 
 

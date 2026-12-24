@@ -12,7 +12,8 @@ images it finds in RODDARE_E2E_IMAGES, or those `images` names, pulled beforehan
 import subprocess
 from typing import Dict, Sequence
 
-import lib
+import cluster
+import harness
 
 SWITCH = "roddare-e2e-lan"
 # A documentation range: neither the cluster's nor likely this host's.
@@ -35,7 +36,7 @@ _holders: Dict[str, subprocess.Popen] = {}
 
 
 def _ip(*args: str) -> None:
-    lib.run_on("", "ip", *args)
+    cluster.run_on("", "ip", *args)
 
 
 def _on_switch(*args: str) -> None:
@@ -43,7 +44,7 @@ def _on_switch(*args: str) -> None:
 
 
 def _remove() -> None:
-    # After the cleanup of lib, which still has to get into the Machines. A
+    # After the cleanup of cluster.py, which still has to get into the Machines. A
     # namespace goes with the last process in it, and its interfaces with it.
     for name in list(_holders):
         _remove_machine(name)
@@ -59,8 +60,8 @@ def _remove_machine(name: str) -> None:
 def _remove_lan() -> None:
     # The kernel takes its time to remove a namespace, and the names of the cables
     # would be taken until then.
-    lib.run_on("", "ip", "link", "del", "rde2e-host", check=False)
-    lib.run_on("", "ip", "netns", "del", SWITCH, check=False)
+    cluster.run_on("", "ip", "link", "del", "rde2e-host", check=False)
+    cluster.run_on("", "ip", "netns", "del", SWITCH, check=False)
 
 
 def _plug_in(name: str) -> str:
@@ -82,10 +83,10 @@ def _add_machine(name: str) -> None:
     )
     _holders[name] = holder
     if holder.stdout.readline() != "ready\n":
-        lib.fail(f"could not set up Machine {name}")
-    lib.ENTER[name] = ["nsenter", "--target", str(holder.pid), "--net", "--mount"]
+        harness.fail(f"could not set up Machine {name}")
+    cluster.ENTER[name] = ["nsenter", "--target", str(holder.pid), "--net", "--mount"]
     _ip("link", "set", _plug_in(name), "netns", str(holder.pid), "name", "eth0")
-    lib.run_on(name, "sh", "-ec", "echo 0 > /proc/sys/net/ipv6/conf/all/disable_ipv6")
+    cluster.run_on(name, "sh", "-ec", "echo 0 > /proc/sys/net/ipv6/conf/all/disable_ipv6")
     for args in (
         ["link", "set", "lo", "up"],
         ["link", "set", "eth0", "up"],
@@ -93,7 +94,7 @@ def _add_machine(name: str) -> None:
         ["addr", "add", f"{IPV6[name]}/64", "dev", "eth0", "nodad"],
         ["route", "add", "default", "via", HOST],
     ):
-        lib.run_on(name, "ip", *args)
+        cluster.run_on(name, "ip", *args)
 
 
 def boot(images: Sequence[str]) -> Dict[str, subprocess.Popen]:
@@ -101,7 +102,7 @@ def boot(images: Sequence[str]) -> Dict[str, subprocess.Popen]:
     their processes."""
     # A scenario that was killed may have left it.
     _remove_lan()
-    lib.AFTER_CLEANUP.append(_remove)
+    cluster.AFTER_CLEANUP.append(_remove)
     _ip("netns", "add", SWITCH)
     _on_switch("link", "add", "switch", "type", "bridge")
     _on_switch("link", "set", "switch", "up")
@@ -110,17 +111,17 @@ def boot(images: Sequence[str]) -> Dict[str, subprocess.Popen]:
     _ip("link", "set", end, "up")
     for name in IPV4:
         _add_machine(name)
-        store = lib.prepare_state_dir(name) / "images"
-        if not lib.IMAGE_SEED:
+        store = cluster.prepare_state_dir(name) / "images"
+        if not cluster.IMAGE_SEED:
             for image in images:
-                lib.run_on("", str(lib.BIN), "image", "pull", image, "--store", str(store))
+                cluster.run_on("", str(cluster.BIN), "image", "pull", image, "--store", str(store))
 
-    lib.LISTEN = f"{IPV4['m1']}:{lib.PORT}"
-    lib.COORD = f"http://{lib.LISTEN}"
-    m1 = lib.start_init()
-    m2 = lib.join_machine("m2")
+    cluster.LISTEN = f"{IPV4['m1']}:{cluster.PORT}"
+    cluster.COORD = f"http://{cluster.LISTEN}"
+    m1 = cluster.start_init()
+    m2 = cluster.join_machine("m2")
     for name in IPV4:
-        lib.retry(15, f"{name} has its LAN address", lambda: lib.lan_ipv4(name) == IPV4[name])
+        harness.retry(15, f"{name} has its LAN address", lambda: cluster.lan_ipv4(name) == IPV4[name])
     return {"m1": m1, "m2": m2}
 
 
@@ -135,13 +136,13 @@ def plug_back(name: str) -> None:
 
 def move(name: str, ipv4: str) -> None:
     """Give a Machine another address on the LAN. Its Keeper only looks when it starts."""
-    lib.run_on(name, "ip", "addr", "del", f"{IPV4[name]}/24", "dev", "eth0")
+    cluster.run_on(name, "ip", "addr", "del", f"{IPV4[name]}/24", "dev", "eth0")
     IPV4[name] = ipv4
-    lib.run_on(name, "ip", "addr", "add", f"{ipv4}/24", "dev", "eth0")
-    lib.run_on(name, "ip", "route", "replace", "default", "via", HOST)
+    cluster.run_on(name, "ip", "addr", "add", f"{ipv4}/24", "dev", "eth0")
+    cluster.run_on(name, "ip", "route", "replace", "default", "via", HOST)
     # The others would find it at the old one until their neighbour entry expires.
     for other in IPV4:
-        lib.run_on(other, "ip", "neigh", "flush", "dev", "eth0")
+        cluster.run_on(other, "ip", "neigh", "flush", "dev", "eth0")
 
 
 def reboot(name: str, keeper: subprocess.Popen) -> None:
@@ -149,8 +150,8 @@ def reboot(name: str, keeper: subprocess.Popen) -> None:
     /run. Its disk stays. Nothing starts the Keeper again."""
     keeper.kill()
     keeper.wait()
-    for service in lib.runc("list", "--quiet", machine=name).stdout.split():
-        lib.runc("delete", "--force", service, machine=name)
+    for service in cluster.runc("list", "--quiet", machine=name).stdout.split():
+        cluster.runc("delete", "--force", service, machine=name)
     _on_switch("link", "del", name)
     _remove_machine(name)
     _add_machine(name)

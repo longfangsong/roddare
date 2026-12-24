@@ -7,12 +7,13 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-import lib
+import cluster
+import harness
 
 
 def main() -> None:
     print("=== init m1 and join m2 ===")
-    lib.boot_two_machines()
+    cluster.boot_two_machines()
     print("PASS: both Machines joined")
 
     # No Service is declared, yet the Coordinator answers on its bridge gateway,
@@ -21,7 +22,7 @@ def main() -> None:
         with urllib.request.urlopen("http://10.1.0.1:7777/api/v1/machines", timeout=2) as reply:
             return reply.status == 200
 
-    lib.retry(20, "the Coordinator answers on 10.1.0.1:7777", reachable)
+    harness.retry(20, "the Coordinator answers on 10.1.0.1:7777", reachable)
     print("PASS: a cluster without Services serves its internal API")
 
 

@@ -9,7 +9,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 import gateway
-import lib
+import harness
+import localhost
 
 RAW_PORT = 15432
 SNI_PORT = 18444
@@ -61,10 +62,10 @@ def main() -> None:
     gateway.write_config(tcp=routes)
     process = gateway.start()
 
-    lib.retry(30, "the raw TCP route answers", lambda: b"HTTP/1.1 200" in get_raw("127.0.0.1"))
+    harness.retry(30, "the raw TCP route answers", lambda: b"HTTP/1.1 200" in get_raw("127.0.0.1"))
     print("PASS: raw TCP traffic is forwarded by listening port")
-    if lib.ipv6_available():
-        lib.retry(30, "it answers over IPv6", lambda: b"HTTP/1.1 200" in get_raw("::1"))
+    if localhost.ipv6_available():
+        harness.retry(30, "it answers over IPv6", lambda: b"HTTP/1.1 200" in get_raw("::1"))
         print("PASS: IPv6 clients reach raw TCP routes")
     else:
         print("SKIP: IPv6 loopback is not available on this host")
@@ -72,21 +73,21 @@ def main() -> None:
     for name, server in (("sni.test", b"Server: nginx"), ("sni2.test", b"Server: Apache")):
         answer = get_by_sni(name)
         if b"HTTP/1.1 200" not in answer or server not in answer:
-            lib.fail(f"{name} did not lead to {server}: {answer}")
+            harness.fail(f"{name} did not lead to {server}: {answer}")
     print("PASS: two TLS Services share one port, told apart by SNI")
 
     connected = socket.create_connection(("127.0.0.1", RAW_PORT), timeout=5)
     get(connected)
     gateway.write_config(tcp=[])
-    lib.retry(10, "the TCP route is gone", lambda: not accepts(RAW_PORT))
+    harness.retry(10, "the TCP route is gone", lambda: not accepts(RAW_PORT))
     gateway.write_config(tcp=routes)
-    lib.retry(10, "the TCP route is back", lambda: accepts(RAW_PORT))
+    harness.retry(10, "the TCP route is back", lambda: accepts(RAW_PORT))
     print("PASS: a removed route can be added again while an old connection is open")
 
     process.kill()
     process.wait()
     gateway.start()
-    lib.retry(5, "the gateway is back", lambda: accepts(RAW_PORT))
+    harness.retry(5, "the gateway is back", lambda: accepts(RAW_PORT))
     connected.close()
     print("PASS: the gateway restarts while clients of the old one are connected")
 

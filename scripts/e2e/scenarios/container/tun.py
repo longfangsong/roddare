@@ -7,7 +7,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-import lib
+import cluster
+import harness
+import services
 
 CREATE_TUN = """
 import fcntl, socket, struct, time
@@ -23,20 +25,20 @@ if "tun0" in [name for _, name in socket.if_nameindex()]:
 
 def main() -> None:
     print("=== a Service can open /dev/net/tun and create a tun device ===")
-    lib.boot_two_machines()
+    cluster.boot_two_machines()
     create_tun = {"image": "python:3-alpine", "command": ["python3", "-c", CREATE_TUN]}
-    lib.run_service("tuncheck", "--cap-add", "NET_ADMIN", **create_tun)
-    lib.wait_output("tuncheck", "tun0 is there", 90)
+    services.run("tuncheck", "--cap-add", "NET_ADMIN", **create_tun)
+    services.wait_output("tuncheck", "tun0 is there", 90)
     print("PASS: /dev/net/tun opened and tun0 created")
 
     # The capability is what allows it.
-    lib.run_service("without", **create_tun)
-    lib.retry(
+    services.run("without", **create_tun)
+    harness.retry(
         60,
         "creating a tun device without NET_ADMIN is refused",
         lambda: "PermissionError"
         in "".join(
-            lib.roddare("service", "logs", "without", *previous).stdout
+            cluster.roddare("service", "logs", "without", *previous).stdout
             for previous in ([], ["--previous"])
         ),
     )

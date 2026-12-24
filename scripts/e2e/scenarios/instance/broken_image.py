@@ -7,21 +7,24 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-import lib
+import cluster
+import harness
+import localhost
+import services
 
 
 def main() -> None:
     print("=== a broken image stays that Service's own problem ===")
-    lib.boot_two_machines()
+    cluster.boot_two_machines()
     # Refused at once, without asking any registry on the internet.
-    lib.run_service("broken", image="127.0.0.1:1/none:1", on="m1")
-    lib.wait_service_state("broken", "could not start", 60)
+    services.run("broken", image="127.0.0.1:1/none:1", on="m1")
+    services.wait_state("broken", "could not start", 60)
     print("PASS: the reason is visible to the operator")
 
-    lib.run_service("web", "--port", "80", on="m1")
-    lib.wait_running("web")
-    url = f"http://{lib.lan_ipv4('m1')}/"
-    lib.retry(20, "web answers on its Machine port", lambda: b"nginx" in lib.fetch(url))
+    services.run("web", "--port", "80", on="m1")
+    services.wait_running("web")
+    url = f"http://{cluster.lan_ipv4('m1')}/"
+    harness.retry(20, "web answers on its Machine port", lambda: b"nginx" in localhost.fetch(url))
     print("PASS: another Service on that Machine started and opened its Machine port")
 
 

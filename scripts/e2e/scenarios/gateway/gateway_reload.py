@@ -12,7 +12,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 import gateway
-import lib
+import harness
 
 
 def make_certificate(cert: Path, key: Path, name: str) -> None:
@@ -32,12 +32,12 @@ def served_certificate(host: str) -> str:
 def write_rejected_config(*routes: dict) -> None:
     before = gateway.rejections()
     gateway.write_config(http=list(routes))
-    lib.retry(10, "the gateway says why it rejects the config", lambda: gateway.rejections() > before)
+    harness.retry(10, "the gateway says why it rejects the config", lambda: gateway.rejections() > before)
 
 
 def main() -> None:
     print("=== the gateway reloads its config and certificates ===")
-    cert, key = lib.WORK / "secure.crt", lib.WORK / "secure.key"
+    cert, key = harness.WORK / "secure.crt", harness.WORK / "secure.key"
     shutil.copy(gateway.CERT, cert)
     shutil.copy(gateway.KEY, key)
 
@@ -52,9 +52,9 @@ def main() -> None:
 
     # With the config left alone, or that would be what makes it look.
     if served_certificate("secure.test") != gateway.CERT.read_text():
-        lib.fail("secure.test is not served with its certificate")
+        harness.fail("secure.test is not served with its certificate")
     make_certificate(cert, key, "secure.test")
-    lib.retry(
+    harness.retry(
         10,
         "the replaced certificate is served",
         lambda: served_certificate("secure.test") == cert.read_text(),
@@ -72,14 +72,14 @@ def main() -> None:
         gateway.wait_status(host, 200, timeout_secs=0)
     print("PASS: an invalid config keeps the previous routes and reports a reason")
 
-    late_cert, late_key = lib.WORK / "late.crt", lib.WORK / "late.key"
+    late_cert, late_key = harness.WORK / "late.crt", harness.WORK / "late.key"
     write_rejected_config(*routes, route("late.test", gateway.manual_tls(late_cert, late_key)))
     gateway.wait_status("late.test", 404, timeout_secs=0)
     make_certificate(late_cert, late_key, "late.test")
     gateway.wait_status("late.test", 200, https=True)
     print("PASS: a config that lacked a certificate applies once it is there")
     if process.poll() is not None:
-        lib.fail("the gateway did not keep running")
+        harness.fail("the gateway did not keep running")
 
 
 if __name__ == "__main__":

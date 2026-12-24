@@ -8,7 +8,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 import gateway
-import lib
+import harness
+import localhost
 
 
 def main() -> None:
@@ -26,10 +27,10 @@ def main() -> None:
     gateway.start()
 
     if gateway.wait_status("a.test", 200) == gateway.wait_status("b.test", 200):
-        lib.fail("a.test and b.test returned the same body; routing did not hit two Services")
+        harness.fail("a.test and b.test returned the same body; routing did not hit two Services")
     print("PASS: two domains on one gateway reach two different Services")
 
-    if lib.ipv6_available():
+    if localhost.ipv6_available():
         gateway.wait_status("a.test", 200, address="::1")
         print("PASS: IPv6 clients reach HTTP routes")
     else:
@@ -46,16 +47,16 @@ def main() -> None:
     told = {name.lower(): value for name, value in lines}
     want = {"x-forwarded-for": "127.0.0.1", "x-forwarded-proto": "http", "x-forwarded-host": "echo.test"}
     if {name: told.get(name) for name in want} != want or "x-hop" in told:
-        lib.fail(f"the backend was sent {told}")
+        harness.fail(f"the backend was sent {told}")
     print("PASS: a backend is told where a request comes from, whatever the client says")
 
     _, headers, body = gateway.request("a.test")
     _, head, _ = gateway.request("a.test", method="HEAD")
     if head.get("content-length") != str(len(body)):
-        lib.fail(f"HEAD has not the length of GET, {len(body)}: {head}")
+        harness.fail(f"HEAD has not the length of GET, {len(body)}: {head}")
     status, _, _ = gateway.request("a.test", headers={"If-None-Match": headers["etag"]})
     if status != 304:
-        lib.fail(f"a conditional request returned {status}")
+        harness.fail(f"a conditional request returned {status}")
     print("PASS: HEAD returns the length of the body, and a conditional request 304")
 
 

@@ -8,7 +8,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-import lib
+import cluster
+import harness
+import services
 
 # Nothing listens there, so the Keeper uses what its image store has.
 IMAGE = "localhost:1/moved:latest"
@@ -29,33 +31,33 @@ def publish(store: Path, name: str) -> None:
 
 def main() -> None:
     print("=== a restart keeps the writable layer only on the same image ===")
-    lib.boot_two_machines()
-    lib.roddare("volume", "create", "data", "--on", "m1")
-    lib.run_service("base", on="m1")
-    lib.wait_running("base")
-    store = lib.state_dir("m1") / "images"
-    file = lib.volume_dir("m1", "data") / "starts"
+    cluster.boot_two_machines()
+    cluster.roddare("volume", "create", "data", "--on", "m1")
+    services.run("base", on="m1")
+    services.wait_running("base")
+    store = cluster.state_dir("m1") / "images"
+    file = cluster.volume_dir("m1", "data") / "starts"
 
     def check_start(want: str) -> None:
         count = check_start.count = getattr(check_start, "count", 0) + 1
         starts = lambda: file.read_text().splitlines() if file.exists() else []
-        lib.retry(40, f"start {count} of web", lambda: len(starts()) >= count)
+        harness.retry(40, f"start {count} of web", lambda: len(starts()) >= count)
         if starts()[count - 1] != want:
-            lib.fail(f"start {count} was {starts()[count - 1]!r}, not {want!r}")
+            harness.fail(f"start {count} was {starts()[count - 1]!r}, not {want!r}")
 
     publish(store, "one")
-    lib.run_service("web", "--volume", "data:/data", image=IMAGE, on="m1", sh=SCRIPT)
+    services.run("web", "--volume", "data:/data", image=IMAGE, on="m1", sh=SCRIPT)
     check_start("one after nothing")
-    lib.running_instance("web")
-    lib.runc("kill", "web", "KILL")
+    services.running_instance("web")
+    cluster.runc("kill", "web", "KILL")
     check_start("one after one")
     print("PASS: the same image keeps the writable layer")
 
     publish(store, "two")
-    lib.runc("kill", "web", "KILL")
+    cluster.runc("kill", "web", "KILL")
     check_start("two after nothing")
     print("PASS: another image starts without the old one's layer")
-    lib.runc("kill", "web", "KILL")
+    cluster.runc("kill", "web", "KILL")
     check_start("two after two")
     print("PASS: and keeps its own from then on")
 
