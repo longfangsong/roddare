@@ -7,8 +7,14 @@ use crate::domain::{DeclaredFile, InstancePhase, ServiceSpec};
 use crate::infra::image::{self, Image};
 use crate::infra::{container, network};
 use anyhow::{Context, Result};
+use futures_util::future::join_all;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::time::Duration;
+
+/// How long an Instance may take to end once it is asked to: to finish its
+/// requests, or to write down what it has in memory.
+const STOP_GRACE: Duration = Duration::from_secs(10);
 
 impl Keeper {
     /// Every Service with a record in this Machine's state dir, mapped to the
@@ -148,6 +154,7 @@ impl Keeper {
             overlay_dir: &instance_dir.join("overlay"),
             mounts: &mounts,
             cap_add: &spec.cap_add,
+            stop_signal: image.config.stop_signal.as_deref(),
         };
         container::create_and_start_logged(&container_spec, &log_path, &exit_code_path)?;
 
@@ -163,7 +170,28 @@ impl Keeper {
         Ok(())
     }
 
-    /// Remove one Instance: its container, its bundle, and its network
+    /// Give Instances the chance to end by themselves, all at the same time. One
+    /// that does not is killed when it is removed.
+    pub(super) async fn stop_instances(&self, svc_names: impl IntoIterator<Item = &str>) {
+        let stops = svc_names.into_iter().map(|svc_name| async move {
+            match container::stop(svc_name, STOP_GRACE).await {
+                Ok(true) => {}
+                Ok(false) => eprintln!(
+                    "roddare: Instance of '{svc_name}' on {} did not stop within {}s; killing it",
+                    self.machine,
+                    STOP_GRACE.as_secs()
+                ),
+                Err(e) => eprintln!(
+                    "roddare: could not ask Instance of '{svc_name}' on {} to stop: {e:#}",
+                    self.machine
+                ),
+            }
+        });
+        join_all(stops).await;
+    }
+
+    /// Remove one Instance: its container, which is killed if it still runs
+    /// ([`Keeper::stop_instances`] comes first), its bundle, and its network
     /// namespace + allocation. The image store is untouched (shared), and so
     /// are the Volumes it mounted: their data outlives the Instance (story 40).
     pub(super) fn remove_instance(&self, svc_name: &str) -> Result<()> {

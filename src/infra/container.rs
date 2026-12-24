@@ -34,6 +34,12 @@ use std::time::{Duration, Instant};
 /// Where runc keeps its per-container state. Survives Keeper restarts.
 const RUNC_ROOT: &str = "/run/roddare/runc";
 
+/// Where the OCI image specification puts an image's `StopSignal` in the runtime
+/// config. The bundle outlives the Keeper, so [`stop`] finds it there.
+const STOP_SIGNAL_ANNOTATION: &str = "org.opencontainers.image.stopSignal";
+/// What asks a program to end when its image does not say.
+const DEFAULT_STOP_SIGNAL: &str = "SIGTERM";
+
 /// What [`state`] found out about one container.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContainerState {
@@ -97,6 +103,8 @@ pub struct ContainerSpec<'a> {
     pub mounts: &'a [BindMount],
     /// Extra Linux capabilities to add to the container beyond the defaults.
     pub cap_add: &'a [String],
+    /// The signal that asks the program to end, if the image names one.
+    pub stop_signal: Option<&'a str>,
 }
 
 /// Create and start one Instance detached. Fails if a container with this id
@@ -430,7 +438,47 @@ fn open_pty() -> Result<(std::fs::File, std::fs::File)> {
     bail!("tty exec is only supported on Unix")
 }
 
-/// Stop and delete one container, then remove its bundle. A container that does
+/// Ask a running container to end by itself, and wait until it has or `grace` is
+/// over. Returns whether it is no longer running; if it still is, [`remove`] ends
+/// it by force. One that cannot be asked is not waited for.
+pub async fn stop(service: &str, grace: Duration) -> Result<bool> {
+    if state(service)? != ContainerState::Running {
+        return Ok(true);
+    }
+    let signal = stop_signal(service);
+    if let Err(e) = run_runc_quiet(&["kill", service, &signal]) {
+        // It may have ended just now, or runc does not know the image's signal.
+        if state(service)? != ContainerState::Running {
+            return Ok(true);
+        }
+        if signal == DEFAULT_STOP_SIGNAL {
+            return Err(e);
+        }
+        run_runc_quiet(&["kill", service, DEFAULT_STOP_SIGNAL])?;
+    }
+    let deadline = Instant::now() + grace;
+    while state(service)? == ContainerState::Running {
+        if Instant::now() >= deadline {
+            return Ok(false);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    Ok(true)
+}
+
+/// The signal the container's image wants to be stopped with.
+fn stop_signal(service: &str) -> String {
+    std::fs::read(bundle_dir(service).join("config.json"))
+        .ok()
+        .and_then(|config| serde_json::from_slice::<serde_json::Value>(&config).ok())
+        .and_then(|config| {
+            let signal = config["annotations"][STOP_SIGNAL_ANNOTATION].as_str()?;
+            Some(signal.to_string())
+        })
+        .unwrap_or_else(|| DEFAULT_STOP_SIGNAL.to_string())
+}
+
+/// Delete one container, killing it if it still runs, then remove its bundle. A container that does
 /// not exist is fine; one that is still there afterwards is an error, and its
 /// bundle is left alone. The unmount must happen before the bundle is deleted, or
 /// `remove_dir_all` would delete the container's files through the mount point.
@@ -670,7 +718,7 @@ fn generate_spec(spec: &ContainerSpec<'_>, resolv_conf: &Path, hosts: &Path) -> 
         }));
     }
 
-    serde_json::json!({
+    let mut config = serde_json::json!({
         "ociVersion": "1.0.2",
         "process": {
             "terminal": false,
@@ -713,7 +761,11 @@ fn generate_spec(spec: &ContainerSpec<'_>, resolv_conf: &Path, hosts: &Path) -> 
             "readonlyPaths": ["/proc/asound", "/proc/bus", "/proc/fs",
                              "/proc/irq", "/proc/sys", "/proc/sysrq-trigger"]
         }
-    })
+    });
+    if let Some(signal) = spec.stop_signal {
+        config["annotations"] = serde_json::json!({STOP_SIGNAL_ANNOTATION: signal});
+    }
+    config
 }
 
 #[allow(dead_code)]
@@ -765,6 +817,7 @@ mod tests {
             overlay_dir: Path::new("/var/lib/roddare/instances/web/overlay"),
             mounts: &[],
             cap_add: &[],
+            stop_signal: None,
         }
     }
 

@@ -14,14 +14,14 @@ import lib
 
 def main() -> None:
     print("=== an Instance that cannot be stopped is not lost track of ===")
-    # A runc whose `delete` fails while the flag file exists, as the real one does
-    # when a process does not die. Only the Keepers get it.
+    # A runc that can neither signal nor delete while the flag file exists, as if the
+    # process does not die. Only the Keepers get it.
     stuck = lib.WORK / "stuck"
     wrapper = lib.WORK / "bin" / "runc"
     wrapper.parent.mkdir()
     wrapper.write_text(
         "#!/bin/sh\n"
-        f'case " $* " in *" delete "*) [ ! -e {stuck} ] || '
+        f'case " $* " in *" kill "*|*" delete "*) [ ! -e {stuck} ] || '
         '{ echo "container init still running" >&2; exit 1; };; esac\n'
         f'exec {shutil.which("runc")} "$@"\n'
     )

@@ -142,6 +142,8 @@ Keeper 打开的长连接双向流：请求体和响应体都是按行分隔的 
 
 成功返回 `204`，无响应体；不存在返回 `404`。
 
+返回时 Instance 可能还在运行：它先收到停止信号，10 秒后仍未退出才会被强制结束。
+
 #### `GET /api/v1/services/{name}/logs?previous=true|false&tail=N`
 
 返回该 Service 的 Instance 输出的日志（stdout 和 stderr 合并，`Content-Type: text/plain`）。日志由运行它的 Machine 上的 Keeper 保存，每个 Instance 上限 1 MiB（保留最新的字节）。

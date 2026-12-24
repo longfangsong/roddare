@@ -21,6 +21,8 @@ Each **Keeper** runs a reconciliation loop. The loop compares the **Services** a
 
 Containers are created with no restart policy (`no`). The runtime only starts and stops processes; deciding when to restart is the **Keeper**'s job.
 
+An **Instance** that is replaced or removed is first asked to end, with the stop signal its image names or else `SIGTERM`, and is killed if it still runs after 10 seconds.
+
 ## Consequences
 
 - One restart implementation serves **Container Services**, **Native Services**, health checks and **Task** retries. The kind of **Service** only changes how an **Instance** is started and stopped.
