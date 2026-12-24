@@ -69,6 +69,8 @@ fn machine(name: &str, labels: &[(&str, &str)]) -> MachineRecord {
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect(),
         subnet_index: None,
+        lan_ipv4: None,
+        lan_ipv6: None,
     }
 }
 
@@ -1917,5 +1919,4 @@ fn a_lan_address_is_kept_until_a_usable_one_replaces_it() {
     assert_eq!(observed.lan_ipv4_of("m1"), ipv4("192.168.1.10"));
     observed.record_lan_addresses("m1".into(), ipv4("192.168.1.20"), None);
     assert_eq!(observed.lan_ipv4_of("m1"), ipv4("192.168.1.20"));
-    assert!(!observed.has_lan_address("192.168.1.10".parse().unwrap()));
 }

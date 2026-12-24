@@ -148,7 +148,7 @@ impl CoordinatorAppService {
             .values()
             .filter_map(|m| m.subnet_index)
             .any(|index| network::subnet_contains(index, addr));
-        in_a_subnet || observed.has_lan_address(addr)
+        in_a_subnet || coordinator::is_machine_lan_address(&desired, &observed, addr)
     }
 
     /// Issue the key the Keeper in this process authenticates with. It connects
@@ -286,7 +286,13 @@ impl CoordinatorAppService {
         let deleted = working.confirm_volume_deletions(&name, &deleted_volumes);
         let placed =
             working.place_unassigned_services(&observed.live_machines(now), &self.reserved_port);
-        if deleted || placed {
+        // What `observed` has is what can be a LAN address, not all that was reported.
+        let moved = working.remember_lan_addresses(
+            &name,
+            observed.lan_ipv4_of(&name),
+            observed.lan_ipv6_of(&name),
+        );
+        if deleted || placed || moved {
             self.save(&working).await?;
         }
         *desired = working;
