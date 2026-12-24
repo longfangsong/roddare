@@ -20,6 +20,7 @@
 //! `desired` before `observed`, never the reverse.
 //!
 //! Submodules:
+//! - [`startup`]: the state it starts from and the addresses it listens on.
 //! - [`http`]: the HTTP/JSON API over the application service.
 //! - [`state_file`]: the Desired state on disk.
 //! - [`keeper_streams`]: the streams Keepers hold open, and the commands and log
@@ -30,10 +31,12 @@
 mod exec_session;
 mod http;
 mod keeper_streams;
-pub mod state_file;
+mod startup;
+mod state_file;
 mod views;
 
 pub use http::router;
+pub use startup::{Config, start};
 
 use crate::application::protocol::{CoordinatorMessage, HeartbeatResponse};
 use crate::domain::coordinator::{

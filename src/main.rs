@@ -10,18 +10,15 @@ mod domain;
 mod infra;
 
 use anyhow::{Context, Result, bail};
-use application::coordinator::state_file;
 use clap::{Parser, Subcommand};
 use domain::{
     DeclaredFile, EnvValue, LabelConstraint, MachinePort, Mount, PortBind, PortProtocol, SecretRef,
     ServiceSpec,
 };
-use roddare_sdk::{COORDINATOR_PORT, Client as ApiClient};
+use roddare_sdk::Client as ApiClient;
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
 
 #[derive(Parser)]
 #[command(
@@ -608,158 +605,29 @@ async fn cmd_init(
     tls_cert: Option<PathBuf>,
     tls_key: Option<PathBuf>,
 ) -> Result<()> {
-    let mut desired = state_file::load(&state_path).await?;
-    if desired.access_keys.is_empty() {
-        let key = infra::random::random_token()?;
-        desired.create_access_key("default".to_string(), &key)?;
-        state_file::save(&state_path, &desired).await?;
-        println!("Access key 'default': {key}");
-    }
-
-    let external_addr: SocketAddr = listen
+    let listen: SocketAddr = listen
         .parse()
         .with_context(|| format!("invalid listen address {listen}"))?;
-    let coord = Arc::new(application::coordinator::CoordinatorAppService::new(
-        state_path.clone(),
-        desired,
-        name.clone(),
-        external_addr.port(),
-    ));
-    let app = application::coordinator::router(coord.clone());
-    let tls_cert_for_keeper = tls_cert.clone();
+    let keeper_cert = coordinator_cert.or(tls_cert.clone());
     let tls = match (tls_cert, tls_key) {
         (Some(cert), Some(key)) => Some((cert, key)),
         (None, None) => None,
         _ => bail!("--tls-cert and --tls-key must be given together"),
     };
-    let tls_enabled = tls.is_some();
-
-    let wildcard_same_port =
-        external_addr.ip().is_unspecified() && external_addr.port() == COORDINATOR_PORT;
-
-    let port = external_addr.port();
-    if wildcard_same_port {
-        // The internal listener owns the bridge gateways on port 7777, so the
-        // external wildcard binds both loopbacks now and both LAN addresses
-        // once the Keeper reports them (ADR 0008, ADR 0013).
-        let v4_loopback =
-            SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), port);
-        let listener = tokio::net::TcpListener::bind(v4_loopback)
-            .await
-            .with_context(|| format!("binding {v4_loopback}"))?;
-        spawn_external_listener(app.clone(), listener, tls.clone());
-        let v6_loopback =
-            SocketAddr::new(std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), port);
-        match tokio::net::TcpListener::bind(v6_loopback).await {
-            Ok(listener) => spawn_external_listener(app.clone(), listener, tls.clone()),
-            Err(e) => eprintln!(
-                "roddare: external IPv6 loopback listener unavailable ({v6_loopback}): {e}"
-            ),
-        }
-        let router = app.clone();
-        let coord = coord.clone();
-        let tls_clone = tls.clone();
-        tokio::spawn(async move {
-            let mut bound_v4 = false;
-            let mut bound_v6 = false;
-            loop {
-                if !bound_v4 && let Some(ipv4) = coord.own_lan_ipv4().await {
-                    let addr = SocketAddr::new(std::net::IpAddr::V4(ipv4), port);
-                    if let Ok(listener) = tokio::net::TcpListener::bind(addr).await {
-                        eprintln!("roddare: external LAN listener on http://{addr}");
-                        spawn_external_listener(router.clone(), listener, tls_clone.clone());
-                        bound_v4 = true;
-                    }
-                }
-                if !bound_v6 && let Some(ipv6) = coord.own_lan_ipv6().await {
-                    let addr = SocketAddr::new(std::net::IpAddr::V6(ipv6), port);
-                    if let Ok(listener) = tokio::net::TcpListener::bind(addr).await {
-                        eprintln!("roddare: external LAN listener on http://{addr}");
-                        spawn_external_listener(router.clone(), listener, tls_clone.clone());
-                        bound_v6 = true;
-                    }
-                }
-                if bound_v4 && bound_v6 {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
-        });
-    } else {
-        let listener = tokio::net::TcpListener::bind(external_addr)
-            .await
-            .with_context(|| format!("binding {listen}"))?;
-        spawn_external_listener(app.clone(), listener, tls);
-    }
-
-    // Internal listeners: always on this Machine's bridge gateways, once its
-    // subnet index is known and the bridges exist (ADR 0008, ADR 0013).
-    {
-        let router = app.clone();
-        let coord = coord.clone();
-        tokio::spawn(async move {
-            let mut bound_v4 = false;
-            let mut bound_v6 = false;
-            loop {
-                if let Some(index) = coord.own_subnet_index().await {
-                    if !bound_v4 {
-                        let addr: SocketAddr = format!(
-                            "{}:{COORDINATOR_PORT}",
-                            infra::network::gateway_ipv4_for(index)
-                        )
-                        .parse()
-                        .expect("bridge gateway address");
-                        if let Ok(listener) = tokio::net::TcpListener::bind(addr).await {
-                            eprintln!("roddare: Coordinator internal listener on http://{addr}");
-                            spawn_internal_listener(router.clone(), listener);
-                            bound_v4 = true;
-                        }
-                    }
-                    if !bound_v6 && coord.own_lan_ipv6().await.is_some() {
-                        let addr: SocketAddr = format!(
-                            "[{}]:{COORDINATOR_PORT}",
-                            infra::network::gateway_ipv6_for(index)
-                        )
-                        .parse()
-                        .expect("IPv6 bridge gateway address");
-                        if let Ok(listener) = tokio::net::TcpListener::bind(addr).await {
-                            eprintln!("roddare: Coordinator internal listener on http://{addr}");
-                            spawn_internal_listener(router.clone(), listener);
-                            bound_v6 = true;
-                        }
-                    }
-                }
-                if bound_v4 && bound_v6 {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
-        });
-    }
-
-    eprintln!(
-        "roddare: Coordinator listening on {}, state file {}",
+    // The Keeper of the first Machine talks to the local Coordinator.
+    let local = application::coordinator::start(application::coordinator::Config {
+        machine: name.clone(),
         listen,
-        state_path.display()
-    );
-
-    // The Keeper of the first Machine talks to the local Coordinator. A
-    // wildcard listen address binds loopback for this connection; an explicit
-    // one is reached at that address.
-    let scheme = if tls_enabled { "https" } else { "http" };
-    let keeper_url = if external_addr.ip().is_unspecified() {
-        format!("{scheme}://127.0.0.1:{port}")
-    } else {
-        format!("{scheme}://{}:{port}", url_host(external_addr.ip()))
-    };
-
-    let keeper_cert = coordinator_cert.or(tls_cert_for_keeper);
+        state_path,
+        tls,
+    })
+    .await?;
     let keeper = application::keeper::run(application::keeper::Config {
         machine: name,
-        coordinator: keeper_url,
+        coordinator: local.url,
         labels,
         state_dir: default_state_dir(),
-        access_key: Some(coord.issue_local_keeper_key()?),
+        access_key: Some(local.access_key),
         coordinator_cert: keeper_cert,
     });
     // SIGTERM/SIGINT shut the process down cleanly. Instances keep running
@@ -767,60 +635,6 @@ async fn cmd_init(
     tokio::select! {
         res = keeper => res,
         _ = shutdown_signal() => Ok(()),
-    }
-}
-
-/// Format an IP for a URL authority: IPv6 addresses need brackets.
-fn url_host(addr: std::net::IpAddr) -> String {
-    match addr {
-        std::net::IpAddr::V4(ipv4) => ipv4.to_string(),
-        std::net::IpAddr::V6(ipv6) => format!("[{ipv6}]"),
-    }
-}
-
-/// Spawn the serving task for one external listener.
-fn spawn_external_listener(
-    router: axum::Router,
-    listener: tokio::net::TcpListener,
-    tls: Option<(PathBuf, PathBuf)>,
-) {
-    tokio::spawn(async move {
-        if let Err(e) = serve_external(router, listener, tls).await {
-            eprintln!("roddare: external Coordinator listener stopped: {e:#}");
-        }
-    });
-}
-
-/// Spawn the serving task for one internal listener.
-fn spawn_internal_listener(router: axum::Router, listener: tokio::net::TcpListener) {
-    tokio::spawn(async move {
-        let make = router.into_make_service_with_connect_info::<SocketAddr>();
-        if let Err(e) = axum::serve(listener, make).await {
-            eprintln!("roddare: internal Coordinator listener stopped: {e:#}");
-        }
-    });
-}
-
-/// Serve the external listener, with TLS when the operator supplied a
-/// certificate and key.
-async fn serve_external(
-    router: axum::Router,
-    listener: tokio::net::TcpListener,
-    tls: Option<(PathBuf, PathBuf)>,
-) -> Result<()> {
-    let make = router.into_make_service_with_connect_info::<SocketAddr>();
-    match tls {
-        Some((cert, key)) => {
-            use axum::serve::ListenerExt;
-            let listener = infra::tls::TlsListener::new(listener, &cert, &key)?;
-            let listener = listener.tap_io(|_| {});
-            axum::serve(listener, make)
-                .await
-                .context("external TLS Coordinator server error")
-        }
-        None => axum::serve(listener, make)
-            .await
-            .context("external Coordinator server error"),
     }
 }
 
