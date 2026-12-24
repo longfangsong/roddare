@@ -50,7 +50,7 @@ impl GatewayState {
             .context("selecting TLS protocol versions")?
             .with_no_client_auth()
             .with_cert_resolver(resolver);
-        let client = HyperClient::builder(TokioExecutor::new()).build_http();
+        let client = HyperClient::builder(TokioExecutor::new()).build(http::upstream_connector());
         Ok(GatewayState {
             config: RwLock::new(Arc::new(config)),
             certs,
