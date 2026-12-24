@@ -5,6 +5,7 @@
 //! - [`image`]: pull OCI images from a registry and extract them into a local
 //!   rootfs directory.
 //! - [`network`]: bridge, netns, veth, routes and NAT for Instances.
+//! - [`machine_facts`]: the Machine's CPU architecture and LAN addresses.
 //! - [`container`]: runc lifecycle.
 //! - [`logs`]: per-Instance log capture and rotation.
 //! - [`dns`]: the in-Machine responder for `*.roddare` names.
@@ -28,6 +29,7 @@ pub mod container;
 pub mod dns;
 pub mod image;
 pub mod logs;
+pub mod machine_facts;
 pub mod network;
 pub mod private_file;
 pub mod random;
