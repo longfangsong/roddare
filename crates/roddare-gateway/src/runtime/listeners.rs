@@ -165,10 +165,10 @@ fn dual_stack_udp(port: u16) -> Result<UdpSocket> {
 async fn tcp_accept_loop(port: u16, listener: TcpListener, state: Arc<GatewayState>) {
     loop {
         match listener.accept().await {
-            Ok((stream, _)) => {
+            Ok((stream, peer)) => {
                 let state = state.clone();
                 tokio::spawn(async move {
-                    tcp::handle_connection(stream, port, state).await;
+                    tcp::handle_connection(stream, peer, port, state).await;
                 });
             }
             Err(e) => {
