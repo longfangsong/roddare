@@ -31,10 +31,11 @@ mod streams;
 
 pub use http::router;
 
+use crate::application::protocol::HeartbeatResponse;
 use crate::domain::coordinator::{
     self, AccessKeyHash, DesiredState, ObservedState, Refusal, ReservedPort, ServiceStatus,
 };
-use crate::domain::{DnsEntry, InstanceReport, PortProtocol, RoutingPeer, ServiceSpec};
+use crate::domain::{DnsEntry, InstanceReport, PortProtocol, ServiceSpec};
 use crate::infra::network;
 use crate::infra::random::random_token;
 use anyhow::Result;
@@ -264,7 +265,7 @@ impl CoordinatorAppService {
         lan_ipv4: Option<Ipv4Addr>,
         lan_ipv6: Option<Ipv6Addr>,
         deleted_volumes: Vec<String>,
-    ) -> Result<Option<HeartbeatReply>> {
+    ) -> Result<Option<HeartbeatResponse>> {
         let mut desired = self.desired.lock().await;
         let mut working = desired.clone();
         if !working.merge_detected_labels(&name, labels) {
@@ -304,7 +305,7 @@ impl CoordinatorAppService {
         // Peers are computed after recording this heartbeat so a Machine that has
         // just reported its LAN address becomes a route target immediately.
         let peers = coordinator::routing_peers(&desired, &observed, &name);
-        Ok(Some(HeartbeatReply {
+        Ok(Some(HeartbeatResponse {
             services,
             dns_entries,
             subnet_index,
@@ -628,27 +629,6 @@ fn secret_view(name: &str, desired: &DesiredState) -> SecretView {
         name: name.to_string(),
         users: desired.secret_users(name),
     }
-}
-
-// ---- Coordinator wire shapes ------------------------------------------------
-
-/// Everything one heartbeat response carries back to its Keeper.
-pub struct HeartbeatReply {
-    pub services: Vec<ServiceSpec>,
-    pub dns_entries: Vec<DnsEntry>,
-    /// The requesting Machine's subnet index, if the Coordinator assigned one.
-    pub subnet_index: Option<u8>,
-    /// Other Machines to route to, with the LAN address each is reached through.
-    pub peers: Vec<RoutingPeer>,
-    /// The Volumes whose data lives on this Machine: their Keeper keeps a
-    /// directory for each of them.
-    pub volumes: Vec<String>,
-    /// The Volumes removed from this Machine whose data is still to be deleted.
-    pub removed_volumes: Vec<String>,
-    /// What this reply leaves out only because this Coordinator has not heard of
-    /// it yet: Services missing from `dns_entries`, subnets missing from `peers`.
-    pub unreported_services: Vec<String>,
-    pub unreported_subnets: Vec<u8>,
 }
 
 fn tail_lines(text: &str, tail: Option<usize>) -> String {

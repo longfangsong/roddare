@@ -155,7 +155,7 @@ async fn handle_heartbeat(
     Path(name): Path<String>,
     Json(req): Json<HeartbeatRequest>,
 ) -> Result<Json<HeartbeatResponse>, ApiError> {
-    let reply = match c
+    let reply = c
         .handle_heartbeat(
             name,
             req.labels,
@@ -164,21 +164,10 @@ async fn handle_heartbeat(
             req.lan_ipv6,
             req.deleted_volumes,
         )
-        .await?
-    {
-        Some(r) => r,
-        None => return Err(ApiError::not_found("Machine has not joined")),
-    };
-    Ok(Json(HeartbeatResponse {
-        services: reply.services,
-        dns_entries: reply.dns_entries,
-        subnet_index: reply.subnet_index,
-        peers: reply.peers,
-        volumes: reply.volumes,
-        removed_volumes: reply.removed_volumes,
-        unreported_services: reply.unreported_services,
-        unreported_subnets: reply.unreported_subnets,
-    }))
+        .await?;
+    reply
+        .map(Json)
+        .ok_or_else(|| ApiError::not_found("Machine has not joined"))
 }
 
 /// A Keeper opens a long-lived bidirectional stream: its request body carries
