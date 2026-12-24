@@ -349,7 +349,7 @@ mod tests {
     fn peer(subnet_index: u8) -> RoutingPeer {
         RoutingPeer {
             subnet_index,
-            lan_ipv4: format!("192.168.1.{subnet_index}"),
+            lan_ipv4: Ipv4Addr::new(192, 168, 1, subnet_index),
             lan_ipv6: None,
         }
     }

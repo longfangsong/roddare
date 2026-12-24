@@ -610,8 +610,8 @@ fn routing_peers_list_every_other_machine_that_has_reported_an_ip() {
         routing_peers(&desired, &observed, "m1"),
         vec![RoutingPeer {
             subnet_index: 2,
-            lan_ipv4: "192.168.1.11".into(),
-            lan_ipv6: Some("fe00::11".into()),
+            lan_ipv4: "192.168.1.11".parse().unwrap(),
+            lan_ipv6: Some("fe00::11".parse().unwrap()),
         }]
     );
     // Sorted by subnet index regardless of join order.
@@ -620,16 +620,25 @@ fn routing_peers_list_every_other_machine_that_has_reported_an_ip() {
         vec![
             RoutingPeer {
                 subnet_index: 1,
-                lan_ipv4: "192.168.1.10".into(),
-                lan_ipv6: Some("fe00::10".into()),
+                lan_ipv4: "192.168.1.10".parse().unwrap(),
+                lan_ipv6: Some("fe00::10".parse().unwrap()),
             },
             RoutingPeer {
                 subnet_index: 2,
-                lan_ipv4: "192.168.1.11".into(),
-                lan_ipv6: Some("fe00::11".into()),
+                lan_ipv4: "192.168.1.11".parse().unwrap(),
+                lan_ipv6: Some("fe00::11".parse().unwrap()),
             },
         ]
     );
+}
+
+#[test]
+fn a_routing_peer_travels_with_its_addresses_as_text() {
+    // Keepers and Coordinators of different versions exchange it, and a Keeper
+    // reads back the assignment an older one saved.
+    let json = r#"{"subnet_index":2,"lan_ipv4":"192.168.1.11","lan_ipv6":"fe00::11"}"#;
+    let peer: RoutingPeer = serde_json::from_str(json).unwrap();
+    assert_eq!(serde_json::to_string(&peer).unwrap(), json);
 }
 
 // ---- Machine ports (PRD 0002) ---------------------------------------------

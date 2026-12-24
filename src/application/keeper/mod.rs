@@ -162,7 +162,7 @@ struct Keeper {
     state_dir: PathBuf,
     /// This Machine's reported IPv4 LAN address, used to recognise peers on the
     /// same host (the two-Machine e2e cluster).
-    lan_ipv4: Option<String>,
+    lan_ipv4: Option<Ipv4Addr>,
     /// Whether this Machine has an IPv6 LAN address (ADR 0013). An IPv4-only
     /// Machine degrades cleanly: no IPv6 bridge address, routes, ports or AAAA.
     ipv6: bool,
@@ -188,7 +188,7 @@ impl Keeper {
     fn new(
         machine: String,
         state_dir: PathBuf,
-        lan_ipv4: Option<String>,
+        lan_ipv4: Option<Ipv4Addr>,
         ipv6: bool,
         reports: SharedReports,
     ) -> Self {
@@ -323,7 +323,7 @@ pub async fn run(cfg: Config) -> Result<()> {
     let mut keeper = Keeper::new(
         cfg.machine.clone(),
         cfg.state_dir.clone(),
-        lan_ipv4.map(|a| a.to_string()),
+        lan_ipv4,
         lan_ipv6.is_some(),
         reports,
     );

@@ -84,7 +84,7 @@ impl Keeper {
             errors.push(format!("{e:#}"));
         }
         for peer in &network.peers {
-            if Some(&peer.lan_ipv4) == self.lan_ipv4.as_ref() {
+            if Some(peer.lan_ipv4) == self.lan_ipv4 {
                 continue;
             }
             if let Err(e) = network::ensure_route(peer, self.ipv6).with_context(|| {
@@ -118,7 +118,7 @@ impl Keeper {
         network
             .peers
             .iter()
-            .filter(|peer| Some(&peer.lan_ipv4) == self.lan_ipv4.as_ref())
+            .filter(|peer| Some(peer.lan_ipv4) == self.lan_ipv4)
             .map(|peer| peer.subnet_index)
             .collect()
     }
