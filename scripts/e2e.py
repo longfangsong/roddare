@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""End-to-end tests: one scenario per feature in scripts/e2e/scenarios/, each
-runnable alone and sharing the cluster boot / retry helpers in
+"""End-to-end tests: one scenario per feature, in a directory of
+scripts/e2e/scenarios/ per subject, each runnable alone and sharing the cluster boot / retry helpers in
 scripts/e2e/lib.py. Kept out of CI: they need root, runc, nftables and iproute2,
 and they share the host's bridge and nftables table with a roddare installed
 there. scripts/e2e-docker.sh runs them isolated from the host instead.
 
 Usage:
-  scripts/e2e.py                 run every scenario, alphabetically
-  scripts/e2e.py join restart    run only the named scenarios
+  scripts/e2e.py                 run every scenario
+  scripts/e2e.py network join    run the scenarios in network/, and join
 """
 
 from __future__ import annotations
@@ -45,24 +45,20 @@ def run_scenario(path: Path) -> bool:
 
 
 def main(argv: list[str]) -> int:
-    if not argv:
-        names = sorted(p.stem for p in SCENARIOS.glob("*.py"))
-    else:
-        # Accept both "coordinator-down" and "coordinator_down".
-        names = [name.replace("-", "_") for name in argv]
-        available = sorted(p.stem for p in SCENARIOS.glob("*.py"))
-        unknown = [n for n in names if n not in available]
-        if unknown:
-            print(
-                f"FAIL: no such scenario: {' '.join(unknown)} "
-                f"(available: {' '.join(available)})",
-                file=sys.stderr,
-            )
-            return 1
+    available = sorted(SCENARIOS.glob("*/*.py"))
+    # Accept both "coordinator-down" and "coordinator_down".
+    names = [name.replace("-", "_") for name in argv]
+    unknown = [n for n in names if not any(n in (p.stem, p.parent.name) for p in available)]
+    if unknown:
+        print(f"FAIL: no such scenario or directory: {' '.join(unknown)}; there are", file=sys.stderr)
+        for path in available:
+            print(f"  {path.parent.name}/{path.stem}", file=sys.stderr)
+        return 1
+    chosen = [p for p in available if not names or p.stem in names or p.parent.name in names]
 
     # Stopped from outside, still stop the scenario that runs.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
-    failed = [name for name in names if not run_scenario(SCENARIOS / f"{name}.py")]
+    failed = [path.stem for path in chosen if not run_scenario(path)]
     if failed:
         print(f"\nFAILED: {' '.join(failed)}", file=sys.stderr, flush=True)
         return 1

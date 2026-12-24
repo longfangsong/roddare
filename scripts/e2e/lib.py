@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Shared helpers for the end-to-end scenarios in scripts/e2e/scenarios/.
+"""Shared helpers for the end-to-end scenarios in scripts/e2e/scenarios/*/.
 
 Imported by each scenario; not run directly. Each scenario boots its own
 cluster on PORT, so scenarios must not run concurrently.

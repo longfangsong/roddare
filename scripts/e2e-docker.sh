@@ -4,7 +4,7 @@
 # on the host changes.
 #
 #   scripts/e2e-docker.sh                 run every scenario
-#   scripts/e2e-docker.sh join restart    run only the named scenarios
+#   scripts/e2e-docker.sh network join    run the scenarios in network/, and join
 #
 # RODDARE_BIN and RODDARE_GATEWAY_BIN override the release binaries, JOBS how many
 # scenarios run at once (default 4). A failed scenario's output is printed whole.
@@ -37,16 +37,19 @@ logs=$(mktemp -d)
 trap 'rm -rf "$logs"' EXIT
 export repo bin gateway image seed logs
 
-if [ $# -eq 0 ]; then
-  set -- $(cd "$repo/scripts/e2e/scenarios" && ls *.py | sed 's/\.py$//')
-fi
+# The scenarios to run: a directory stands for those in it, no name at all for every one.
+cd "$repo/scripts/e2e/scenarios"
+[ $# -gt 0 ] || set -- */
+names=$(for name in "$@"; do
+  if [ -d "$name" ]; then (cd "$name" && ls *.py | sed 's/\.py$//'); else echo "$name"; fi
+done | sort -u)
 
 # The Keeper needs to create namespaces, mounts, cgroups and firewall rules. That
 # is every capability inside the container, but not --privileged: no host device
 # is exposed, and the cgroup and network namespaces are the container's own.
 # Each name is an argument of the script and not pasted into it: macOS limits how
 # long that may get.
-if printf '%s\n' "$@" | xargs -P "${JOBS:-4}" -n 1 sh -c '
+if printf '%s\n' "$names" | xargs -P "${JOBS:-4}" -n 1 sh -c '
   if docker run --rm --init --cap-add ALL --cgroupns private \
       --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
       --security-opt systempaths=unconfined --device /dev/net/tun \
