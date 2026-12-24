@@ -34,7 +34,8 @@ BUNDLES = Path("/run/roddare/bundles")
 # Machine's state directory, so that not every scenario pulls again.
 IMAGE_SEED = os.environ.get("RODDARE_E2E_IMAGES")
 PORT = 17777
-COORD = f"http://127.0.0.1:{PORT}"
+LISTEN = f"127.0.0.1:{PORT}"
+COORD = f"http://{LISTEN}"
 
 WORK = Path(tempfile.mkdtemp(prefix="roddare-e2e-"))
 STATE = WORK / "desired-state.json"
@@ -42,6 +43,11 @@ MACHINES = WORK / "machines"
 
 _procs: List[subprocess.Popen] = []
 INIT_PROC: Optional[subprocess.Popen] = None  # set by start_init()
+# How to run a command on a Machine that has namespaces of its own (lan.py). The
+# others are Keepers side by side on this host, and share its network.
+ENTER: Dict[str, List[str]] = {}
+# What is left to undo once no Instance runs any more.
+AFTER_CLEANUP: List[Callable[[], None]] = []
 
 
 def _cleanup() -> None:
@@ -57,11 +63,13 @@ def _cleanup() -> None:
     # Instances outlive their Keeper (ADR 0003). Remove only the ones this
     # scenario created; never let cleanup fail.
     for instance in MACHINES.glob("*/instances/*"):
-        service = instance.name
-        runc("delete", "--force", service, check=False)
-        _run(["umount", str(BUNDLES / service / "rootfs")], check=False)
-        _run(["ip", "netns", "del", f"roddare-{service}"], check=False)
+        service, machine = instance.name, instance.parent.parent.name
+        runc("delete", "--force", service, machine=machine, check=False)
+        run_on(machine, "umount", str(BUNDLES / service / "rootfs"), check=False)
+        run_on(machine, "ip", "netns", "del", f"roddare-{service}", check=False)
         shutil.rmtree(BUNDLES / service, ignore_errors=True)
+    for undo in AFTER_CLEANUP:
+        undo()
     shutil.rmtree(WORK, ignore_errors=True)
 
 
@@ -110,8 +118,14 @@ def roddare(*args: str, check: bool = True) -> subprocess.CompletedProcess:
     return _run([str(BIN), "--coordinator", COORD, *args], check=check)
 
 
-def runc(*args: str, check: bool = True) -> subprocess.CompletedProcess:
-    return _run(["runc", "--root", RUNC_ROOT, *args], check=check)
+def run_on(machine: str, *cmd: str, check: bool = True) -> subprocess.CompletedProcess:
+    """Run a command where a Machine's Keeper runs."""
+    return _run([*ENTER.get(machine, []), *cmd], check=check)
+
+
+def runc(*args: str, machine: str = "", check: bool = True) -> subprocess.CompletedProcess:
+    """Run runc on this host, or on a `machine` with namespaces of its own."""
+    return run_on(machine, "runc", "--root", RUNC_ROOT, *args, check=check)
 
 
 def state_dir(machine: str) -> Path:
@@ -120,16 +134,22 @@ def state_dir(machine: str) -> Path:
     return MACHINES / machine
 
 
-def _start_machine(name: str, args: List[str]) -> subprocess.Popen:
-    """Run one roddare process as Machine `name`, logging to WORK/<name>.log."""
-    directory = state_dir(name)
+def prepare_state_dir(machine: str) -> Path:
+    """Make a Machine's state directory, with the images there are."""
+    directory = state_dir(machine)
     if not directory.exists():
         directory.mkdir(parents=True)
         if IMAGE_SEED:
             _run(["cp", "-a", IMAGE_SEED, str(directory / "images")])
+    return directory
+
+
+def _start_machine(name: str, args: List[str]) -> subprocess.Popen:
+    """Run one roddare process as Machine `name`, logging to WORK/<name>.log."""
+    directory = prepare_state_dir(name)
     with open(WORK / f"{name}.log", "ab") as log:
         proc = subprocess.Popen(
-            [str(BIN), *args],
+            [*ENTER.get(name, []), str(BIN), *args],
             stdout=log,
             stderr=subprocess.STDOUT,
             env={**os.environ, "RODDARE_STATE_DIR": str(directory)},
@@ -152,7 +172,7 @@ def start_init() -> subprocess.Popen:
     global INIT_PROC
     INIT_PROC = _start_machine(
         "m1",
-        ["init", "--name", "m1", "--listen", f"127.0.0.1:{PORT}", "--state", str(STATE)],
+        ["init", "--name", "m1", "--listen", LISTEN, "--state", str(STATE)],
     )
     retry(15, "init printed the default Access key", _use_access_key)
     return INIT_PROC
@@ -252,18 +272,18 @@ def wait_output(name: str, line: str, timeout_secs: float = 60) -> None:
     )
 
 
-def instance(service: str) -> Optional[Tuple[int, str]]:
+def instance(service: str, machine: str = "") -> Optional[Tuple[int, str]]:
     """What identifies a Service's running Instance: its process id and when it
     was created. None while nothing runs."""
-    for entry in json.loads(runc("list", "--format", "json").stdout) or []:
+    for entry in json.loads(runc("list", "--format", "json", machine=machine).stdout) or []:
         if entry["id"] == service and entry["status"] == "running":
             return entry["pid"], entry["created"]
     return None
 
 
-def running_instance(service: str) -> Tuple[int, str]:
+def running_instance(service: str, machine: str = "") -> Tuple[int, str]:
     """Like `instance`, but a Service with nothing running fails the scenario."""
-    found = instance(service)
+    found = instance(service, machine)
     if found is None:
         fail(f"runc has no running Instance of {service}")
     return found
