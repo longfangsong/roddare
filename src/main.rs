@@ -220,8 +220,8 @@ enum ServiceCmd {
         #[arg(long = "constraint")]
         constraints: Vec<String>,
         /// Machine port to open on the Machine running the Service:
-        /// PORT[/tcp|udp], or 127.0.0.1:PORT[/proto] / [::1]:PORT[/proto] for
-        /// the Machine alone. Repeatable.
+        /// PORT[/tcp|udp], or 127.0.0.1:PORT[/proto] for the Machine alone.
+        /// Repeatable.
         #[arg(long = "port")]
         ports: Vec<String>,
         /// Volume to mount into the Instance, as NAME:PATH. Repeatable. The
@@ -787,11 +787,9 @@ fn parse_machine_ports(items: &[String]) -> Result<Vec<MachinePort>> {
         };
         let (bind, number) = if let Some(number) = rest.strip_prefix("127.0.0.1:") {
             (PortBind::Loopback, number)
-        } else if let Some(number) = rest.strip_prefix("[::1]:") {
-            (PortBind::Loopback, number)
         } else if rest.contains(':') {
             bail!(
-                "port {item:?}: bind address is not supported; use 127.0.0.1 (the Machine alone), [::1], or omit it"
+                "port {item:?}: bind address is not supported; use 127.0.0.1 (the Machine alone) or omit it"
             )
         } else {
             (PortBind::Any, rest)
@@ -928,8 +926,6 @@ mod tests {
             "3425/udp".to_string(),
             "127.0.0.1:3430".to_string(),
             "127.0.0.1:3430/udp".to_string(),
-            "[::1]:3430".to_string(),
-            "[::1]:3430/udp".to_string(),
         ])
         .unwrap();
         assert_eq!(
@@ -955,19 +951,15 @@ mod tests {
                     protocol: PortProtocol::Udp,
                     bind: PortBind::Loopback
                 },
-                MachinePort {
-                    port: 3430,
-                    protocol: PortProtocol::Tcp,
-                    bind: PortBind::Loopback
-                },
-                MachinePort {
-                    port: 3430,
-                    protocol: PortProtocol::Udp,
-                    bind: PortBind::Loopback
-                },
             ]
         );
-        for bad in ["192.168.1.20:3425", "3425/sctp", "http", "70000"] {
+        for bad in [
+            "192.168.1.20:3425",
+            "[::1]:3425",
+            "3425/sctp",
+            "http",
+            "70000",
+        ] {
             assert!(
                 parse_machine_ports(&[bad.to_string()]).is_err(),
                 "{bad} should be rejected"
