@@ -71,6 +71,10 @@ roddare service run gateway \
 
 HTTP 路由流式转发请求和响应体（SSE 等不会被缓冲），并支持 WebSocket 等 `Connection: Upgrade` 协议升级；升级后的连接在客户端与后端之间双向透传。
 
+超时：后端 30 秒内无法建立连接，或所在 Machine 消失（约 30–40 秒后发现）时返回 502；请求已发完而后端 300 秒没有响应时返回 504。请求体或响应体中断超过 300 秒也会结束连接。慢速上传的时间不计入后端的响应时间。
+
+精确的 `host` 总是优先于通配符，与它们在文件里的先后无关。
+
 ## DNS provider
 
 ### Dynu（内置）
@@ -96,6 +100,7 @@ acme:
 ```
 
 - `present` / `cleanup` 收到环境变量：`RODDARE_DNS_DOMAIN`、`RODDARE_DNS_RECORD_NAME`、`RODDARE_DNS_RECORD_VALUE`。
+- 每次运行最多 5 分钟，超时会被终止，这次证书申请按失败处理。
 
 ## 热加载与错误处理
 

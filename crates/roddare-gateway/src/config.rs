@@ -352,10 +352,13 @@ impl ResolvedConfig {
         }
     }
 
+    /// The route for a request to `host`. An exact name wins over a wildcard,
+    /// wherever the two are in the file.
     pub fn http_route_for(&self, host: &str) -> Option<&ResolvedHttpRoute> {
-        self.http_routes
-            .iter()
-            .find(|route| domain::matches(&route.host, host))
+        let routes = || self.http_routes.iter();
+        routes()
+            .find(|route| route.host == host)
+            .or_else(|| routes().find(|route| domain::matches(&route.host, host)))
     }
 
     /// The route for a connection to `port`. An exact name wins over a wildcard,
@@ -790,6 +793,29 @@ udp:
             "admin"
         );
         assert!(resolved.udp_route(5353).is_some());
+    }
+
+    #[test]
+    fn an_exact_http_host_wins_over_a_wildcard_listed_before_it() {
+        let yaml = "\
+http:
+  routes:
+    - host: '*.example.com'
+      service: any
+      port: 1
+    - host: www.example.com
+      service: web
+      port: 1
+";
+        let resolved = parse(yaml).unwrap();
+        let service = |host| {
+            resolved
+                .http_route_for(host)
+                .map(|route| route.service.as_str())
+        };
+        assert_eq!(service("www.example.com"), Some("web"));
+        assert_eq!(service("other.example.com"), Some("any"));
+        assert_eq!(service("example.com"), None);
     }
 
     #[test]
