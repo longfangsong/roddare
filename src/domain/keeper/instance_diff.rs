@@ -10,9 +10,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 /// What to do about one Service on this Machine.
 #[derive(Debug, PartialEq)]
 pub enum InstanceAction {
-    /// The observed Instance matches its assignment: leave it be. Whether it is
-    /// running is the restart policy's concern.
-    Keep,
+    /// The observed Instance matches this spec: leave it be. Whether it is
+    /// running is the restart policy's concern, and this is the spec to restart
+    /// it from: a newer one calls for [`InstanceAction::Replace`].
+    Keep(ServiceSpec),
     /// No longer assigned: remove the Instance.
     Remove,
     /// The observed Instance was built from a different spec: remove it and
@@ -37,7 +38,7 @@ pub fn diff(
         let action = match observed.get(&spec.name) {
             None => InstanceAction::Create(spec.clone()),
             Some(stamped) if stamped != &spec.spec_json() => InstanceAction::Replace(spec.clone()),
-            Some(_) => InstanceAction::Keep,
+            Some(_) => InstanceAction::Keep(spec.clone()),
         };
         actions.insert(spec.name.clone(), action);
     }
@@ -75,8 +76,8 @@ mod tests {
     fn matching_instance_is_kept() {
         let s = spec("web", "nginx");
         let observed = BTreeMap::from([(s.name.clone(), s.spec_json())]);
-        let actions = diff(&[s], &observed);
-        assert_eq!(actions.get("web"), Some(&InstanceAction::Keep));
+        let actions = diff(std::slice::from_ref(&s), &observed);
+        assert_eq!(actions.get("web"), Some(&InstanceAction::Keep(s)));
     }
 
     #[test]
@@ -129,7 +130,7 @@ mod tests {
             &observed,
         );
         assert_eq!(actions.len(), 4);
-        assert_eq!(actions.get("keep"), Some(&InstanceAction::Keep));
+        assert_eq!(actions.get("keep"), Some(&InstanceAction::Keep(keep)));
         assert_eq!(
             actions.get("replace"),
             Some(&InstanceAction::Replace(replace_new))

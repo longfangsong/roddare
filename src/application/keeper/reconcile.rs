@@ -131,9 +131,8 @@ impl Keeper {
                 self.create_new_instance(spec, shared, trackers).await;
             }
             InstanceAction::Create(spec) => self.create_new_instance(spec, shared, trackers).await,
-            InstanceAction::Keep => {
-                self.tend_running_instance(svc_name, shared, trackers)
-                    .await?;
+            InstanceAction::Keep(spec) => {
+                self.tend_running_instance(spec, shared, trackers).await?;
             }
         }
         Ok(())
@@ -252,12 +251,17 @@ impl Keeper {
     /// Report and tend one Instance that matches its assignment: restart it if
     /// the back-off allows (domain: [`RestartTracker`]), otherwise leave runc to
     /// it. State comes from `runc list`, so this works across Keeper restarts.
+    ///
+    /// `spec` is the one the Instance was made from. A newer one may have arrived
+    /// since this pass began; restarting from that would put it on the old
+    /// writable layer and stamp it as done, so it waits for the next pass.
     async fn tend_running_instance(
         &self,
-        svc_name: &str,
+        spec: &ServiceSpec,
         shared: &SharedKeeperState,
         trackers: &mut HashMap<String, RestartTracker>,
     ) -> Result<()> {
+        let svc_name = spec.name.as_str();
         match container::state(svc_name)? {
             container::ContainerState::Running => {
                 let tracker = trackers.entry(svc_name.to_string()).or_default();
@@ -304,17 +308,14 @@ impl Keeper {
                             // entries do not flap.
                             tracker.record_restart();
                             let restarts = tracker.restarts();
-                            let spec = self.assigned_spec(svc_name, shared).await;
-                            if let Some(spec) = spec {
-                                container::remove(svc_name)?;
-                                // create_instance takes &mut trackers; the
-                                // entry borrow above must end first.
-                                start_error = self
-                                    .create_instance(&spec, shared, trackers)
-                                    .await
-                                    .err()
-                                    .map(|e| format!("{e:#}"));
-                            }
+                            container::remove(svc_name)?;
+                            // create_instance takes &mut trackers; the entry
+                            // borrow above must end first.
+                            start_error = self
+                                .create_instance(spec, shared, trackers)
+                                .await
+                                .err()
+                                .map(|e| format!("{e:#}"));
                             restarts
                         }
                         RestartAction::Wait { .. } => {
@@ -340,21 +341,6 @@ impl Keeper {
             }
         }
         Ok(())
-    }
-
-    /// The assigned spec for one Service, if the last heartbeat still assigns it.
-    async fn assigned_spec(
-        &self,
-        svc_name: &str,
-        shared: &SharedKeeperState,
-    ) -> Option<ServiceSpec> {
-        shared
-            .lock()
-            .await
-            .assigned
-            .iter()
-            .find(|s| s.name == svc_name)
-            .cloned()
     }
 
     /// Record what one Instance is doing, for the next heartbeat. The bridge IP
