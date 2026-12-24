@@ -8,6 +8,7 @@ mod tcp;
 mod udp;
 
 use crate::acme::Http01Challenges;
+use crate::address::ServiceAddr;
 use crate::certs::{CertMap, SniResolver, lookup_cert};
 use crate::config::{self, Ports, ResolvedConfig};
 use anyhow::{Context, Result};
@@ -132,7 +133,7 @@ pub async fn run(config_path: PathBuf, ports: Ports) -> Result<()> {
         initial.tcp_routes.len(),
         initial.udp_routes.len()
     );
-    certificates::log_routes(&initial);
+    log_routes(&initial);
     certificates::log_status(&state);
 
     let cert_shared = state.clone();
@@ -173,7 +174,7 @@ pub async fn run(config_path: PathBuf, ports: Ports) -> Result<()> {
                     cfg.tcp_routes.len(),
                     cfg.udp_routes.len()
                 );
-                certificates::log_routes(&cfg);
+                log_routes(&cfg);
                 certificates::log_status(&state);
             }
             Err(e) => {
@@ -202,4 +203,34 @@ async fn apply_config(
     listeners.commit(prepared, state);
     state.notify_certs();
     Ok(())
+}
+
+fn log_routes(config: &ResolvedConfig) {
+    for route in &config.http_routes {
+        log!(
+            "  http {}://{} -> {}",
+            route.tls.scheme(),
+            route.host,
+            ServiceAddr::new(&route.service, route.port)
+        );
+    }
+    for route in &config.tcp_routes {
+        log!(
+            "  tcp :{}{} -> {}",
+            route.listen,
+            route
+                .sni
+                .as_ref()
+                .map(|s| format!(" (sni {s})"))
+                .unwrap_or_default(),
+            ServiceAddr::new(&route.service, route.port)
+        );
+    }
+    for route in &config.udp_routes {
+        log!(
+            "  udp :{} -> {}",
+            route.listen,
+            ServiceAddr::new(&route.service, route.port)
+        );
+    }
 }

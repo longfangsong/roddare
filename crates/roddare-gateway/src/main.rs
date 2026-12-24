@@ -10,10 +10,8 @@ mod acme;
 mod address;
 mod certs;
 mod config;
-mod dns;
-mod domain;
+mod hostname;
 mod private_file;
-mod propagation;
 mod runtime;
 
 use anyhow::Result;

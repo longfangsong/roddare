@@ -1,6 +1,6 @@
 //! The gateway's declarative configuration file and its validation.
 
-use crate::domain;
+use crate::hostname;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -356,7 +356,7 @@ impl ResolvedConfig {
         let routes = || self.http_routes.iter();
         routes()
             .find(|route| route.host == host)
-            .or_else(|| routes().find(|route| domain::matches(&route.host, host)))
+            .or_else(|| routes().find(|route| hostname::matches(&route.host, host)))
     }
 
     /// The route for a connection to `port`. An exact name wins over a wildcard,
@@ -374,7 +374,7 @@ impl ResolvedConfig {
             route
                 .sni
                 .as_deref()
-                .is_some_and(|pattern| domain::matches(pattern, name))
+                .is_some_and(|pattern| hostname::matches(pattern, name))
         })
     }
 
@@ -399,7 +399,7 @@ pub fn resolve(config: Config, base_dir: &Path, ports: Ports) -> Result<Resolved
     let base_domain = config
         .base_domain
         .map(|d| {
-            let domain = domain::normalize_domain(&d)?;
+            let domain = hostname::normalize_domain(&d)?;
             if domain.starts_with("*.") {
                 bail!("base_domain must not be a wildcard");
             }
@@ -471,7 +471,7 @@ fn resolve_tcp_routes(
         let subdomain = route.subdomain.unwrap_or(false);
         let sni = match (route.sni, subdomain) {
             (Some(_), true) => bail!("a TCP route cannot set both 'sni' and 'subdomain: true'"),
-            (Some(sni), false) => Some(domain::normalize_domain(&sni)?),
+            (Some(sni), false) => Some(hostname::normalize_domain(&sni)?),
             (None, true) => Some(subdomain_host(&route.service, base_domain)?),
             (None, false) => None,
         };
@@ -640,7 +640,7 @@ fn resolve_host(
 ) -> Result<String> {
     match (host, subdomain) {
         (Some(_), true) => bail!("a route cannot set both 'host' and 'subdomain: true'"),
-        (Some(host), false) => domain::normalize_domain(&host),
+        (Some(host), false) => hostname::normalize_domain(&host),
         (None, true) => subdomain_host(service, base_domain),
         (None, false) => bail!("a route needs 'host' or 'subdomain: true'"),
     }
@@ -649,7 +649,7 @@ fn resolve_host(
 fn subdomain_host(service: &str, base_domain: Option<&str>) -> Result<String> {
     let base =
         base_domain.ok_or_else(|| anyhow::anyhow!("subdomain: true requires base_domain"))?;
-    Ok(format!("{}.{}", domain::service_label(service)?, base))
+    Ok(format!("{}.{}", hostname::service_label(service)?, base))
 }
 
 fn validate_service(service: &str) -> Result<String> {

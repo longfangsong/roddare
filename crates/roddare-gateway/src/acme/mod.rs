@@ -1,10 +1,16 @@
 //! ACME (Let's Encrypt) certificate issuance: HTTP-01 and DNS-01.
+//!
+//! - `dns`: the DNS providers that publish a DNS-01 record;
+//! - `propagation`: waiting until that record can be seen.
 
+pub mod dns;
+mod propagation;
+
+use self::dns::DnsHooks;
+use self::propagation::TxtPropagation;
 use crate::certs::{PemPair, ensure_dir};
 use crate::config::{ChallengeMode, ResolvedAcme};
-use crate::dns::DnsHooks;
 use crate::private_file::{make_private, write_private};
-use crate::propagation::TxtPropagation;
 use anyhow::{Context, Result, bail};
 use instant_acme::{
     Account, AccountCredentials, AuthorizationStatus, ChallengeType, Identifier, NewAccount,

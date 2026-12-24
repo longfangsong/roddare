@@ -3,8 +3,8 @@
 mod dynu;
 mod exec;
 
+use crate::acme::dns::dynu::DynuProvider;
 use crate::config::ResolvedDnsProvider;
-use crate::dns::dynu::DynuProvider;
 use anyhow::Result;
 use std::future::Future;
 use std::pin::Pin;
