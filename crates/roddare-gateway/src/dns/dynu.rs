@@ -11,6 +11,7 @@ const DYNU_BASE: &str = "https://api.dynu.com/v2";
 #[derive(Clone)]
 pub struct DynuProvider {
     api_key: String,
+    base_url: String,
     http: reqwest::Client,
 }
 
@@ -18,6 +19,7 @@ impl DynuProvider {
     pub fn new(api_key: String) -> Self {
         DynuProvider {
             api_key,
+            base_url: DYNU_BASE.to_string(),
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(20))
                 .build()
@@ -27,7 +29,7 @@ impl DynuProvider {
 
     fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
         self.http
-            .request(method, format!("{DYNU_BASE}{path}"))
+            .request(method, format!("{}{path}", self.base_url))
             .header("API-Key", &self.api_key)
             .header("Accept", "application/json")
     }
@@ -119,13 +121,17 @@ impl DynuProvider {
 
     async fn cleanup_txt_record(&self, record_name: &str, value: &str) -> Result<()> {
         let root = self.get_root(record_name).await?;
-        let records = self.records(record_name, "TXT").await.unwrap_or_default();
-        for record in records {
-            if record.text_data.as_deref() == Some(value) && record.id != 0 {
-                let _ = self.delete_record(root.id, record.id).await;
+        let mut outcome = Ok(());
+        for record in self.records(record_name, "TXT").await? {
+            if record.text_data.as_deref() == Some(value)
+                && record.id != 0
+                && let Err(e) = self.delete_record(root.id, record.id).await
+            {
+                // The others still have to go.
+                outcome = Err(e);
             }
         }
-        Ok(())
+        outcome
     }
 }
 
@@ -195,5 +201,60 @@ mod tests {
             "_acme-challenge.web.apps"
         );
         assert_eq!(node_name("example.com", "example.com"), "@");
+    }
+
+    /// Answer Dynu's API on a local port, refusing to delete record 1, and return
+    /// the paths of the requests to delete one.
+    async fn serve_dynu(listener: tokio::net::TcpListener) -> Vec<String> {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let mut deleted = Vec::new();
+        while deleted.len() < 2 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(stream.read_u8().await.unwrap());
+            }
+            let request = String::from_utf8(request).unwrap();
+            let path = request.split(' ').nth(1).unwrap();
+            let (status, body) = if request.starts_with("DELETE") {
+                deleted.push(path.to_string());
+                if path.ends_with("/1") {
+                    ("500 Error", "not now")
+                } else {
+                    ("200 OK", "{}")
+                }
+            } else if path.starts_with("/dns/getroot/") {
+                ("200 OK", r#"{"id": 9, "domainName": "example.com"}"#)
+            } else {
+                (
+                    "200 OK",
+                    r#"{"dnsRecords": [{"id": 1, "textData": "value"},
+                        {"id": 2, "textData": "another"}, {"id": 3, "textData": "value"}]}"#,
+                )
+            };
+            let reply = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(reply.as_bytes()).await.unwrap();
+        }
+        deleted
+    }
+
+    #[tokio::test]
+    async fn a_record_that_cannot_be_deleted_is_reported_and_the_others_go() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut provider = DynuProvider::new("key".to_string());
+        provider.base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(serve_dynu(listener));
+        let error = provider
+            .cleanup_txt_record("_acme-challenge.example.com", "value")
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("not now"), "{error}");
+        assert_eq!(
+            server.await.unwrap(),
+            ["/dns/9/record/1", "/dns/9/record/3"]
+        );
     }
 }
