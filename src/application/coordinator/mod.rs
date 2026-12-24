@@ -22,18 +22,20 @@
 //! Submodules:
 //! - [`http`]: the HTTP/JSON API over the application service.
 //! - [`state_file`]: the Desired state on disk.
-//! - [`streams`]: the streams Keepers hold open, and the commands and log reads
-//!   that travel over them. It knows Machines, not the two states.
+//! - [`keeper_streams`]: the streams Keepers hold open, and the commands and log
+//!   reads that travel over them. It knows Machines, not the two states.
+//! - [`exec_session`]: one interactive command, between its caller and its Keeper.
 //! - [`views`]: the two states as the command line shows them.
 
+mod exec_session;
 mod http;
+mod keeper_streams;
 pub mod state_file;
-mod streams;
 mod views;
 
 pub use http::router;
 
-use crate::application::protocol::HeartbeatResponse;
+use crate::application::protocol::{CoordinatorMessage, HeartbeatResponse};
 use crate::domain::coordinator::{
     self, AccessKeyHash, DesiredState, ObservedState, Refusal, ReservedPort,
 };
@@ -41,6 +43,9 @@ use crate::domain::{DnsEntry, InstanceReport, PortProtocol, ServiceSpec};
 use crate::infra::network;
 use crate::infra::random::random_token;
 use anyhow::Result;
+use bytes::Bytes;
+use futures_util::Stream;
+use keeper_streams::{ExecEvent, KeeperStreams};
 use roddare_sdk::{
     AccessKeyCreated, AccessKeyView, COORDINATOR_NAME, Declaration, DeclarationDiff, ExecResult,
     MachineView, SecretView, ServiceView, VolumeState, VolumeView, render_declarations,
@@ -50,8 +55,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
-use streams::{ExecEvent, KeeperStreams};
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use views::{machine_view, secret_view, service_view, volume_view};
 
 pub type CoordinatorAppServiceRef = Arc<CoordinatorAppService>;
@@ -319,9 +323,25 @@ impl CoordinatorAppService {
         }))
     }
 
-    /// Whether a Machine has joined the cluster.
-    async fn has_machine(&self, name: &str) -> bool {
-        self.desired.lock().await.machines.contains_key(name)
+    /// Take over `messages` as what the Keeper of Machine `name` sends up its stream.
+    /// Returns what to send down it.
+    async fn open_keeper_stream<E: Send>(
+        self: &Arc<Self>,
+        name: String,
+        messages: impl Stream<Item = Result<Bytes, E>> + Send + Unpin + 'static,
+    ) -> Result<UnboundedReceiver<CoordinatorMessage>, AppError> {
+        if !self.desired.lock().await.machines.contains_key(&name) {
+            return Err(Refusal::machine_not_joined(&name).into());
+        }
+        let (tx, rx) = unbounded_channel();
+        let connection_id = self.streams.register(name.clone(), tx.clone()).await;
+        let _ = tx.send(CoordinatorMessage::Hello);
+        let app = self.clone();
+        tokio::spawn(async move {
+            app.streams.receive(&name, messages).await;
+            app.streams.unregister(&name, connection_id).await;
+        });
+        Ok(rx)
     }
 
     /// The Machine a Service is assigned to.
@@ -363,7 +383,7 @@ impl CoordinatorAppService {
         command: Vec<String>,
     ) -> Result<ExecResult, AppError> {
         let (_id, events) = self.start_exec(&name, command, false, false).await?;
-        Ok(streams::collect_exec(events).await?)
+        Ok(keeper_streams::collect_exec(events).await?)
     }
 
     /// Read the logs of Service `name` from the Machine running it. `previous`

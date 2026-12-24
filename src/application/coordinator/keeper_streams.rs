@@ -6,6 +6,8 @@ use crate::application::protocol::{CoordinatorMessage, ExecOutputStream, KeeperM
 use anyhow::Result;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use bytes::Bytes;
+use futures_util::{Stream, StreamExt};
 use roddare_sdk::ExecResult;
 use std::collections::{BTreeMap, HashMap};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -138,6 +140,37 @@ impl KeeperStreams {
         }
         for caller in self.logs.lock().await.finish_all(machine) {
             let _ = caller.send(Err(message.clone()));
+        }
+    }
+
+    /// Take in what the Keeper of `machine` sends, one JSON document per line, until
+    /// it closes its side.
+    pub(super) async fn receive<E>(
+        &self,
+        machine: &str,
+        mut messages: impl Stream<Item = Result<Bytes, E>> + Unpin,
+    ) {
+        let mut buffer = Vec::new();
+        while let Some(Ok(chunk)) = messages.next().await {
+            buffer.extend_from_slice(&chunk);
+            while let Some(pos) = buffer.iter().position(|b| *b == b'\n') {
+                let line: Vec<u8> = buffer.drain(..=pos).collect();
+                let line = &line[..line.len() - 1];
+                if line.is_empty() {
+                    continue;
+                }
+                match serde_json::from_slice::<KeeperMessage>(line) {
+                    Ok(message) => self.handle(machine, message).await,
+                    Err(e) => {
+                        eprintln!("roddare: bad Keeper stream message from {machine}: {e}")
+                    }
+                }
+            }
+        }
+        if !buffer.is_empty()
+            && let Ok(message) = serde_json::from_slice::<KeeperMessage>(&buffer)
+        {
+            self.handle(machine, message).await;
         }
     }
 
