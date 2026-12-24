@@ -1,29 +1,73 @@
-//! One reconciliation pass (ADR 0002): ask the domain what differs between the
-//! assignment and reality, then execute those decisions — and keep a running
-//! Instance alive through the restart policy in [`crate::domain::keeper::restart`].
+//! Bringing this Machine in line with its assignment (ADR 0002). The pass and its
+//! order are here, with the Instances' part of it: ask the domain what differs,
+//! execute that, and keep a running Instance alive through the restart policy in
+//! [`crate::domain::keeper::restart`]. Below it is what a pass works on:
+//!
+//! - [`instance`]: one Instance — create, remove, and the spec stamps a restarted
+//!   Keeper adopts them from;
+//! - [`volume`]: the Volumes and their data;
+//! - [`host_network`]: bridge, routes, NAT and the Machine ports forwarded to
+//!   Instances.
 
 mod host_network;
 mod instance;
+mod volume;
 
-use super::{Assignment, Keeper, VolumeAssignment};
+use super::{Assignment, DnsResponder, Keeper};
 use crate::domain::keeper::instance_diff::{self, InstanceAction};
 use crate::domain::keeper::restart::RestartAction;
 use crate::domain::{InstancePhase, InstanceReport, ServiceSpec};
 use crate::infra::{container, network};
-use anyhow::{Context, Result};
-use std::path::Path;
+use anyhow::Result;
 use std::time::Instant;
 
 impl Keeper {
-    /// One reconciliation pass (ADR 0002): ask the domain what differs between
-    /// assignment and reality, then execute those decisions against runc.
-    pub(in crate::application::keeper) async fn reconcile(&mut self, assignment: &Assignment) {
-        if let Err(e) = self.close_the_gap(assignment).await {
-            eprintln!("roddare: reconcile error on {}: {e:#}", self.machine);
+    /// One reconciliation pass (ADR 0002), in the order its steps need each other.
+    /// A step that fails is logged and tried again in the next pass; only a DNS
+    /// responder that cannot be set up at all is an error.
+    pub(in crate::application::keeper) async fn reconcile(
+        &mut self,
+        assignment: &Assignment,
+    ) -> Result<()> {
+        self.apply_network(assignment);
+        // The responder binds the bridge gateway, which only exists once the
+        // bridge is up, and moves with it.
+        self.serve_dns(assignment)?;
+        self.apply_volumes(&assignment.volumes);
+        match self.apply_instances(assignment).await {
+            // Machine ports follow the Instances that now exist: an Instance that
+            // was just created has an address and its ports open; one that was
+            // removed has neither.
+            Ok(()) => {
+                if let Err(e) = self.apply_machine_ports(assignment) {
+                    eprintln!("roddare: Machine port error on {}: {e:#}", self.machine);
+                }
+            }
+            Err(e) => eprintln!("roddare: reconcile error on {}: {e:#}", self.machine),
         }
+        Ok(())
     }
 
-    async fn close_the_gap(&mut self, assignment: &Assignment) -> Result<()> {
+    /// Have the DNS responder answer on this Machine's current subnet.
+    fn serve_dns(&mut self, assignment: &Assignment) -> Result<()> {
+        if let Some(network) = &assignment.network
+            && self
+                .responder
+                .as_ref()
+                .is_none_or(|r| r.subnet_index != network.subnet_index)
+        {
+            self.responder = Some(DnsResponder::start(
+                network.subnet_index,
+                self.ipv6,
+                &self.dns_entries,
+            )?);
+        }
+        Ok(())
+    }
+
+    /// Ask the domain what differs between the assigned Services and the Instances
+    /// here, then execute those decisions against runc.
+    async fn apply_instances(&mut self, assignment: &Assignment) -> Result<()> {
         let assigned = &assignment.services;
         let subnet_index = assignment.network.as_ref().map(|n| n.subnet_index);
 
@@ -77,13 +121,6 @@ impl Keeper {
             .instances
             .retain(|name, _| is_assigned(name));
         self.trackers.retain(|name, _| is_assigned(name));
-
-        // Machine ports follow the Instances that now exist: an Instance that
-        // was just created has an address and its ports open; one that was
-        // removed has neither.
-        if let Err(e) = self.apply_machine_ports(assignment) {
-            eprintln!("roddare: Machine port error on {}: {e:#}", self.machine);
-        }
         Ok(())
     }
 
@@ -158,24 +195,6 @@ impl Keeper {
         self.set_start_error(&spec.name, Some(format!("{e:#}")));
     }
 
-    /// Bring this Machine's Volume directories in line with what the Coordinator
-    /// says, and record which removals are done so the next heartbeat confirms
-    /// them.
-    ///
-    /// Only touched when that changed, so a steady cluster does no IO.
-    pub(in crate::application::keeper) fn apply_volumes(&mut self, volumes: &VolumeAssignment) {
-        if self.applied.volumes.as_ref() == Some(volumes) {
-            return;
-        }
-        let store = self.state_dir.join("volumes");
-        if let Err(e) = sync_volume_dirs(&store, &volumes.declared, &volumes.removed) {
-            eprintln!("roddare: volume error on {}: {e:#}", self.machine);
-            return;
-        }
-        self.reports.lock().unwrap().deleted_volumes = volumes.removed.clone();
-        self.applied.volumes = Some(volumes.clone());
-    }
-
     /// Report and tend one Instance that matches its assignment: restart it if
     /// the back-off allows (domain: [`RestartTracker`]), otherwise leave runc to
     /// it. State comes from `runc list`, so this works across Keeper restarts.
@@ -205,8 +224,8 @@ impl Keeper {
                 // Both are "nothing is running": exited on its own, or runc has
                 // no trace of it at all (its /run records wiped by a reboot, or
                 // a crash between create and stamp). The restart policy decides
-                // when to rebuild either way; `remove` is best-effort, so it is
-                // also the clean-up for a Missing container.
+                // when to rebuild either way; removing a container that is
+                // not there is no error.
                 let exit_code_path = self
                     .state_dir
                     .join("instances")
@@ -298,47 +317,6 @@ impl Keeper {
     }
 }
 
-/// Give every declared Volume a directory in `store` and delete the data of
-/// every removed one — removing a Volume is the explicit act that deletes its
-/// data (story 43).
-///
-/// A directory that is neither is left alone. A Coordinator rebuilt from
-/// nothing (ADR 0003) does not know a Volume until the operator declares it
-/// again, so "not declared" must not mean "removed".
-fn sync_volume_dirs(store: &Path, declared: &[String], removed: &[String]) -> Result<()> {
-    std::fs::create_dir_all(store)
-        .with_context(|| format!("creating volume store {}", store.display()))?;
-    for name in declared {
-        let dir = store.join(name);
-        std::fs::create_dir_all(&dir)
-            .with_context(|| format!("creating Volume directory {}", dir.display()))?;
-    }
-    for name in removed {
-        let dir = store.join(name);
-        match std::fs::remove_dir_all(&dir) {
-            Ok(()) => eprintln!("roddare: removed Volume '{name}' and its data"),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(e)
-                    .with_context(|| format!("removing Volume directory {}", dir.display()));
-            }
-        }
-    }
-    for entry in std::fs::read_dir(store)
-        .with_context(|| format!("reading volume store {}", store.display()))?
-    {
-        let entry = entry?;
-        let name = entry.file_name().to_string_lossy().to_string();
-        if entry.path().is_dir() && !declared.contains(&name) {
-            eprintln!(
-                "roddare: WARNING: {} belongs to no declared Volume; keeping its data",
-                entry.path().display()
-            );
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::{PortForwarding, SharedReports};
@@ -352,6 +330,7 @@ mod tests {
             state_dir.clone(),
             None,
             false,
+            Default::default(),
             SharedReports::default(),
         );
         // Nothing is forwarded already, so the pass leaves the firewall alone.
@@ -371,7 +350,7 @@ mod tests {
             ..Default::default()
         };
         for _ in 0..2 {
-            keeper.reconcile(&assignment).await;
+            keeper.reconcile(&assignment).await.unwrap();
             let reports = keeper.reports.lock().unwrap();
             for name in names {
                 let report = &reports.instances[name];
@@ -382,30 +361,9 @@ mod tests {
             }
         }
         // Removed and declared again, a Service starts without the old back-off.
-        keeper.reconcile(&Assignment::default()).await;
+        keeper.reconcile(&Assignment::default()).await.unwrap();
         assert!(keeper.trackers.is_empty());
         assert!(keeper.reports.lock().unwrap().instances.is_empty());
         std::fs::remove_dir_all(&state_dir).ok();
-    }
-
-    #[test]
-    fn only_an_explicitly_removed_volume_loses_its_data() {
-        let store = std::env::temp_dir().join(format!("roddare-volumes-{}", std::process::id()));
-        for name in ["kept", "removed", "unknown"] {
-            std::fs::create_dir_all(store.join(name)).unwrap();
-            std::fs::write(store.join(name).join("data"), name).unwrap();
-        }
-        let names = |list: &[&str]| list.iter().map(|n| n.to_string()).collect::<Vec<_>>();
-
-        let removed = names(&["removed", "never-existed"]);
-        sync_volume_dirs(&store, &names(&["kept", "new"]), &removed).unwrap();
-
-        assert!(store.join("new").is_dir());
-        assert!(store.join("kept/data").exists());
-        assert!(!store.join("removed").exists());
-        // A rebuilt Coordinator does not know this Volume yet: the operator may
-        // still be declaring it again, so its data stays.
-        assert!(store.join("unknown/data").exists());
-        std::fs::remove_dir_all(&store).unwrap();
     }
 }

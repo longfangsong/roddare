@@ -24,7 +24,7 @@ impl Keeper {
     ///
     /// Each concern is applied independently: a peer route that cannot be
     /// installed must not leave the Machine without NAT or DNS reachability.
-    pub(in crate::application::keeper) fn apply_network(&mut self, assignment: &Assignment) {
+    pub(super) fn apply_network(&mut self, assignment: &Assignment) {
         self.forget_lost_rules();
         let Some(network) = &assignment.network else {
             return;

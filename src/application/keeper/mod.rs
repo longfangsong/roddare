@@ -118,6 +118,10 @@ struct Keeper {
     /// How the Instance of each assigned Service has been faring.
     trackers: HashMap<String, RestartTracker>,
     applied: Applied,
+    /// The DNS responder, once there is a subnet to answer on.
+    responder: Option<DnsResponder>,
+    /// What it answers with, kept up to date by the heartbeat task.
+    dns_entries: dns::Entries,
     reports: SharedReports,
 }
 
@@ -139,6 +143,7 @@ impl Keeper {
         state_dir: PathBuf,
         lan_ipv4: Option<Ipv4Addr>,
         ipv6: bool,
+        dns_entries: dns::Entries,
         reports: SharedReports,
     ) -> Self {
         Self {
@@ -148,6 +153,8 @@ impl Keeper {
             ipv6,
             trackers: HashMap::new(),
             applied: Applied::default(),
+            responder: None,
+            dns_entries,
             reports,
         }
     }
@@ -274,28 +281,13 @@ pub async fn run(cfg: Config) -> Result<()> {
         cfg.state_dir.clone(),
         lan_ipv4,
         lan_ipv6.is_some(),
+        dns_entries,
         reports,
     );
-    let mut responder: Option<DnsResponder> = None;
     loop {
         let assignment = assignments.borrow().clone();
         if let Some(assignment) = assignment {
-            keeper.apply_network(&assignment);
-            // The responder binds the bridge gateway, which only exists once
-            // `apply_network` has brought the bridge up, and moves with it.
-            if let Some(network) = &assignment.network
-                && responder
-                    .as_ref()
-                    .is_none_or(|r| r.subnet_index != network.subnet_index)
-            {
-                responder = Some(DnsResponder::start(
-                    network.subnet_index,
-                    lan_ipv6.is_some(),
-                    &dns_entries,
-                )?);
-            }
-            keeper.apply_volumes(&assignment.volumes);
-            keeper.reconcile(&assignment).await;
+            keeper.reconcile(&assignment).await?;
         }
         tokio::time::sleep(RECONCILE_INTERVAL).await;
     }
