@@ -60,7 +60,7 @@ pub async fn start(cfg: Config) -> Result<LocalAccess> {
         port,
     ));
     let app = router(coord.clone());
-    let scheme = if tls.is_some() { "https" } else { "http" };
+    let scheme = scheme(&tls);
 
     if listen.ip().is_unspecified() && port == COORDINATOR_PORT {
         // The internal listener owns the bridge gateways on port 7777, so the
@@ -112,13 +112,14 @@ async fn listen_on_lan(
     port: u16,
     tls: Option<TlsFiles>,
 ) {
+    let scheme = scheme(&tls);
     let mut bound_v4 = false;
     let mut bound_v6 = false;
     loop {
         if !bound_v4 && let Some(ipv4) = coord.own_lan_ipv4().await {
             let addr = SocketAddr::new(IpAddr::V4(ipv4), port);
             if let Ok(listener) = TcpListener::bind(addr).await {
-                eprintln!("roddare: external LAN listener on http://{addr}");
+                eprintln!("roddare: external LAN listener on {scheme}://{addr}");
                 spawn_external_listener(router.clone(), listener, tls.clone());
                 bound_v4 = true;
             }
@@ -126,7 +127,7 @@ async fn listen_on_lan(
         if !bound_v6 && let Some(ipv6) = coord.own_lan_ipv6().await {
             let addr = SocketAddr::new(IpAddr::V6(ipv6), port);
             if let Ok(listener) = TcpListener::bind(addr).await {
-                eprintln!("roddare: external LAN listener on http://{addr}");
+                eprintln!("roddare: external LAN listener on {scheme}://{addr}");
                 spawn_external_listener(router.clone(), listener, tls.clone());
                 bound_v6 = true;
             }
@@ -173,6 +174,11 @@ async fn listen_on_gateways(coord: CoordinatorAppServiceRef, router: Router) {
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
+}
+
+/// The URL scheme of the external listeners. The internal ones have no TLS.
+fn scheme(tls: &Option<TlsFiles>) -> &'static str {
+    if tls.is_some() { "https" } else { "http" }
 }
 
 /// Format an IP for a URL authority: IPv6 addresses need brackets.

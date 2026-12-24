@@ -191,7 +191,6 @@ pub fn ensure_bridge_with_local_subnets(
     if !device_exists(BRIDGE_NAME)? {
         run_ip(&["link", "add", BRIDGE_NAME, "type", "bridge"])?;
         for &index in &indices {
-            remove_peer_route(index);
             run_ip(&[
                 "addr",
                 "add",
@@ -226,7 +225,6 @@ pub fn ensure_bridge_with_local_subnets(
                     .args(["addr", "flush", "dev", BRIDGE_NAME])
                     .status();
             }
-            remove_peer_route(subnet_index);
             run_ip(&[
                 "addr",
                 "add",
@@ -292,6 +290,9 @@ pub fn ensure_bridge_with_local_subnets(
     let mac = std::fs::read_to_string(&mac_path).with_context(|| format!("reading {mac_path}"))?;
     run_ip(&["link", "set", BRIDGE_NAME, "address", mac.trim()])?;
     run_ip(&["link", "set", BRIDGE_NAME, "up"])?;
+    for &index in &indices {
+        ensure_bridge_route(index, ipv6)?;
+    }
 
     // Forwarding and rp_filter are host-global settings; writing them repeatedly
     // is harmless and self-heals after an operator resets a sysctl.
@@ -321,16 +322,30 @@ pub fn ensure_bridge_with_local_subnets(
     Ok(())
 }
 
-/// Remove the route that led to a subnet through another Machine, before the
-/// subnet's gateway goes on this host's own bridge: the older route would keep
-/// winning over the bridge's. IPv6 needs none of this, because there the bridge's
-/// route has the better metric.
-fn remove_peer_route(index: u8) {
+/// Make a subnet lead to this host's own bridge, which has its gateway by now.
+///
+/// The kernel adds that route together with the address, and only then: if the
+/// route was lost since, to a peer that had the subnet for a while for example,
+/// the address alone does not bring it back.
+fn ensure_bridge_route(index: u8, ipv6: bool) -> Result<()> {
+    // An older route through another Machine would keep winning over the bridge's.
+    // IPv6 needs none of this, because there the bridge's has the better metric.
     // Routes through a next hop have global scope, the bridge's own has link.
     let _ = Command::new("ip")
         .args(["route", "flush", "exact", &subnet_cidr_ipv4(index)])
         .args(["scope", "global"])
         .output();
+    // The same routes as the kernel's, so nothing changes where they exist.
+    let link = ["dev", BRIDGE_NAME, "proto", "kernel"];
+    let (dest, gateway) = (subnet_cidr_ipv4(index), gateway_ipv4_for(index));
+    let route = ["route", "replace", &dest, "scope", "link", "src", &gateway];
+    run_ip(&[&route[..], &link].concat())?;
+    if ipv6 {
+        let dest = subnet_cidr_ipv6(index);
+        let route = ["-6", "route", "replace", &dest, "metric", "256"];
+        run_ip(&[&route[..], &link].concat())?;
+    }
+    Ok(())
 }
 
 /// Make outbound Instance traffic reach networks outside the cluster, and leave

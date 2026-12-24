@@ -693,7 +693,9 @@ fn normalize_url(addr: &str) -> String {
 }
 
 /// Parse `--env` items: `K=V` is a literal value, `K=secret:NAME` references a
-/// Secret, and a JSON object value (`{"secret":"NAME"}`) also references one.
+/// Secret, and a JSON object value (`{"secret":"NAME"}`) also references one. Any
+/// other JSON is a literal, but one that has more beside `secret` could be meant
+/// either way and is refused.
 fn parse_env(items: &[String]) -> Result<BTreeMap<String, EnvValue>> {
     let mut map = BTreeMap::new();
     for item in items {
@@ -710,6 +712,10 @@ fn parse_env(items: &[String]) -> Result<BTreeMap<String, EnvValue>> {
         } else if v.starts_with('{')
             && let Ok(value) = serde_json::from_str::<EnvValue>(v)
         {
+            let object: serde_json::Map<String, serde_json::Value> = serde_json::from_str(v)?;
+            if let Some(field) = object.keys().find(|field| *field != "secret") {
+                bail!("{k}: a reference to a Secret has no field {field:?}");
+            }
             value
         } else {
             EnvValue::Literal(v.to_string())
@@ -887,6 +893,19 @@ fn parse_label_changes(items: &[String]) -> Result<(BTreeMap<String, String>, Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_env_reference_with_more_beside_the_secret_is_refused() {
+        let env = |value: &str| parse_env(&[format!("A={value}")]).map(|mut env| env.remove("A"));
+        let secret = EnvValue::Secret(SecretRef {
+            secret: "pw".to_string(),
+        });
+        assert_eq!(env(r#"{"secret":"pw"}"#).unwrap(), Some(secret));
+        let json = r#"{"level":"debug"}"#;
+        assert_eq!(env(json).unwrap(), Some(json.into()));
+        let refused = env(r#"{"secret":"pw","key":"a"}"#).unwrap_err();
+        assert!(refused.to_string().contains("key"), "{refused}");
+    }
 
     #[test]
     fn label_changes_parse_adds_and_removes() {
