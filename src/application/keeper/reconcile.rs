@@ -126,7 +126,9 @@ impl Keeper {
                     "roddare: replacing Instance of '{svc_name}' on {}",
                     self.machine
                 );
-                let _ = self.remove_instance(svc_name);
+                // Nothing new starts while the old Instance may still be running;
+                // its record stays, so the next pass tries again.
+                self.remove_instance(svc_name)?;
                 trackers.remove(svc_name);
                 self.create_new_instance(spec, shared, trackers).await;
             }

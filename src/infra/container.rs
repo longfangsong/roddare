@@ -131,6 +131,11 @@ pub fn create_and_start_logged(
     log_path: &Path,
     exit_code_path: &Path,
 ) -> Result<()> {
+    // The wait below recognises the new container by its id alone, so one that is
+    // already there would pass for it.
+    if state(spec.service)? != ContainerState::Missing {
+        bail!("a container '{}' already exists", spec.service);
+    }
     let bundle = prepare_bundle(spec)?;
     let config = generate_spec(spec, &bundle.join("resolv.conf"), &bundle.join("hosts"));
     std::fs::write(
@@ -425,14 +430,19 @@ fn open_pty() -> Result<(std::fs::File, std::fs::File)> {
     bail!("tty exec is only supported on Unix")
 }
 
-/// Stop and delete one container, then remove its bundle. Best-effort on stop
-/// (it may already be dead); the unmount must happen before the bundle is
-/// deleted, or `remove_dir_all` would delete the container's files through the
-/// mount point.
+/// Stop and delete one container, then remove its bundle. A container that does
+/// not exist is fine; one that is still there afterwards is an error, and its
+/// bundle is left alone. The unmount must happen before the bundle is deleted, or
+/// `remove_dir_all` would delete the container's files through the mount point.
 pub fn remove(service: &str) -> Result<()> {
     let bundle = bundle_dir(service);
-    // Force covers a container that refuses to stop; "does not exist" is fine.
-    let _ = run_runc_quiet(&["delete", "--force", service], &bundle);
+    let deleted = run_runc_quiet(&["delete", "--force", service]);
+    // What counts is whether it is gone, not what the command said: runc gives up
+    // on a process that does not die, such as one stuck in disk I/O.
+    if state(service)? != ContainerState::Missing {
+        deleted?;
+        bail!("container '{service}' is still there after `runc delete --force`");
+    }
 
     unmount_rootfs(&bundle)?;
     if bundle.exists() {
@@ -720,11 +730,10 @@ fn run_runc(args: &[&str], bundle: &Path) -> Result<()> {
     Ok(())
 }
 
-fn run_runc_quiet(args: &[&str], bundle: &Path) -> Result<()> {
+fn run_runc_quiet(args: &[&str]) -> Result<()> {
     let output = Command::new("runc")
         .args(["--root", RUNC_ROOT])
         .args(args)
-        .current_dir(bundle)
         .output()
         .context("spawning runc")?;
     if !output.status.success() {
