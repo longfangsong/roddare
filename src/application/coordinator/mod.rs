@@ -24,16 +24,18 @@
 //! - [`state_file`]: the Desired state on disk.
 //! - [`streams`]: the streams Keepers hold open, and the commands and log reads
 //!   that travel over them. It knows Machines, not the two states.
+//! - [`views`]: the two states as the command line shows them.
 
 mod http;
 pub mod state_file;
 mod streams;
+mod views;
 
 pub use http::router;
 
 use crate::application::protocol::HeartbeatResponse;
 use crate::domain::coordinator::{
-    self, AccessKeyHash, DesiredState, ObservedState, Refusal, ReservedPort, ServiceStatus,
+    self, AccessKeyHash, DesiredState, ObservedState, Refusal, ReservedPort,
 };
 use crate::domain::{DnsEntry, InstanceReport, PortProtocol, ServiceSpec};
 use crate::infra::network;
@@ -41,8 +43,7 @@ use crate::infra::random::random_token;
 use anyhow::Result;
 use roddare_sdk::{
     AccessKeyCreated, AccessKeyView, COORDINATOR_NAME, Declaration, DeclarationDiff, ExecResult,
-    MachineView, SecretView, ServiceStateView, ServiceView, VolumeState, VolumeView,
-    render_declarations,
+    MachineView, SecretView, ServiceView, VolumeState, VolumeView, render_declarations,
 };
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -51,6 +52,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 use streams::{ExecEvent, KeeperStreams};
 use tokio::sync::mpsc::UnboundedReceiver;
+use views::{machine_view, secret_view, service_view, volume_view};
 
 pub type CoordinatorAppServiceRef = Arc<CoordinatorAppService>;
 
@@ -527,7 +529,7 @@ impl CoordinatorAppService {
         desired
             .services
             .keys()
-            .map(|name| self.service_view(name, &desired, &observed))
+            .map(|name| service_view(name, &desired, &observed, &self.reserved_port))
             .collect()
     }
 
@@ -538,7 +540,12 @@ impl CoordinatorAppService {
             return Err(Refusal::not_found("service", &name).into());
         }
         let observed = self.observed.lock().await;
-        Ok(self.service_view(&name, &desired, &observed))
+        Ok(service_view(
+            &name,
+            &desired,
+            &observed,
+            &self.reserved_port,
+        ))
     }
 
     /// Everything `machine ls` shows. Machines cannot be removed.
@@ -549,16 +556,7 @@ impl CoordinatorAppService {
         desired
             .machines
             .keys()
-            .map(|name| MachineView {
-                name: name.clone(),
-                labels: desired.machines[name].labels.clone(),
-                heartbeat_age_secs: observed.heartbeat_age_secs(name, now),
-                stale: observed.machine_is_stale(name, now),
-                services: desired.service_names_assigned_to(name),
-                subnet_index: desired.machines[name].subnet_index,
-                lan_ipv4: observed.lan_ipv4_of(name).map(|a| a.to_string()),
-                lan_ipv6: observed.lan_ipv6_of(name).map(|a| a.to_string()),
-            })
+            .map(|name| machine_view(name, &desired, &observed, now))
             .collect()
     }
 
@@ -567,67 +565,6 @@ impl CoordinatorAppService {
     /// Persist the Desired state. The caller must hold the `desired` lock.
     async fn save(&self, desired: &DesiredState) -> Result<()> {
         state_file::save(&self.state_path, desired).await
-    }
-
-    /// Project one Service into what the command line shows: its declaration
-    /// plus its status and restart count from the observed state.
-    fn service_view(
-        &self,
-        name: &str,
-        desired: &DesiredState,
-        observed: &ObservedState,
-    ) -> ServiceView {
-        let service = &desired.services[name];
-        let spec = service.spec();
-        let last_exit_reason = service.last_exit_reason(observed);
-        let state = match service.status(desired, observed, &self.reserved_port, Instant::now()) {
-            ServiceStatus::Waiting { reason } => ServiceStateView::Waiting { reason },
-            ServiceStatus::Unknown => ServiceStateView::Unknown,
-            ServiceStatus::Starting => ServiceStateView::Starting,
-            ServiceStatus::Pulling => ServiceStateView::Pulling,
-            ServiceStatus::Running => ServiceStateView::Running,
-            ServiceStatus::Restarting => ServiceStateView::Restarting {
-                last_exit_reason: last_exit_reason.clone(),
-            },
-        };
-        // The count outlives the exit: it stays visible while the Instance runs.
-        let restarts = service.restart_count(observed).unwrap_or(0);
-        ServiceView {
-            name: spec.name.clone(),
-            image: spec.image.clone(),
-            command: spec.command.clone(),
-            env: spec.env.clone(),
-            user: spec.user.clone(),
-            on: spec.on.clone(),
-            constraints: spec.constraints.clone(),
-            ports: spec.ports.clone(),
-            mounts: spec.mounts.clone(),
-            files: spec.files.clone(),
-            cap_add: spec.cap_add.clone(),
-            machine: service.machine().map(str::to_string),
-            state,
-            restarts,
-            last_exit_reason,
-        }
-    }
-}
-
-/// Project one Volume into what `volume ls` shows.
-fn volume_view(name: &str, desired: &DesiredState) -> VolumeView {
-    VolumeView {
-        name: name.to_string(),
-        machine: desired.volumes[name].machine.clone(),
-        users: desired.volume_users(name),
-        state: desired.volumes[name].state,
-    }
-}
-
-/// Project one Secret into what `secret ls` shows: its name and users, never its
-/// value.
-fn secret_view(name: &str, desired: &DesiredState) -> SecretView {
-    SecretView {
-        name: name.to_string(),
-        users: desired.secret_users(name),
     }
 }
 
