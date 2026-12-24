@@ -375,4 +375,6 @@ client.delete_declarations(file_bytes).await?;
 let yaml = client.desired_state().await?;
 ```
 
-错误类型区分 `Error::Unreachable`（连不上 Coordinator）与 `Error::Api { status, message }`（API 拒绝）。
+错误类型区分 `Error::Unreachable`（连不上 Coordinator）、`Error::Api { status, message }`（API 拒绝）、`Error::Decode`（读不懂响应）与 `Error::InvalidName`（名字为空、`.` 或 `..`，请求没有发出）。连接最多等 10 秒。
+
+Coordinator 比 SDK 新时，SDK 不认识的 Service 状态读作 `ServiceStateView::Other`。

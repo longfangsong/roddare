@@ -7,10 +7,11 @@
 
 use base64::Engine as _;
 use futures_util::StreamExt as _;
-use reqwest::Method;
+use reqwest::{Method, Url};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 /// The reserved cluster-internal name of the Coordinator (PRD 0003).
 pub const COORDINATOR_NAME: &str = "coordinator";
@@ -22,6 +23,9 @@ pub const COORDINATOR_PORT: u16 = 7777;
 pub const IN_CLUSTER_URL: &str = "http://coordinator.roddare:7777";
 /// The current API version prefix.
 pub const API_VERSION: &str = "v1";
+
+/// How long the Coordinator may take to accept a connection.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 // ---- Declarations ----------------------------------------------------------
 
@@ -292,6 +296,9 @@ pub enum ServiceStateView {
     Restarting {
         last_exit_reason: Option<String>,
     },
+    /// A state this version of the SDK does not know, from a newer Coordinator.
+    #[serde(other)]
+    Other,
 }
 
 /// Whether a Volume can be used, or is on its way out.
@@ -548,6 +555,8 @@ pub enum Error {
     Api { status: u16, message: String },
     /// The response could not be read.
     Decode(String),
+    /// Nothing can have this name, so nothing was sent.
+    InvalidName(String),
 }
 
 impl std::fmt::Display for Error {
@@ -558,11 +567,33 @@ impl std::fmt::Display for Error {
             }
             Error::Api { status, message } => write!(f, "HTTP {status}: {message}"),
             Error::Decode(message) => write!(f, "invalid Coordinator response: {message}"),
+            Error::InvalidName(name) => write!(f, "{name:?} is not a usable name"),
         }
     }
 }
 
 impl std::error::Error for Error {}
+
+/// What went wrong and every reason below it. reqwest's own message stops at
+/// "error sending request", whatever kept it from being sent.
+fn explain(error: reqwest::Error) -> String {
+    let error = error.without_url();
+    let mut message = error.to_string();
+    let mut source = std::error::Error::source(&error);
+    while let Some(cause) = source {
+        message.push_str(&format!(": {cause}"));
+        source = cause.source();
+    }
+    message
+}
+
+fn decode_error(error: reqwest::Error) -> Error {
+    Error::Decode(explain(error))
+}
+
+fn http_client() -> reqwest::ClientBuilder {
+    reqwest::Client::builder().connect_timeout(CONNECT_TIMEOUT)
+}
 
 /// A client of the Coordinator's programmatic interface.
 #[derive(Clone)]
@@ -586,7 +617,9 @@ impl Client {
             format!("http://{url}")
         };
         Client {
-            http: reqwest::Client::new(),
+            http: http_client()
+                .build()
+                .expect("the default TLS configuration is usable"),
             base: base.trim_end_matches('/').to_string(),
             access_key: None,
         }
@@ -601,91 +634,97 @@ impl Client {
     /// Trust the given PEM certificate in addition to the system roots.
     pub fn certificate_pem(mut self, pem: &[u8]) -> Result<Self, Error> {
         let cert = reqwest::Certificate::from_pem(pem)
-            .map_err(|e| Error::Decode(format!("invalid certificate: {e}")))?;
-        let http = reqwest::Client::builder()
+            .map_err(|e| Error::Decode(format!("invalid certificate: {}", explain(e))))?;
+        let http = http_client()
             .add_root_certificate(cert)
             .build()
-            .map_err(|e| Error::Decode(format!("building HTTP client: {e}")))?;
+            .map_err(|e| Error::Decode(format!("building HTTP client: {}", explain(e))))?;
         self.http = http;
         Ok(self)
     }
 
-    fn request(&self, method: Method, path: &str) -> reqwest::RequestBuilder {
-        let mut req = self.http.request(method, format!("{}{path}", self.base));
+    /// The address of the resource at `path`, one entry per segment. A name in it
+    /// stays one segment whatever it contains: a `/` or `?` is escaped.
+    fn url(&self, path: &[&str]) -> Result<Url, Error> {
+        let unreachable = |message: String| Error::Unreachable {
+            url: self.base.clone(),
+            message,
+        };
+        // These have a meaning of their own in a URL and cannot be escaped.
+        if let Some(name) = path.iter().find(|name| matches!(**name, "" | "." | "..")) {
+            return Err(Error::InvalidName(name.to_string()));
+        }
+        let mut url = Url::parse(&self.base).map_err(|e| unreachable(e.to_string()))?;
+        url.path_segments_mut()
+            .map_err(|()| unreachable("not an HTTP address".to_string()))?
+            .pop_if_empty()
+            .extend(["api", API_VERSION])
+            .extend(path);
+        Ok(url)
+    }
+
+    fn request(&self, method: Method, url: Url) -> reqwest::RequestBuilder {
+        let mut req = self.http.request(method, url);
         if let Some(key) = &self.access_key {
             req = req.bearer_auth(key);
         }
         req
     }
 
-    async fn send(&self, method: Method, path: &str) -> Result<reqwest::Response, Error> {
-        let resp = self
-            .request(method, path)
-            .send()
-            .await
-            .map_err(|e| Error::Unreachable {
-                url: self.base.clone(),
-                message: e.to_string(),
-            })?;
-        if resp.status().is_success() {
+    /// Send a request and return the answer, if it is a successful one.
+    async fn send(&self, req: reqwest::RequestBuilder) -> Result<reqwest::Response, Error> {
+        let resp = req.send().await.map_err(|e| Error::Unreachable {
+            url: self.base.clone(),
+            message: explain(e),
+        })?;
+        let status = resp.status();
+        if status.is_success() {
             return Ok(resp);
         }
-        Err(Self::api_error(resp).await)
-    }
-
-    async fn api_error(resp: reqwest::Response) -> Error {
-        let status = resp.status().as_u16();
-        let status_text = resp.status();
         let message = resp
             .json::<ErrorResponse>()
             .await
             .map(|e| e.error)
-            .unwrap_or_else(|_| format!("HTTP {status_text}"));
-        Error::Api { status, message }
+            .unwrap_or_else(|_| format!("HTTP {status}"));
+        Err(Error::Api {
+            status: status.as_u16(),
+            message,
+        })
     }
 
-    async fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, Error> {
-        let resp = self.send(Method::GET, path).await?;
-        resp.json().await.map_err(|e| Error::Decode(e.to_string()))
+    async fn get_json<T: DeserializeOwned>(&self, path: &[&str]) -> Result<T, Error> {
+        let resp = self
+            .send(self.request(Method::GET, self.url(path)?))
+            .await?;
+        resp.json().await.map_err(decode_error)
+    }
+
+    async fn delete(&self, path: &[&str]) -> Result<(), Error> {
+        self.send(self.request(Method::DELETE, self.url(path)?))
+            .await?;
+        Ok(())
     }
 
     async fn send_json<T: DeserializeOwned>(
         &self,
         method: Method,
-        path: &str,
+        path: &[&str],
         body: &impl Serialize,
     ) -> Result<T, Error> {
         let resp = self
-            .request(method, path)
-            .json(body)
-            .send()
-            .await
-            .map_err(|e| Error::Unreachable {
-                url: self.base.clone(),
-                message: e.to_string(),
-            })?;
-        if !resp.status().is_success() {
-            return Err(Self::api_error(resp).await);
-        }
-        resp.json().await.map_err(|e| Error::Decode(e.to_string()))
+            .send(self.request(method, self.url(path)?).json(body))
+            .await?;
+        resp.json().await.map_err(decode_error)
     }
 
     /// Post a declaration file (YAML or JSON) and return the response.
-    async fn send_declarations(&self, path: &str, file: &[u8]) -> Result<reqwest::Response, Error> {
-        let resp = self
-            .request(Method::POST, path)
-            .header("content-type", "application/yaml")
-            .body(file.to_vec())
-            .send()
-            .await
-            .map_err(|e| Error::Unreachable {
-                url: self.base.clone(),
-                message: e.to_string(),
-            })?;
-        if resp.status().is_success() {
-            return Ok(resp);
-        }
-        Err(Self::api_error(resp).await)
+    async fn send_declarations(&self, url: Url, file: &[u8]) -> Result<reqwest::Response, Error> {
+        self.send(
+            self.request(Method::POST, url)
+                .header("content-type", "application/yaml")
+                .body(file.to_vec()),
+        )
+        .await
     }
 
     // ---- Declaration files ----
@@ -697,60 +736,40 @@ impl Client {
         file: &[u8],
         dry_run: bool,
     ) -> Result<DeclarationDiff, Error> {
-        let path = if dry_run {
-            "/api/v1/apply?dry_run=true"
-        } else {
-            "/api/v1/apply"
-        };
-        let resp = self.send_declarations(path, file).await?;
-        resp.json().await.map_err(|e| Error::Decode(e.to_string()))
+        let mut url = self.url(&["apply"])?;
+        if dry_run {
+            url.set_query(Some("dry_run=true"));
+        }
+        let resp = self.send_declarations(url, file).await?;
+        resp.json().await.map_err(decode_error)
     }
 
     /// Remove what a declaration file names.
     pub async fn delete_declarations(&self, file: &[u8]) -> Result<(), Error> {
-        self.send_declarations("/api/v1/delete", file).await?;
+        self.send_declarations(self.url(&["delete"])?, file).await?;
         Ok(())
     }
 
     /// The whole Desired state as a declaration file.
     pub async fn desired_state(&self) -> Result<String, Error> {
-        let resp = self.send(Method::GET, "/api/v1/desired-state").await?;
-        resp.text().await.map_err(|e| Error::Decode(e.to_string()))
-    }
-
-    async fn send_empty(
-        &self,
-        method: Method,
-        path: &str,
-        body: &impl Serialize,
-    ) -> Result<(), Error> {
         let resp = self
-            .request(method, path)
-            .json(body)
-            .send()
-            .await
-            .map_err(|e| Error::Unreachable {
-                url: self.base.clone(),
-                message: e.to_string(),
-            })?;
-        if resp.status().is_success() {
-            return Ok(());
-        }
-        Err(Self::api_error(resp).await)
+            .send(self.request(Method::GET, self.url(&["desired-state"])?))
+            .await?;
+        resp.text().await.map_err(decode_error)
     }
 
     // ---- Services ----
 
     pub async fn service_list(&self) -> Result<Vec<ServiceView>, Error> {
-        self.get_json("/api/v1/services").await
+        self.get_json(&["services"]).await
     }
 
     pub async fn service_get(&self, name: &str) -> Result<ServiceView, Error> {
-        self.get_json(&format!("/api/v1/services/{name}")).await
+        self.get_json(&["services", name]).await
     }
 
     pub async fn service_create(&self, spec: &ServiceSpec) -> Result<ServiceView, Error> {
-        self.send_json(Method::POST, "/api/v1/services", spec).await
+        self.send_json(Method::POST, &["services"], spec).await
     }
 
     pub async fn service_update(
@@ -758,14 +777,11 @@ impl Client {
         name: &str,
         spec: &ServiceSpec,
     ) -> Result<ServiceView, Error> {
-        self.send_json(Method::PUT, &format!("/api/v1/services/{name}"), spec)
-            .await
+        self.send_json(Method::PUT, &["services", name], spec).await
     }
 
     pub async fn service_delete(&self, name: &str) -> Result<(), Error> {
-        self.send(Method::DELETE, &format!("/api/v1/services/{name}"))
-            .await?;
-        Ok(())
+        self.delete(&["services", name]).await
     }
 
     /// Read a Service's logs. `previous` selects the Instance before the
@@ -776,20 +792,15 @@ impl Client {
         previous: bool,
         tail: Option<usize>,
     ) -> Result<String, Error> {
-        let mut path = format!("/api/v1/services/{name}/logs");
-        let mut query = Vec::new();
+        let mut url = self.url(&["services", name, "logs"])?;
         if previous {
-            query.push("previous=true".to_string());
+            url.query_pairs_mut().append_pair("previous", "true");
         }
         if let Some(tail) = tail {
-            query.push(format!("tail={tail}"));
+            url.query_pairs_mut().append_pair("tail", &tail.to_string());
         }
-        if !query.is_empty() {
-            path.push('?');
-            path.push_str(&query.join("&"));
-        }
-        let resp = self.send(Method::GET, &path).await?;
-        resp.text().await.map_err(|e| Error::Decode(e.to_string()))
+        let resp = self.send(self.request(Method::GET, url)).await?;
+        resp.text().await.map_err(decode_error)
     }
 
     /// Read a Service's current logs (all retained lines).
@@ -800,7 +811,7 @@ impl Client {
     pub async fn service_exec(&self, name: &str, command: &[String]) -> Result<ExecResult, Error> {
         self.send_json(
             Method::POST,
-            &format!("/api/v1/services/{name}/exec"),
+            &["services", name, "exec"],
             &ExecRequest {
                 command: command.to_vec(),
             },
@@ -819,6 +830,8 @@ impl Client {
         mut stdin: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
         mut on_output: impl FnMut(ExecStreamKind, Vec<u8>),
     ) -> Result<i32, Error> {
+        let mut url = self.url(&["services", name, "exec", "stream"])?;
+        url.set_query(Some(if tty { "tty=true" } else { "tty=false" }));
         let (body_tx, body_rx) = tokio::sync::mpsc::unbounded_channel::<bytes::Bytes>();
         let mut start = serde_json::to_vec(&ExecRequest {
             command: command.to_vec(),
@@ -841,26 +854,16 @@ impl Client {
                 .await
                 .map(|chunk| (Ok::<_, std::io::Error>(chunk), rx))
         });
-        let path = format!(
-            "/api/v1/services/{name}/exec/stream?tty={}",
-            if tty { "true" } else { "false" }
-        );
         let resp = self
-            .request(Method::POST, &path)
-            .body(reqwest::Body::wrap_stream(body_stream))
-            .send()
-            .await
-            .map_err(|e| Error::Unreachable {
-                url: self.base.clone(),
-                message: e.to_string(),
-            })?;
-        if !resp.status().is_success() {
-            return Err(Self::api_error(resp).await);
-        }
+            .send(
+                self.request(Method::POST, url)
+                    .body(reqwest::Body::wrap_stream(body_stream)),
+            )
+            .await?;
         let mut stream = resp.bytes_stream();
         let mut buffer = Vec::new();
         while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|e| Error::Decode(e.to_string()))?;
+            let chunk = chunk.map_err(decode_error)?;
             buffer.extend_from_slice(&chunk);
             while let Some(pos) = buffer.iter().position(|b| *b == b'\n') {
                 let line: Vec<u8> = buffer.drain(..=pos).collect();
@@ -902,7 +905,7 @@ impl Client {
     // ---- Machines ----
 
     pub async fn machine_list(&self) -> Result<Vec<MachineView>, Error> {
-        self.get_json("/api/v1/machines").await
+        self.get_json(&["machines"]).await
     }
 
     pub async fn machine_label(
@@ -911,24 +914,23 @@ impl Client {
         add: BTreeMap<String, String>,
         remove: Vec<String>,
     ) -> Result<(), Error> {
-        self.send_empty(
-            Method::POST,
-            &format!("/api/v1/machines/{machine}/labels"),
-            &LabelsRequest { add, remove },
-        )
-        .await
+        let url = self.url(&["machines", machine, "labels"])?;
+        let labels = LabelsRequest { add, remove };
+        self.send(self.request(Method::POST, url).json(&labels))
+            .await?;
+        Ok(())
     }
 
     // ---- Volumes ----
 
     pub async fn volume_list(&self) -> Result<Vec<VolumeView>, Error> {
-        self.get_json("/api/v1/volumes").await
+        self.get_json(&["volumes"]).await
     }
 
     pub async fn volume_create(&self, name: &str, machine: &str) -> Result<VolumeView, Error> {
         self.send_json(
             Method::POST,
-            "/api/v1/volumes",
+            &["volumes"],
             &VolumeRequest {
                 name: name.to_string(),
                 machine: machine.to_string(),
@@ -938,25 +940,23 @@ impl Client {
     }
 
     pub async fn volume_delete(&self, name: &str) -> Result<(), Error> {
-        self.send(Method::DELETE, &format!("/api/v1/volumes/{name}"))
-            .await?;
-        Ok(())
+        self.delete(&["volumes", name]).await
     }
 
     // ---- Secrets ----
 
     pub async fn secret_list(&self) -> Result<Vec<SecretView>, Error> {
-        self.get_json("/api/v1/secrets").await
+        self.get_json(&["secrets"]).await
     }
 
     pub async fn secret_get(&self, name: &str) -> Result<SecretView, Error> {
-        self.get_json(&format!("/api/v1/secrets/{name}")).await
+        self.get_json(&["secrets", name]).await
     }
 
     pub async fn secret_create(&self, name: &str, value: &str) -> Result<SecretView, Error> {
         self.send_json(
             Method::POST,
-            "/api/v1/secrets",
+            &["secrets"],
             &SecretRequest {
                 name: name.to_string(),
                 value: value.to_string(),
@@ -968,7 +968,7 @@ impl Client {
     pub async fn secret_update(&self, name: &str, value: &str) -> Result<SecretView, Error> {
         self.send_json(
             Method::PUT,
-            &format!("/api/v1/secrets/{name}"),
+            &["secrets", name],
             &SecretRequest {
                 name: name.to_string(),
                 value: value.to_string(),
@@ -978,21 +978,19 @@ impl Client {
     }
 
     pub async fn secret_delete(&self, name: &str) -> Result<(), Error> {
-        self.send(Method::DELETE, &format!("/api/v1/secrets/{name}"))
-            .await?;
-        Ok(())
+        self.delete(&["secrets", name]).await
     }
 
     // ---- Access keys ----
 
     pub async fn key_list(&self) -> Result<Vec<AccessKeyView>, Error> {
-        self.get_json("/api/v1/keys").await
+        self.get_json(&["keys"]).await
     }
 
     pub async fn key_create(&self, name: &str) -> Result<AccessKeyCreated, Error> {
         self.send_json(
             Method::POST,
-            "/api/v1/keys",
+            &["keys"],
             &AccessKeyRequest {
                 name: name.to_string(),
             },
@@ -1001,9 +999,7 @@ impl Client {
     }
 
     pub async fn key_revoke(&self, name: &str) -> Result<(), Error> {
-        self.send(Method::DELETE, &format!("/api/v1/keys/{name}"))
-            .await?;
-        Ok(())
+        self.delete(&["keys", name]).await
     }
 }
 
@@ -1079,6 +1075,67 @@ cap_add: [SYS_NICE]
             parse_declarations(exported.as_bytes()).unwrap(),
             declarations
         );
+    }
+
+    #[test]
+    fn a_service_state_from_a_newer_coordinator_can_still_be_read() {
+        let read = |json| serde_json::from_str::<ServiceStateView>(json).unwrap();
+        assert!(matches!(
+            read(r#"{"kind":"draining","since":3}"#),
+            ServiceStateView::Other
+        ));
+        assert!(matches!(
+            read(r#"{"kind":"unknown"}"#),
+            ServiceStateView::Unknown
+        ));
+    }
+
+    #[test]
+    fn a_name_stays_one_segment_of_the_address() {
+        let url = |base: &str, name| {
+            let url = Client::at(base).url(&["services", name])?;
+            Ok::<_, Error>(url.to_string())
+        };
+        assert_eq!(
+            url("coordinator:7777", "web").unwrap(),
+            "http://coordinator:7777/api/v1/services/web"
+        );
+        assert_eq!(
+            url("https://example.com/cluster/", "web").unwrap(),
+            "https://example.com/cluster/api/v1/services/web"
+        );
+        for (name, escaped) in [
+            ("../volumes/data", "..%2Fvolumes%2Fdata"),
+            ("web?x=1", "web%3Fx=1"),
+            ("web#1", "web%231"),
+            ("%2e%2e", "%252e%252e"),
+        ] {
+            assert_eq!(
+                url("http://c", name).unwrap(),
+                format!("http://c/api/v1/services/{escaped}")
+            );
+        }
+        for name in ["", ".", ".."] {
+            let refused = url("http://c", name);
+            assert!(matches!(refused, Err(Error::InvalidName(_))), "{name:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_coordinator_says_why() {
+        // A port that was just free: nothing listens on it.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .unwrap()
+            .port();
+        let error = Client::at(&format!("127.0.0.1:{port}"))
+            .service_list()
+            .await
+            .unwrap_err();
+        let Error::Unreachable { message, .. } = error else {
+            panic!("{error}");
+        };
+        assert!(message.contains("refused"), "{message}");
     }
 
     #[test]
