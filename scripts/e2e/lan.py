@@ -10,7 +10,7 @@ images it finds in RODDARE_E2E_IMAGES, or those `images` names, pulled beforehan
 """
 
 import subprocess
-from typing import Dict, List, Sequence
+from typing import Dict, Sequence
 
 import lib
 
@@ -31,7 +31,7 @@ mount --rbind /run/cgroup /sys/fs/cgroup
 echo ready
 exec sleep infinity"""
 
-_holders: List[subprocess.Popen] = []
+_holders: Dict[str, subprocess.Popen] = {}
 
 
 def _ip(*args: str) -> None:
@@ -45,10 +45,15 @@ def _on_switch(*args: str) -> None:
 def _remove() -> None:
     # After the cleanup of lib, which still has to get into the Machines. A
     # namespace goes with the last process in it, and its interfaces with it.
-    for holder in _holders:
-        holder.kill()
-        holder.wait()
+    for name in list(_holders):
+        _remove_machine(name)
     _remove_lan()
+
+
+def _remove_machine(name: str) -> None:
+    holder = _holders.pop(name)
+    holder.kill()
+    holder.wait()
 
 
 def _remove_lan() -> None:
@@ -75,7 +80,7 @@ def _add_machine(name: str) -> None:
         # is no way in to remove the Instances.
         start_new_session=True,
     )
-    _holders.append(holder)
+    _holders[name] = holder
     if holder.stdout.readline() != "ready\n":
         lib.fail(f"could not set up Machine {name}")
     lib.ENTER[name] = ["nsenter", "--target", str(holder.pid), "--net", "--mount"]
@@ -126,3 +131,26 @@ def unplug(name: str) -> None:
 
 def plug_back(name: str) -> None:
     _on_switch("link", "set", name, "up")
+
+
+def move(name: str, ipv4: str) -> None:
+    """Give a Machine another address on the LAN. Its Keeper only looks when it starts."""
+    lib.run_on(name, "ip", "addr", "del", f"{IPV4[name]}/24", "dev", "eth0")
+    IPV4[name] = ipv4
+    lib.run_on(name, "ip", "addr", "add", f"{ipv4}/24", "dev", "eth0")
+    lib.run_on(name, "ip", "route", "replace", "default", "via", HOST)
+    # The others would find it at the old one until their neighbour entry expires.
+    for other in IPV4:
+        lib.run_on(other, "ip", "neigh", "flush", "dev", "eth0")
+
+
+def reboot(name: str, keeper: subprocess.Popen) -> None:
+    """Take away what a Machine loses when it restarts: every process, its network and
+    /run. Its disk stays. Nothing starts the Keeper again."""
+    keeper.kill()
+    keeper.wait()
+    for service in lib.runc("list", "--quiet", machine=name).stdout.split():
+        lib.runc("delete", "--force", service, machine=name)
+    _on_switch("link", "del", name)
+    _remove_machine(name)
+    _add_machine(name)

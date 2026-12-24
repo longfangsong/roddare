@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
-"""Scenario: a Machine that stopped sending heartbeats is not trusted with new
-Services, and a restarted Coordinator does not make its Services' names vanish."""
+"""Scenario: a Machine that is cut off from the LAN is not trusted with new Services,
+and a restarted Coordinator does not make its Services' names vanish."""
 
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import lan
 import lib
 
 
 def main() -> None:
     print("=== a Machine goes silent, then the Coordinator restarts ===")
-    m2 = lib.boot_two_machines()
+    lan.boot(images=["nginx:alpine"])
     nginx = ["--image", "nginx:alpine"]
     lib.roddare("service", "run", "caller", *nginx, "--on", "m1")
     # DNS names have no case; Service names do.
@@ -21,10 +22,11 @@ def main() -> None:
         lib.wait_service_state(service, "running", 60)
     address = lib.instance_ipv4("Far")
     lib.retry(20, "Far resolves", lambda: lib.resolve_in("caller", "Far") == address)
+    lib.retry(20, "caller reaches Far", lambda: lib.reaches("caller", "http://Far/"))
     print("PASS: a Service with a capital in its name resolves")
 
-    m2.terminate()
-    m2.wait(timeout=10)
+    far = lib.running_instance("Far")
+    lan.unplug("m2")
     lib.wait_service_state("Far", "unknown", 30)
     print("PASS: a Service on a silent Machine is not called running")
 
@@ -46,9 +48,12 @@ def main() -> None:
         lib.fail("Far no longer resolves after the Coordinator restarted")
     print("PASS: the restarted Coordinator did not make a running Service's name vanish")
 
-    lib.join_machine("m2")
+    lan.plug_back("m2")
     lib.wait_service_state("pinned", "running", 60)
     lib.wait_service_state("Far", "running", 10)
+    if lib.instance("Far") != far:
+        lib.fail("Far was replaced though it never stopped")
+    lib.retry(20, "caller reaches Far again", lambda: lib.reaches("caller", "http://Far/"))
     print("PASS: the Machine came back and took what waited for it")
 
 

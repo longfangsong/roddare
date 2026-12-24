@@ -28,13 +28,11 @@ class Outside(http.server.BaseHTTPRequestHandler):
 
 
 def get(url: str) -> bool:
-    """Whether `caller`, on m1, gets an answer."""
-    wget = ["exec", "caller", "wget", "-qO", "/dev/null", "-T", "2", url]
-    return lib.runc(*wget, machine="m1", check=False).returncode == 0
+    return lib.reaches("caller", url)
 
 
-def addresses(service: str, machine: str) -> dict:
-    out = lib.runc("exec", service, "ip", "-o", "addr", "show", "eth0", machine=machine).stdout
+def addresses(service: str) -> dict:
+    out = lib.exec_in(service, "ip", "-o", "addr", "show", "eth0").stdout
     fields = [line.split() for line in out.splitlines()]
     return {f[2]: f[3].split("/")[0] for f in fields if "scope link" not in " ".join(f)}
 
@@ -47,7 +45,7 @@ def main() -> None:
     lib.roddare("service", "run", "web", *nginx, "--on", "m2", "--port", "80")
     for service in ("caller", "web"):
         lib.wait_service_state(service, "running", 60)
-    caller, web = addresses("caller", "m1"), addresses("web", "m2")
+    caller, web = addresses("caller"), addresses("web")
 
     # Count what comes in from the LAN on m2 and still says it is from caller.
     lib.run_on("m2", "nft", "add table inet e2e")
@@ -77,17 +75,17 @@ def main() -> None:
         lib.fail(f"a server outside the cluster was asked by {CLIENTS}, not by m1")
     print("PASS: beyond the cluster it goes by its Machine's address")
 
-    running = lib.running_instance("web", "m2")
+    running = lib.running_instance("web")
     lan.unplug("m2")
     if get(f"http://{web['inet']}/"):
         lib.fail("web answers though m2's cable is pulled")
     lib.wait_service_state("web", "unknown", 30)
-    if lib.instance("web", "m2") != running:
+    if lib.instance("web") != running:
         lib.fail("the Instance did not keep running on the Machine that was cut off")
     lan.plug_back("m2")
     lib.wait_service_state("web", "running", 40)
     lib.retry(20, "caller reaches web again", lambda: get("http://web/"))
-    if lib.instance("web", "m2") != running:
+    if lib.instance("web") != running:
         lib.fail("the Instance was replaced when its Machine came back")
     print("PASS: a Machine that was cut off keeps its Instance and is found again")
 

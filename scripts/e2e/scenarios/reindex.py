@@ -8,12 +8,13 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import lan
 import lib
 
 
 def main() -> None:
     print("=== Machines are handed other subnets while their Keepers run ===")
-    m2 = lib.boot_two_machines()
+    m2 = lan.boot(images=["nginx:alpine"])["m2"]
     lib.roddare("service", "run", "on-m1", "--image", "nginx:alpine", "--on", "m1")
     lib.roddare(
         "service", "run", "on-m2", "--image", "nginx:alpine", "--on", "m2", "--port", "80"
@@ -41,14 +42,19 @@ def main() -> None:
         lib.fail("m2's Keeper stopped")
     print("PASS: both Instances were replaced on their Machine's new subnet")
 
+    def reaches(caller: str, callee: str) -> bool:
+        # The callee's Machine has to find its Instance for a packet from outside, and
+        # not know it already from what the Instance sent.
+        machine = lib.service(callee)["machine"]
+        for family in ("-4", "-6"):
+            lib.run_on(machine, "ip", family, "neigh", "flush", "dev", "roddare0")
+        # By name leads to the IPv6 address.
+        urls = (f"http://{callee}/", f"http://{lib.instance_ipv4(callee)}/")
+        return all(lib.reaches(caller, url) for url in urls)
+
     for caller, callee in (("on-m1", "on-m2"), ("on-m2", "on-m1")):
-        lib.retry(
-            30,
-            f"{caller} reaches {callee} by name",
-            lambda: "nginx"
-            in lib.runc("exec", caller, "wget", "-qO-", "-T", "2", f"http://{callee}/").stdout,
-        )
-    print("PASS: they reach each other by name, through the DNS responders' new addresses")
+        lib.retry(30, f"{caller} reaches {callee}", lambda: reaches(caller, callee))
+    print("PASS: they reach each other by name across the LAN, through the DNS responders' new addresses")
 
     url = f"http://{lib.lan_ipv4('m2')}/"
     lib.retry(20, "the Machine port follows", lambda: b"nginx" in lib.fetch(url))

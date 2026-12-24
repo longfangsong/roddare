@@ -20,7 +20,7 @@ import time
 import traceback
 import urllib.request
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Tuple, Union
+from typing import Callable, Dict, Iterator, List, Optional, Tuple, Union
 
 E2E_DIR = Path(__file__).resolve().parent
 BIN = Path(
@@ -272,18 +272,28 @@ def wait_output(name: str, line: str, timeout_secs: float = 60) -> None:
     )
 
 
-def instance(service: str, machine: str = "") -> Optional[Tuple[int, str]]:
+def _containers() -> Iterator[Tuple[str, dict]]:
+    """Every container runc has a record of, and the Machine it is on."""
+    # Without its directory runc lists nothing but an error: a Machine that has just
+    # booted has none.
+    listing = f"[ ! -d {RUNC_ROOT} ] || runc --root {RUNC_ROOT} list --format json"
+    for machine in ENTER or [""]:
+        for entry in json.loads(run_on(machine, "sh", "-c", listing).stdout or "[]") or []:
+            yield machine, entry
+
+
+def instance(service: str) -> Optional[Tuple[int, str]]:
     """What identifies a Service's running Instance: its process id and when it
     was created. None while nothing runs."""
-    for entry in json.loads(runc("list", "--format", "json", machine=machine).stdout) or []:
+    for _, entry in _containers():
         if entry["id"] == service and entry["status"] == "running":
             return entry["pid"], entry["created"]
     return None
 
 
-def running_instance(service: str, machine: str = "") -> Tuple[int, str]:
+def running_instance(service: str) -> Tuple[int, str]:
     """Like `instance`, but a Service with nothing running fails the scenario."""
-    found = instance(service, machine)
+    found = instance(service)
     if found is None:
         fail(f"runc has no running Instance of {service}")
     return found
@@ -291,8 +301,18 @@ def running_instance(service: str, machine: str = "") -> Tuple[int, str]:
 
 def instance_exists(service: str) -> bool:
     """Whether runc still has any record of a Service's Instance."""
-    entries = json.loads(runc("list", "--format", "json").stdout) or []
-    return any(entry["id"] == service for entry in entries)
+    return any(entry["id"] == service for _, entry in _containers())
+
+
+def exec_in(service: str, *cmd: str, check: bool = True) -> subprocess.CompletedProcess:
+    """Run a command in a Service's Instance, on whichever Machine that is."""
+    machine = next((m for m, entry in _containers() if entry["id"] == service), "")
+    return runc("exec", service, *cmd, machine=machine, check=check)
+
+
+def reaches(service: str, url: str) -> bool:
+    """Whether a Service's Instance, which needs wget, gets an answer from `url`."""
+    return exec_in(service, "wget", "-qO", "/dev/null", "-T", "2", url, check=False).returncode == 0
 
 
 def boot_two_machines() -> subprocess.Popen:
@@ -345,7 +365,7 @@ def fetch(url: str) -> bytes:
 
 def resolve_in(service: str, name: str) -> str:
     """What `name` resolves to inside a Service's Instance, or ""."""
-    out = runc("exec", service, "getent", "ahostsv4", name, check=False).stdout.split()
+    out = exec_in(service, "getent", "ahostsv4", name, check=False).stdout.split()
     return out[0] if out else ""
 
 
