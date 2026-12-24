@@ -186,6 +186,8 @@ pub fn ensure_bridge_with_local_subnets(
     // being DNATed to the old Instance. Clean them up once on startup.
     remove_legacy_iptables_rules();
     let indices = local_indices(subnet_index, local_subnets);
+    // The IPv6 gateways skip duplicate address detection (`nodad`): until it is
+    // over, neither the DNS responder nor the Coordinator can bind them.
     if !device_exists(BRIDGE_NAME)? {
         run_ip(&["link", "add", BRIDGE_NAME, "type", "bridge"])?;
         for &index in &indices {
@@ -205,6 +207,7 @@ pub fn ensure_bridge_with_local_subnets(
                     &format!("{}/64", gateway_ipv6_for(index)),
                     "dev",
                     BRIDGE_NAME,
+                    "nodad",
                 ])?;
             }
         }
@@ -256,6 +259,7 @@ pub fn ensure_bridge_with_local_subnets(
                     &format!("{gateway_ipv6}/64"),
                     "dev",
                     BRIDGE_NAME,
+                    "nodad",
                 ])?;
             }
             for &index in local_subnets {
@@ -268,6 +272,7 @@ pub fn ensure_bridge_with_local_subnets(
                         &format!("{gateway}/64"),
                         "dev",
                         BRIDGE_NAME,
+                        "nodad",
                     ])?;
                 }
             }
@@ -718,6 +723,9 @@ pub fn setup_instance(
         "eth0",
     ])?;
     if let Some(ipv6_address) = &ipv6_address {
+        // No duplicate address detection: roddare hands the addresses out, and
+        // one that fails it stays unusable for good. That happens when two
+        // Keepers on one host swap subnets and the old holder is not gone yet.
         run_ip(&[
             "netns",
             "exec",
@@ -729,6 +737,7 @@ pub fn setup_instance(
             &format!("{ipv6_address}/64"),
             "dev",
             "eth0",
+            "nodad",
         ])?;
     }
     run_ip(&["netns", "exec", &netns, "ip", "link", "set", "eth0", "up"])?;
