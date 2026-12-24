@@ -70,6 +70,8 @@ pub struct ContainerSpec<'a> {
     pub service: &'a str,
     /// Extracted rootfs directory (from [`super::image::pull`]).
     pub rootfs: &'a Path,
+    /// Which image `rootfs` is from (from [`super::image::Image::id`]).
+    pub image_id: &'a str,
     /// Full argv for the container's init process, already composed from the
     /// image's entrypoint/cmd and the Service's declaration. `None` means
     /// neither declares a command; a placeholder keeps the container alive
@@ -97,7 +99,8 @@ pub struct ContainerSpec<'a> {
     /// absent on an IPv4-only Machine.
     pub ipv6: Option<&'a str>,
     /// This Instance's writable-layer directory: the overlay's `upper/` and
-    /// `work/` live inside it, and deleting it discards the writable layer.
+    /// `work/` live inside it, and deleting it discards the writable layer. So
+    /// does starting on another image than the layer was made on.
     pub overlay_dir: &'a Path,
     /// The Volumes mounted into this Instance, each already prepared on disk.
     pub mounts: &'a [BindMount],
@@ -536,7 +539,7 @@ fn bundle_dir(service: &str) -> PathBuf {
 /// The overlay's `upper/` and `work/` live in the Instance's own directory
 /// (`spec.overlay_dir`), not in the bundle: the bundle is on tmpfs, and overlay
 /// needs upper and work on a real filesystem. Deleting the Instance directory
-/// is what discards the writable layer.
+/// is what discards the writable layer; see also [`prepare_overlay`].
 fn prepare_bundle(spec: &ContainerSpec<'_>) -> Result<PathBuf> {
     let bundle = bundle_dir(spec.service);
 
@@ -550,13 +553,7 @@ fn prepare_bundle(spec: &ContainerSpec<'_>) -> Result<PathBuf> {
     crate::infra::utils::create_private_dir(&bundle)?;
     std::fs::create_dir_all(bundle.join("rootfs"))?;
 
-    crate::infra::utils::create_private_dir(spec.overlay_dir)?;
-    let upper = spec.overlay_dir.join("upper");
-    let work = spec.overlay_dir.join("work");
-    for dir in [&upper, &work] {
-        std::fs::create_dir_all(dir)
-            .with_context(|| format!("creating overlay directory {}", dir.display()))?;
-    }
+    let (upper, work) = prepare_overlay(spec.overlay_dir, spec.image_id)?;
     let options = format!(
         "lowerdir={},upperdir={},workdir={}",
         spec.rootfs.display(),
@@ -600,6 +597,47 @@ fn prepare_bundle(spec: &ContainerSpec<'_>) -> Result<PathBuf> {
     std::fs::write(bundle.join("hosts"), hosts).context("writing hosts")?;
 
     Ok(bundle)
+}
+
+/// Make the overlay's `upper/` and `work/` ready to go on top of one image.
+///
+/// A restart keeps the writable layer, unless `latest` names another image by now.
+/// What the Instance changed in the old image would then hide files of the new one,
+/// a mix that neither the image nor the Instance ever had, so it starts without.
+fn prepare_overlay(overlay_dir: &Path, image_id: &str) -> Result<(PathBuf, PathBuf)> {
+    crate::infra::utils::create_private_dir(overlay_dir)?;
+    let upper = overlay_dir.join("upper");
+    let work = overlay_dir.join("work");
+    let made_on = overlay_dir.join("image");
+    let recorded = match std::fs::read_to_string(&made_on) {
+        Ok(recorded) => Some(recorded),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e).with_context(|| format!("reading {}", made_on.display())),
+    };
+    if recorded.as_deref() != Some(image_id) {
+        // Without a record the layer is from a version that kept none. Its image is
+        // unknown, and most likely the same.
+        if let Some(old) = recorded {
+            eprintln!(
+                "roddare: the image changed from {old} to {image_id}; discarding the writable layer {}",
+                upper.display()
+            );
+            for dir in [&upper, &work] {
+                if dir.exists() {
+                    std::fs::remove_dir_all(dir)
+                        .with_context(|| format!("discarding {}", dir.display()))?;
+                }
+            }
+        }
+        // Only now, so that discarding starts over if it was interrupted.
+        crate::infra::private_file::write_private(&made_on, image_id.as_bytes())
+            .with_context(|| format!("writing {}", made_on.display()))?;
+    }
+    for dir in [&upper, &work] {
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("creating overlay directory {}", dir.display()))?;
+    }
+    Ok((upper, work))
 }
 
 /// The capabilities a small container normally has (Docker's defaults). An
@@ -802,10 +840,35 @@ fn run_runc_quiet(args: &[&str]) -> Result<()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_writable_layer_is_kept_until_the_image_is_another_one() {
+        let overlay =
+            std::env::temp_dir().join(format!("roddare-overlay-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&overlay);
+        let changed = overlay.join("upper/changed");
+        // As an older version left it: a layer, and no word on its image.
+        std::fs::create_dir_all(overlay.join("upper")).unwrap();
+        std::fs::write(&changed, "").unwrap();
+
+        prepare_overlay(&overlay, "sha256-1").unwrap();
+        prepare_overlay(&overlay, "sha256-1").unwrap();
+        assert!(changed.exists());
+
+        let (upper, work) = prepare_overlay(&overlay, "sha256-2").unwrap();
+        assert!(!changed.exists());
+        assert!(upper.is_dir() && work.is_dir());
+
+        std::fs::write(&changed, "").unwrap();
+        prepare_overlay(&overlay, "sha256-2").unwrap();
+        assert!(changed.exists());
+        std::fs::remove_dir_all(&overlay).unwrap();
+    }
+
     fn spec<'a>(args: Option<&'a [String]>, env: &'a [(String, String)]) -> ContainerSpec<'a> {
         ContainerSpec {
             service: "web",
             rootfs: Path::new("/store/rootfs"),
+            image_id: "store",
             args,
             env,
             user: (65532, 65532),

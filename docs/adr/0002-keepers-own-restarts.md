@@ -23,6 +23,8 @@ Containers are created with no restart policy (`no`). The runtime only starts an
 
 An **Instance** that is replaced or removed is first asked to end, with the stop signal its image names or else `SIGTERM`, and is killed if it still runs after 10 seconds.
 
+A restarted **Instance** keeps what it wrote to its own filesystem, unless its tag names another image by then: it starts from that image without the old changes. **Volumes** are not affected.
+
 ## Consequences
 
 - One restart implementation serves **Container Services**, **Native Services**, health checks and **Task** retries. The kind of **Service** only changes how an **Instance** is started and stopped.
