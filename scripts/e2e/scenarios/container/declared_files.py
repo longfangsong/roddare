@@ -43,6 +43,8 @@ def main() -> None:
         sh="cat /etc/app/config.yaml && sleep 3600",
     )
     lib.wait_output("unprivileged", "listen: 8080", 90)
+    # Reported once the Keeper has written down all it keeps of an Instance.
+    lib.wait_running("unprivileged")
     # The scenario's own directory must not be what keeps them out.
     lib.WORK.chmod(0o755)
     local.chmod(0o644)
