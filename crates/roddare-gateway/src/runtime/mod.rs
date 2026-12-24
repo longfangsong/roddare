@@ -22,12 +22,22 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 use tokio_rustls::TlsAcceptor;
 
 pub(crate) type GatewayBody = UnsyncBoxBody<Bytes, Box<dyn Error + Send + Sync>>;
 pub(crate) type HttpClient = HyperClient<HttpConnector, GatewayBody>;
+
+/// How long until a refused configuration is tried again. What it lacked may have
+/// come since without the file changing: a certificate, or a port that was taken.
+const RETRY_REJECTED: Duration = Duration::from_secs(10);
+
+/// The configuration file as it is now, which could not be applied.
+struct Rejected {
+    reason: String,
+    at: Instant,
+}
 
 pub struct GatewayState {
     config: RwLock<Arc<ResolvedConfig>>,
@@ -123,6 +133,7 @@ pub async fn run(config_path: PathBuf, ports: Ports) -> Result<()> {
         initial.udp_routes.len()
     );
     certificates::log_routes(&initial);
+    certificates::log_status(&state);
 
     let cert_shared = state.clone();
     tokio::spawn(async move {
@@ -132,33 +143,48 @@ pub async fn run(config_path: PathBuf, ports: Ports) -> Result<()> {
 
     let mut last_text = std::fs::read_to_string(&config_path)
         .with_context(|| format!("reading gateway config {}", config_path.display()))?;
+    let mut rejected: Option<Rejected> = None;
+    let mut unusable = certificates::Unusable::new();
     loop {
         tokio::time::sleep(Duration::from_secs(1)).await;
+        certificates::reload_manual(&state, &mut unusable);
         let Ok(text) = std::fs::read_to_string(&config_path) else {
             continue;
         };
-        if text == last_text {
+        let changed = text != last_text;
+        let retry = rejected
+            .as_ref()
+            .is_some_and(|rejected| rejected.at.elapsed() >= RETRY_REJECTED);
+        if !changed && !retry {
             continue;
         }
         last_text = text;
-        match config::load(&config_path, ports) {
-            Ok(new_config) => match apply_config(&state, &mut listeners, new_config).await {
-                Ok(()) => {
-                    let cfg = state.config();
-                    log!(
-                        "config reloaded: {} HTTP route(s), {} TCP route(s), {} UDP route(s)",
-                        cfg.http_routes.len(),
-                        cfg.tcp_routes.len(),
-                        cfg.udp_routes.len()
-                    );
-                    certificates::log_routes(&cfg);
-                }
-                Err(e) => {
-                    log!("config rejected, keeping previous routes: {e:#}");
-                }
-            },
+        let applied = match config::load(&config_path, ports) {
+            Ok(new_config) => apply_config(&state, &mut listeners, new_config).await,
+            Err(e) => Err(e),
+        };
+        match applied {
+            Ok(()) => {
+                rejected = None;
+                let cfg = state.config();
+                log!(
+                    "config reloaded: {} HTTP route(s), {} TCP route(s), {} UDP route(s)",
+                    cfg.http_routes.len(),
+                    cfg.tcp_routes.len(),
+                    cfg.udp_routes.len()
+                );
+                certificates::log_routes(&cfg);
+                certificates::log_status(&state);
+            }
             Err(e) => {
-                log!("config rejected, keeping previous routes: {e:#}");
+                let reason = format!("{e:#}");
+                if changed || rejected.is_none_or(|rejected| rejected.reason != reason) {
+                    log!("config rejected, keeping previous routes: {reason}");
+                }
+                rejected = Some(Rejected {
+                    reason,
+                    at: Instant::now(),
+                });
             }
         }
     }

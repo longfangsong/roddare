@@ -3,7 +3,9 @@
 
 use crate::acme;
 use crate::address::ServiceAddr;
-use crate::certs::{PemPair, StoredCert, load_manual, load_stored, save_cert};
+use crate::certs::{
+    PemPair, StoredCert, load_manual, load_manual_if_changed, load_stored, save_cert,
+};
 use crate::config::{ResolvedAcme, ResolvedConfig};
 use crate::dns::{self, DnsHooks};
 use crate::runtime::GatewayState;
@@ -21,19 +23,33 @@ const ISSUE_TIMEOUT: Duration = Duration::from_secs(1800);
 
 /// Load every route's certificate into the serving map. Stored ACME
 /// certificates are always served (even when renewal is due) so traffic never
-/// stops during a renewal; whether one is due is logged and left to the
-/// cert loop.
+/// stops during a renewal; whether one is due is left to the cert loop.
 pub(super) fn build_cert_map(
     config: &ResolvedConfig,
     existing: Option<&HashMap<String, Arc<CertifiedKey>>>,
 ) -> Result<HashMap<String, Arc<CertifiedKey>>> {
-    let now = SystemTime::now();
     let mut map = HashMap::new();
     for (host, paths) in config.manual_hosts() {
         let certified = load_manual(&paths)
             .with_context(|| format!("loading manual certificate for {host}"))?;
         map.insert(host, certified);
     }
+    for host in config.auto_hosts() {
+        let certified = load_stored(&config.acme.storage_dir, &host)
+            .map(|stored| stored.certified)
+            .or_else(|| existing.and_then(|certs| certs.get(&host).cloned()));
+        if let Some(certified) = certified {
+            map.insert(host, certified);
+        }
+    }
+    Ok(map)
+}
+
+/// Say where every automatic certificate stands. Not part of building the map,
+/// which is repeated for a configuration that is refused.
+pub(super) fn log_status(state: &GatewayState) {
+    let config = state.config();
+    let now = SystemTime::now();
     for host in config.auto_hosts() {
         match load_stored(&config.acme.storage_dir, &host) {
             Some(stored) => {
@@ -46,18 +62,48 @@ pub(super) fn build_cert_map(
                     "certificate for {host}: stored, expires at {} ({status})",
                     stored.expires_at_unix()
                 );
-                map.insert(host, stored.certified);
             }
-            None => match existing.and_then(|certs| certs.get(&host).cloned()) {
-                Some(certified) => {
-                    log!("certificate for {host}: in memory (no stored file)");
-                    map.insert(host, certified);
-                }
-                None => log!("certificate for {host}: none yet"),
-            },
+            None if state.has_cert(&host) => {
+                log!("certificate for {host}: in memory (no stored file)");
+            }
+            None => log!("certificate for {host}: none yet"),
         }
     }
-    Ok(map)
+}
+
+/// Why a manual certificate's new files cannot be used, by host, so that it is said
+/// once and not at every look.
+pub(super) type Unusable = HashMap<String, String>;
+
+/// Serve the manual certificates whose files were replaced. One that cannot be
+/// used, such as a certificate whose key is still to be written, leaves the
+/// previous one in place and is looked at again.
+pub(super) fn reload_manual(state: &GatewayState, unusable: &mut Unusable) {
+    let config = state.config();
+    let auto = config.auto_hosts();
+    let mut manual = config.manual_hosts();
+    // Two routes may disagree about one name; the automatic certificate is used.
+    manual.retain(|host, _| !auto.contains(host));
+    unusable.retain(|host, _| manual.contains_key(host));
+    for (host, paths) in manual {
+        match load_manual_if_changed(&paths, state.cert_for(&host).as_deref()) {
+            Ok(None) => {
+                unusable.remove(&host);
+            }
+            Ok(Some(certified)) => {
+                unusable.remove(&host);
+                log!("certificate for {host}: reloaded from its files");
+                state.set_cert(host, certified);
+            }
+            Err(e) => {
+                let reason = format!("{e:#}");
+                if unusable.get(&host) != Some(&reason) {
+                    log!("certificate for {host} not reloaded, keeping the previous one: {reason}");
+                    unusable.insert(host, reason);
+                }
+            }
+        }
+    }
 }
 
 pub(super) fn log_routes(config: &ResolvedConfig) {
@@ -180,6 +226,40 @@ fn serve_and_save(
 mod tests {
     use super::*;
     use crate::config::{Ports, resolve};
+
+    #[test]
+    fn a_replaced_manual_certificate_is_served_once_it_is_complete() {
+        const LOCALHOST: &str = include_str!("../../tests/fixtures/localhost.crt");
+        const LOCALHOST_KEY: &str = include_str!("../../tests/fixtures/localhost.key");
+        let dir =
+            std::env::temp_dir().join(format!("roddare-gateway-manual-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, content: &str| std::fs::write(dir.join(name), content).unwrap();
+        write("m.crt", LOCALHOST);
+        write("m.key", LOCALHOST_KEY);
+        let config = serde_yaml::from_str(
+            "http: {routes: [{host: m.test, service: web, port: 80,
+              tls: {mode: manual, cert: m.crt, key: m.key}}]}",
+        )
+        .unwrap();
+        let config = resolve(config, &dir, Ports::default()).unwrap();
+        let state = GatewayState::new(config).unwrap();
+        let mut unusable = Unusable::new();
+        let chain_length = || state.cert_for("m.test").unwrap().cert.len();
+
+        // The new certificate is there before the key that belongs to it.
+        write("m.crt", &LOCALHOST.repeat(2));
+        write("m.key", include_str!("../../tests/fixtures/other.key"));
+        reload_manual(&state, &mut unusable);
+        assert_eq!(chain_length(), 1);
+        assert!(unusable.contains_key("m.test"));
+
+        write("m.key", LOCALHOST_KEY);
+        reload_manual(&state, &mut unusable);
+        assert_eq!(chain_length(), 2);
+        assert!(unusable.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn a_certificate_that_could_not_be_stored_is_served_and_kept() {

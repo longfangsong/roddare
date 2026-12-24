@@ -71,17 +71,22 @@ pub fn renewal_due(not_before: SystemTime, not_after: SystemTime, now: SystemTim
 /// A certificate chain and its private key, ready for serving. A key that does
 /// not belong to the certificate is an error here, not at a client's handshake.
 pub fn parse_certified_key(cert_pem: &str, key_pem: &str) -> Result<Arc<CertifiedKey>> {
+    let certs = parse_chain(cert_pem)?;
+    let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).context("reading key PEM")?;
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    let certified = CertifiedKey::from_der(certs, key, &provider)
+        .context("using the private key with its certificate")?;
+    Ok(Arc::new(certified))
+}
+
+fn parse_chain(cert_pem: &str) -> Result<Vec<CertificateDer<'static>>> {
     let certs = CertificateDer::pem_slice_iter(cert_pem.as_bytes())
         .collect::<Result<Vec<_>, _>>()
         .context("reading certificate PEM")?;
     if certs.is_empty() {
         bail!("no CERTIFICATE block in certificate PEM");
     }
-    let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).context("reading key PEM")?;
-    let provider = rustls::crypto::aws_lc_rs::default_provider();
-    let certified = CertifiedKey::from_der(certs, key, &provider)
-        .context("using the private key with its certificate")?;
-    Ok(Arc::new(certified))
+    Ok(certs)
 }
 
 /// The leaf certificate's validity window.
@@ -105,12 +110,30 @@ fn unix_time(timestamp: i64) -> Result<SystemTime> {
 }
 
 pub fn load_manual(paths: &CertPaths) -> Result<Arc<CertifiedKey>> {
-    let cert = std::fs::read_to_string(&paths.cert)
-        .with_context(|| format!("reading certificate {}", paths.cert.display()))?;
+    let cert = read_manual_cert(paths)?;
     let key = std::fs::read_to_string(&paths.key)
         .with_context(|| format!("reading private key {}", paths.key.display()))?;
     parse_certified_key(&cert, &key)
         .with_context(|| format!("loading certificate {}", paths.cert.display()))
+}
+
+/// The certificate now in the files, if it is another one than `served`. The key is
+/// not looked at otherwise: a new one comes with a new certificate.
+pub fn load_manual_if_changed(
+    paths: &CertPaths,
+    served: Option<&CertifiedKey>,
+) -> Result<Option<Arc<CertifiedKey>>> {
+    let chain = parse_chain(&read_manual_cert(paths)?)
+        .with_context(|| format!("loading certificate {}", paths.cert.display()))?;
+    if served.is_some_and(|served| served.cert == chain) {
+        return Ok(None);
+    }
+    load_manual(paths).map(Some)
+}
+
+fn read_manual_cert(paths: &CertPaths) -> Result<String> {
+    std::fs::read_to_string(&paths.cert)
+        .with_context(|| format!("reading certificate {}", paths.cert.display()))
 }
 
 pub fn cert_file_paths(dir: &Path, host: &str) -> (PathBuf, PathBuf) {
