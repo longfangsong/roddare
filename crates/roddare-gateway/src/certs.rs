@@ -23,7 +23,7 @@ pub struct PemPair {
     pub key: String,
 }
 
-/// A stored certificate with the leaf's validity window.
+/// A certificate with the leaf's validity window.
 #[derive(Debug, Clone)]
 pub struct StoredCert {
     pub certified: Arc<CertifiedKey>,
@@ -32,6 +32,16 @@ pub struct StoredCert {
 }
 
 impl StoredCert {
+    pub fn from_pem(pair: &PemPair) -> Result<Self> {
+        let certified = parse_certified_key(&pair.cert, &pair.key)?;
+        let (not_before, not_after) = cert_validity(&pair.cert)?;
+        Ok(StoredCert {
+            certified,
+            not_before,
+            not_after,
+        })
+    }
+
     /// Renew once less than a third of the validity period remains: for a
     /// 90-day Let's Encrypt certificate that is after 60 days, and short-lived
     /// certificates still renew before they expire.
@@ -123,21 +133,14 @@ pub fn ensure_dir(dir: &Path) -> Result<()> {
         .with_context(|| format!("creating certificate directory {}", dir.display()))
 }
 
-/// Persist a freshly issued certificate and return it ready for serving.
-pub fn save_cert(dir: &Path, host: &str, pair: &PemPair) -> Result<StoredCert> {
-    let certified = parse_certified_key(&pair.cert, &pair.key)?;
-    let (not_before, not_after) = cert_validity(&pair.cert)?;
+/// Persist a freshly issued certificate.
+pub fn save_cert(dir: &Path, host: &str, pair: &PemPair) -> Result<()> {
     ensure_dir(dir)?;
     let (cert_path, key_path) = cert_file_paths(dir, host);
     std::fs::write(&cert_path, &pair.cert)
         .with_context(|| format!("writing {}", cert_path.display()))?;
     write_private(&key_path, pair.key.as_bytes())
-        .with_context(|| format!("writing {}", key_path.display()))?;
-    Ok(StoredCert {
-        certified,
-        not_before,
-        not_after,
-    })
+        .with_context(|| format!("writing {}", key_path.display()))
 }
 
 /// Load a stored certificate, whatever its age, so serving never stops while a
@@ -149,13 +152,7 @@ pub fn load_stored(dir: &Path, host: &str) -> Option<StoredCert> {
     if let Err(e) = make_private(&key_path) {
         log!("other users may read {}: {e}", key_path.display());
     }
-    let certified = parse_certified_key(&cert, &key).ok()?;
-    let (not_before, not_after) = cert_validity(&cert).ok()?;
-    Some(StoredCert {
-        certified,
-        not_before,
-        not_after,
-    })
+    StoredCert::from_pem(&PemPair { cert, key }).ok()
 }
 
 pub fn lookup_cert(

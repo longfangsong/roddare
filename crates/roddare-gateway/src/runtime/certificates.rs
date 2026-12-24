@@ -3,15 +3,21 @@
 
 use crate::acme;
 use crate::address::ServiceAddr;
-use crate::certs::{load_manual, load_stored, save_cert};
-use crate::config::ResolvedConfig;
-use crate::dns;
+use crate::certs::{PemPair, StoredCert, load_manual, load_stored, save_cert};
+use crate::config::{ResolvedAcme, ResolvedConfig};
+use crate::dns::{self, DnsHooks};
 use crate::runtime::GatewayState;
 use anyhow::{Context, Result};
 use rustls::sign::CertifiedKey;
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
+
+/// How long getting one certificate may take. Every step that is expected to wait
+/// has its own, shorter limit; this one is for a CA that stops answering, which
+/// would keep every other certificate from being renewed.
+const ISSUE_TIMEOUT: Duration = Duration::from_secs(1800);
 
 /// Load every route's certificate into the serving map. Stored ACME
 /// certificates are always served (even when renewal is due) so traffic never
@@ -84,46 +90,26 @@ pub(super) fn log_routes(config: &ResolvedConfig) {
     }
 }
 
+/// Certificates that were issued but could not be stored, by host. They are served
+/// from memory and stored later: a CA issues only a few for the same name before it
+/// refuses, so asking for another each time would soon leave the host with none.
+type Unsaved = HashMap<String, PemPair>;
+
 pub(super) async fn cert_loop(state: Arc<GatewayState>) {
+    let mut unsaved = Unsaved::new();
     loop {
         let cfg = state.config();
         let provider = dns::provider_from_config(&cfg.acme.dns_provider);
+        let hosts = cfg.auto_hosts();
+        unsaved.retain(|host, _| hosts.contains(host));
         let mut failed = false;
-        for host in cfg.auto_hosts() {
-            if let Some(stored) = load_stored(&cfg.acme.storage_dir, &host) {
-                if !stored.needs_renewal(SystemTime::now()) {
-                    if !state.has_cert(&host) {
-                        state.set_cert(host.clone(), stored.certified);
-                    }
-                    continue;
-                }
-                log!(
-                    "renewing certificate for {host} (expires at {})",
-                    stored.expires_at_unix()
-                );
-            } else {
-                log!("requesting certificate for {host}");
-            }
-            match acme::issue_certificate(&cfg.acme, provider.as_deref(), state.challenges(), &host)
-                .await
+        for host in hosts {
+            if let Err(e) =
+                ensure_certificate(&state, &cfg.acme, provider.as_deref(), &host, &mut unsaved)
+                    .await
             {
-                Ok(pair) => match save_cert(&cfg.acme.storage_dir, &host, &pair) {
-                    Ok(stored) => {
-                        log!(
-                            "certificate for {host} issued, expires at {}",
-                            stored.expires_at_unix()
-                        );
-                        state.set_cert(host.clone(), stored.certified);
-                    }
-                    Err(e) => {
-                        log!("saving certificate for {host} failed: {e:#}");
-                        failed = true;
-                    }
-                },
-                Err(e) => {
-                    log!("certificate for {host} failed: {e:#}");
-                    failed = true;
-                }
+                log!("certificate for {host} failed: {e:#}");
+                failed = true;
             }
         }
         let wait = if failed {
@@ -135,5 +121,90 @@ pub(super) async fn cert_loop(state: Arc<GatewayState>) {
             _ = state.wait_for_cert_notify() => {},
             _ = tokio::time::sleep(wait) => {},
         }
+    }
+}
+
+/// Serve a certificate for `host` that is not due for renewal, asking the CA for
+/// one only when there is none.
+async fn ensure_certificate(
+    state: &GatewayState,
+    acme: &ResolvedAcme,
+    provider: Option<&dyn DnsHooks>,
+    host: &str,
+    unsaved: &mut Unsaved,
+) -> Result<()> {
+    let now = SystemTime::now();
+    if let Some(pair) = unsaved.remove(host)
+        && !StoredCert::from_pem(&pair)?.needs_renewal(now)
+    {
+        return serve_and_save(state, &acme.storage_dir, host, pair, unsaved);
+    }
+    match load_stored(&acme.storage_dir, host) {
+        Some(stored) if !stored.needs_renewal(now) => {
+            if !state.has_cert(host) {
+                state.set_cert(host.to_string(), stored.certified);
+            }
+            return Ok(());
+        }
+        Some(stored) => log!(
+            "renewing certificate for {host} (expires at {})",
+            stored.expires_at_unix()
+        ),
+        None => log!("requesting certificate for {host}"),
+    }
+    let issue = acme::issue_certificate(acme, provider, state.challenges(), host);
+    let pair = tokio::time::timeout(ISSUE_TIMEOUT, issue)
+        .await
+        .context("the CA did not finish in time")??;
+    log!("certificate for {host} issued");
+    serve_and_save(state, &acme.storage_dir, host, pair, unsaved)
+}
+
+fn serve_and_save(
+    state: &GatewayState,
+    storage_dir: &Path,
+    host: &str,
+    pair: PemPair,
+    unsaved: &mut Unsaved,
+) -> Result<()> {
+    let issued = StoredCert::from_pem(&pair)?;
+    state.set_cert(host.to_string(), issued.certified);
+    save_cert(storage_dir, host, &pair)
+        .inspect_err(|_| {
+            unsaved.insert(host.to_string(), pair);
+        })
+        .context("serving it from memory, because it could not be stored")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Ports, resolve};
+
+    #[test]
+    fn a_certificate_that_could_not_be_stored_is_served_and_kept() {
+        let dir =
+            std::env::temp_dir().join(format!("roddare-gateway-unsaved-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = resolve(Default::default(), &dir, Ports::default()).unwrap();
+        let state = GatewayState::new(config).unwrap();
+        let pair = PemPair {
+            cert: include_str!("../../tests/fixtures/localhost.crt").to_string(),
+            key: include_str!("../../tests/fixtures/localhost.key").to_string(),
+        };
+        let mut unsaved = Unsaved::new();
+
+        // A file where the directory should be.
+        let storage = dir.join("certs");
+        std::fs::write(&storage, "").unwrap();
+        serve_and_save(&state, &storage, "localhost", pair, &mut unsaved).unwrap_err();
+        assert!(state.has_cert("localhost"));
+        let pair = unsaved.remove("localhost").expect("kept for later");
+
+        std::fs::remove_file(&storage).unwrap();
+        serve_and_save(&state, &storage, "localhost", pair, &mut unsaved).unwrap();
+        assert!(unsaved.is_empty());
+        assert!(load_stored(&storage, "localhost").is_some());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
