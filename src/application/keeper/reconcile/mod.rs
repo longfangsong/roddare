@@ -13,10 +13,11 @@ mod host_network;
 mod instance;
 mod volume;
 
-use super::{Assignment, DnsResponder, Keeper};
+use super::{Assignment, DnsResponder, Keeper, PendingReplacement};
 use crate::domain::keeper::instance_diff::{self, InstanceAction};
-use crate::domain::keeper::restart::RestartAction;
+use crate::domain::keeper::restart::{RestartAction, RestartTracker};
 use crate::domain::{InstancePhase, InstanceReport, ServiceSpec};
+use crate::infra::image::Image;
 use crate::infra::{container, network};
 use anyhow::Result;
 use std::time::Instant;
@@ -121,6 +122,7 @@ impl Keeper {
             .instances
             .retain(|name, _| is_assigned(name));
         self.trackers.retain(|name, _| is_assigned(name));
+        self.replacements.retain(|name, _| is_assigned(name));
         Ok(())
     }
 
@@ -143,22 +145,106 @@ impl Keeper {
             }
             InstanceAction::Replace(spec) => {
                 // The Service changed: replace the Instance (story 20).
-                eprintln!(
-                    "roddare: replacing Instance of '{svc_name}' on {}",
-                    self.machine
-                );
-                // Nothing new starts while the old Instance may still be running;
-                // its record stays, so the next pass tries again.
-                self.remove_instance(svc_name)?;
-                self.trackers.remove(svc_name);
-                self.create_new_instance(spec, subnet_index).await;
+                self.replace_instance(spec, subnet_index).await?;
             }
             InstanceAction::Create(spec) => self.create_new_instance(spec, subnet_index).await,
             InstanceAction::Keep(spec) => {
+                // The operator took back a change whose image could not be pulled.
+                if self.replacements.remove(svc_name).is_some() {
+                    self.set_start_error(svc_name, None);
+                }
                 self.tend_running_instance(spec, subnet_index).await?;
             }
         }
         Ok(())
+    }
+
+    /// Replace an Instance with one made from `spec`. One that serves its callers
+    /// is only removed when the new image is here, so that a slow registry does not
+    /// interrupt the Service and a broken one does not stop it.
+    async fn replace_instance(
+        &mut self,
+        spec: &ServiceSpec,
+        subnet_index: Option<u8>,
+    ) -> Result<()> {
+        let svc_name = spec.name.as_str();
+        // Nobody reaches an Instance that is not on this Machine's subnet.
+        let off_subnet = subnet_index.is_some_and(|subnet_index| {
+            network::instance_is_off_subnet(svc_name, &self.state_dir, subnet_index)
+        });
+        let serves =
+            !off_subnet && container::state(svc_name)? == container::ContainerState::Running;
+        let mut image = None;
+        if serves {
+            // Its name resolves only while it is reported as running.
+            let restarts = self.trackers.get(svc_name).map_or(0, |t| t.restarts());
+            self.report(svc_name, InstancePhase::Running, restarts, None);
+            image = self.pull_replacement(spec).await;
+            if image.is_none() {
+                return Ok(());
+            }
+        }
+
+        eprintln!(
+            "roddare: replacing Instance of '{svc_name}' on {}",
+            self.machine
+        );
+        // Nothing new starts while the old Instance may still be running; its
+        // record stays, so the next pass tries again.
+        self.remove_instance(svc_name)?;
+        self.trackers.remove(svc_name);
+        self.replacements.remove(svc_name);
+        match image {
+            Some(image) => {
+                if let Err(e) = self.start_instance(spec, &image, subnet_index) {
+                    self.give_up_creating(spec, e);
+                }
+            }
+            None => self.create_new_instance(spec, subnet_index).await,
+        }
+        Ok(())
+    }
+
+    /// Pull the image a running Instance is to be replaced with, unless an earlier
+    /// failure for the same declaration is still backing off. A failure is reported
+    /// to the operator, next to an Instance that still runs.
+    async fn pull_replacement(&mut self, spec: &ServiceSpec) -> Option<Image> {
+        let is_new = |pending: &PendingReplacement| pending.spec != *spec;
+        if self.replacements.get(&spec.name).is_none_or(is_new) {
+            let pending = PendingReplacement {
+                spec: spec.clone(),
+                attempts: RestartTracker::default(),
+            };
+            self.replacements.insert(spec.name.clone(), pending);
+        }
+        if self.replacements[&spec.name]
+            .attempts
+            .is_backing_off(Instant::now())
+        {
+            return None;
+        }
+        let error = match self.pull_image(spec).await {
+            Ok(image) => return Some(image),
+            Err(e) => e,
+        };
+        let delay = self
+            .replacements
+            .get_mut(&spec.name)?
+            .attempts
+            .record_create_failed(Instant::now());
+        eprintln!(
+            "roddare: cannot replace Instance of '{}' on {}, keeping the previous one: {error:#}; next attempt in {}s",
+            spec.name,
+            self.machine,
+            delay.as_secs()
+        );
+        self.set_start_error(
+            &spec.name,
+            Some(format!(
+                "the changed declaration, so the previous Instance keeps running: {error:#}"
+            )),
+        );
+        None
     }
 
     /// Create the Instance of a Service that has none, unless an earlier failure
@@ -169,9 +255,13 @@ impl Keeper {
         if tracker.is_backing_off(Instant::now()) {
             return;
         }
-        let Err(e) = self.create_instance(spec, subnet_index).await else {
-            return;
-        };
+        if let Err(e) = self.create_instance(spec, subnet_index).await {
+            self.give_up_creating(spec, e);
+        }
+    }
+
+    /// Report an Instance that could not be created, and back off.
+    fn give_up_creating(&mut self, spec: &ServiceSpec, e: anyhow::Error) {
         let delay = self
             .trackers
             .entry(spec.name.clone())

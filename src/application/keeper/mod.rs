@@ -117,12 +117,21 @@ struct Keeper {
     ipv6: bool,
     /// How the Instance of each assigned Service has been faring.
     trackers: HashMap<String, RestartTracker>,
+    /// The Services whose running Instance waits for the image of its successor.
+    replacements: HashMap<String, PendingReplacement>,
     applied: Applied,
     /// The DNS responder, once there is a subnet to answer on.
     responder: Option<DnsResponder>,
     /// What it answers with, kept up to date by the heartbeat task.
     dns_entries: dns::Entries,
     reports: SharedReports,
+}
+
+/// A declaration whose image is not here yet, while the Instance made from the
+/// previous one still runs. That one has a tracker of its own.
+struct PendingReplacement {
+    spec: ServiceSpec,
+    attempts: RestartTracker,
 }
 
 /// What the Machine was last brought in line with. Each part is only touched again
@@ -152,6 +161,7 @@ impl Keeper {
             lan_ipv4,
             ipv6,
             trackers: HashMap::new(),
+            replacements: HashMap::new(),
             applied: Applied::default(),
             responder: None,
             dns_entries,
