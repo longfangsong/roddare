@@ -1,7 +1,7 @@
 //! The vocabulary the Coordinator and the Keepers share: what an operator
 //! declares, what a Keeper observes, and how Machines find each other. No HTTP
-//! shapes, no views. The wire protocols live with the application services that
-//! speak them (`application/keeper/`, `application/coordinator/`).
+//! shapes, no views. The messages the two roles exchange live in
+//! `application/protocol.rs`.
 
 use serde::{Deserialize, Serialize};
 use std::net::{Ipv4Addr, Ipv6Addr};
