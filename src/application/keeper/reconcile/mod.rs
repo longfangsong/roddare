@@ -2,6 +2,9 @@
 //! assignment and reality, then execute those decisions — and keep a running
 //! Instance alive through the restart policy in [`crate::domain::keeper::restart`].
 
+mod host_network;
+mod instance;
+
 use super::{Assignment, Keeper, VolumeAssignment};
 use crate::domain::keeper::instance_diff::{self, InstanceAction};
 use crate::domain::keeper::restart::RestartAction;
@@ -14,7 +17,7 @@ use std::time::Instant;
 impl Keeper {
     /// One reconciliation pass (ADR 0002): ask the domain what differs between
     /// assignment and reality, then execute those decisions against runc.
-    pub(super) async fn reconcile(&mut self, assignment: &Assignment) {
+    pub(in crate::application::keeper) async fn reconcile(&mut self, assignment: &Assignment) {
         if let Err(e) = self.close_the_gap(assignment).await {
             eprintln!("roddare: reconcile error on {}: {e:#}", self.machine);
         }
@@ -160,7 +163,7 @@ impl Keeper {
     /// them.
     ///
     /// Only touched when that changed, so a steady cluster does no IO.
-    pub(super) fn apply_volumes(&mut self, volumes: &VolumeAssignment) {
+    pub(in crate::application::keeper) fn apply_volumes(&mut self, volumes: &VolumeAssignment) {
         if self.applied.volumes.as_ref() == Some(volumes) {
             return;
         }
@@ -254,7 +257,7 @@ impl Keeper {
     /// is looked up rather than passed in: it lives in the network allocation
     /// file, which is the same source `setup_instance` draws from, so a report
     /// can never disagree with the address actually wired up (ADR 0006).
-    pub(super) fn report(
+    fn report(
         &self,
         service: &str,
         phase: InstancePhase,
@@ -288,7 +291,7 @@ impl Keeper {
     }
 
     /// Record why one Service's Instance could not start, or that it has.
-    pub(super) fn set_start_error(&self, service: &str, error: Option<String>) {
+    fn set_start_error(&self, service: &str, error: Option<String>) {
         if let Some(report) = self.reports.lock().unwrap().instances.get_mut(service) {
             report.start_error = error;
         }

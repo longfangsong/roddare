@@ -2,7 +2,7 @@
 //! removing it, and reading the spec stamps that let a restarted Keeper adopt
 //! the Instances that outlived it (ADR 0003).
 
-use super::Keeper;
+use crate::application::keeper::Keeper;
 use crate::domain::{DeclaredFile, InstancePhase, Mount, ServiceSpec};
 use crate::infra::{container, image, network};
 use anyhow::{Context, Result, bail};

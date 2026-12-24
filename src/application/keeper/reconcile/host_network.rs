@@ -6,7 +6,7 @@
 //! Mechanism lives in [`crate::infra::network`]; this is the orchestration:
 //! when to touch the host, and with what.
 
-use super::{Assignment, Keeper, MachineNetwork, PortForwarding};
+use crate::application::keeper::{Assignment, Keeper, MachineNetwork, PortForwarding};
 use crate::infra::network;
 use anyhow::{Context, Result, bail};
 use std::collections::BTreeMap;
@@ -24,7 +24,7 @@ impl Keeper {
     ///
     /// Each concern is applied independently: a peer route that cannot be
     /// installed must not leave the Machine without NAT or DNS reachability.
-    pub(super) fn apply_network(&mut self, assignment: &Assignment) {
+    pub(in crate::application::keeper) fn apply_network(&mut self, assignment: &Assignment) {
         self.forget_lost_rules();
         let Some(network) = &assignment.network else {
             return;

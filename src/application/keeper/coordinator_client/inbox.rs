@@ -1,117 +1,19 @@
-//! Talking to the Coordinator: joining, the heartbeat and what its answers teach
-//! this Machine (ADR 0001 — Keepers initiate all communication).
+//! What the Coordinator's answers have taught this Machine: where everything is,
+//! what to run, and the copy of it on disk that outlives a restart (ADR 0003).
 
-use super::{Assignment, CoordinatorClient, MachineNetwork, SharedReports, VolumeAssignment};
-use crate::application::protocol::{HeartbeatRequest, HeartbeatResponse, JoinRequest};
+use crate::application::keeper::{Assignment, MachineNetwork, VolumeAssignment};
+use crate::application::protocol::HeartbeatResponse;
 use crate::domain::DnsEntry;
 use crate::infra::dns;
 use crate::infra::private_file::write_private;
 use anyhow::{Context, Result};
-use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::watch;
 
-impl CoordinatorClient {
-    /// Join the cluster under this Machine's name, or join again as the same one.
-    pub(super) async fn join(&self) -> Result<()> {
-        let cfg = &self.cfg;
-        let mut labels = self.detected.clone();
-        for (k, v) in &cfg.labels {
-            labels.insert(k.clone(), v.clone());
-        }
-        let mut req = self
-            .http
-            .post(format!("{}/api/v1/join", cfg.coordinator))
-            .json(&JoinRequest {
-                name: cfg.machine.clone(),
-                labels,
-                lan_ipv4: self.lan_ipv4,
-                lan_ipv6: self.lan_ipv6,
-            });
-        if let Some(key) = &cfg.access_key {
-            req = req.bearer_auth(key);
-        }
-        let resp = req.send().await?;
-        if !resp.status().is_success() {
-            anyhow::bail!(
-                "join rejected: HTTP {} {}",
-                resp.status(),
-                resp.text().await.unwrap_or_default()
-            );
-        }
-        Ok(())
-    }
-
-    /// Send one heartbeat and take in the answer. A failure is only logged: the
-    /// next heartbeat says everything again.
-    pub(super) async fn heartbeat(&self, reports: &SharedReports, inbox: &mut Inbox) {
-        let cfg = &self.cfg;
-        let (instances, deleted_volumes) = {
-            let reports = reports.lock().unwrap();
-            (
-                reports.instances.values().cloned().collect(),
-                reports.deleted_volumes.clone(),
-            )
-        };
-        let body = HeartbeatRequest {
-            labels: self.detected.clone(),
-            instances,
-            deleted_volumes,
-            lan_ipv4: self.lan_ipv4,
-            lan_ipv6: self.lan_ipv6,
-        };
-        let url = format!(
-            "{}/api/v1/machines/{}/heartbeat",
-            cfg.coordinator, cfg.machine
-        );
-        let mut resp = self.http.post(&url).json(&body).send().await;
-        if let Ok(r) = &resp
-            && r.status() == reqwest::StatusCode::UNAUTHORIZED
-            && let Some(key) = &cfg.access_key
-        {
-            // A Machine whose LAN address changed looks external; re-authenticate
-            // with its Access key, which also lets the Coordinator learn the new
-            // address from the heartbeat body (ADR 0008).
-            resp = self
-                .http
-                .post(&url)
-                .bearer_auth(key)
-                .json(&body)
-                .send()
-                .await;
-        }
-        match resp {
-            Ok(resp) if resp.status() == reqwest::StatusCode::NOT_FOUND => {
-                // The Coordinator lost its state; re-join as the same Machine.
-                if let Err(e) = self.join().await {
-                    eprintln!("roddare: could not re-join {}: {e:#}", cfg.coordinator);
-                }
-            }
-            Ok(resp) if resp.status().is_success() => {
-                match resp.json::<HeartbeatResponse>().await {
-                    Ok(mut assignment) => {
-                        inbox.keep_unreported(&mut assignment);
-                        if let Err(e) = inbox.save(&cfg.state_dir, &assignment) {
-                            eprintln!("roddare: could not save the assignment: {e:#}");
-                        }
-                        inbox.accept(assignment);
-                    }
-                    Err(e) => eprintln!("roddare: bad heartbeat response: {e}"),
-                }
-            }
-            Ok(resp) => eprintln!("roddare: heartbeat rejected: HTTP {}", resp.status()),
-            Err(e) => eprintln!(
-                "roddare: Coordinator unreachable ({e}); Instances on {} keep running",
-                cfg.machine
-            ),
-        }
-    }
-}
-
 /// The receiving end of the heartbeat: what the Coordinator's answers have taught
 /// this Machine, and where the assignment is published for the reconciliation loop.
-pub(super) struct Inbox {
+pub(in crate::application::keeper) struct Inbox {
     dns_entries: dns::Entries,
     /// Known before there is an assignment when it comes from the last run: where
     /// everything is still stands, while what to run is for the Coordinator to say.
@@ -123,10 +25,10 @@ pub(super) struct Inbox {
 
 /// The assignment to follow. `None` until one arrives, which is not the same as one
 /// that says to run nothing.
-pub(super) type Assignments = watch::Receiver<Option<Arc<Assignment>>>;
+pub(in crate::application::keeper) type Assignments = watch::Receiver<Option<Arc<Assignment>>>;
 
 impl Inbox {
-    pub(super) fn new(dns_entries: dns::Entries) -> (Self, Assignments) {
+    pub(in crate::application::keeper) fn new(dns_entries: dns::Entries) -> (Self, Assignments) {
         let (assignment, assignments) = watch::channel(None);
         let inbox = Self {
             dns_entries,
@@ -140,7 +42,7 @@ impl Inbox {
     /// Fill in what the Coordinator does not know yet with what this Machine knows:
     /// a restarted Coordinator learns addresses from heartbeats, and until a Machine
     /// has sent one its Services and its subnet are missing, not gone.
-    fn keep_unreported(&self, assignment: &mut HeartbeatResponse) {
+    pub(super) fn keep_unreported(&self, assignment: &mut HeartbeatResponse) {
         let known = self.dns_entries.read().unwrap();
         for name in &assignment.unreported_services {
             if let Some(entry) = known.get(&name.to_lowercase()) {
@@ -164,7 +66,7 @@ impl Inbox {
     }
 
     /// Make a heartbeat response the assignment this Machine follows.
-    pub(super) fn accept(&mut self, mut response: HeartbeatResponse) {
+    pub(in crate::application::keeper) fn accept(&mut self, mut response: HeartbeatResponse) {
         let services = std::mem::take(&mut response.services);
         let volumes = VolumeAssignment {
             declared: std::mem::take(&mut response.volumes),
@@ -180,7 +82,7 @@ impl Inbox {
 
     /// Take from a heartbeat response where everything is, without what this Machine
     /// is to run.
-    pub(super) fn learn_addresses(&mut self, response: HeartbeatResponse) {
+    pub(in crate::application::keeper) fn learn_addresses(&mut self, response: HeartbeatResponse) {
         // Replace the responder's mapping in one go: it is sent in full every
         // heartbeat, so a missed response is harmless (ADR 0001). DNS names have no
         // case, so the mapping is keyed by the lowercase name.
@@ -205,7 +107,7 @@ impl Inbox {
 
     /// Write the assignment to the state dir if it changed. Readable by root only:
     /// Services carry resolved Secrets.
-    fn save(&mut self, state_dir: &Path, assignment: &HeartbeatResponse) -> Result<()> {
+    pub(super) fn save(&mut self, state_dir: &Path, assignment: &HeartbeatResponse) -> Result<()> {
         let json = serde_json::to_string(assignment)?;
         if json == self.saved {
             return Ok(());
@@ -224,7 +126,9 @@ const ASSIGNMENT_FILE: &str = "assignment.json";
 /// The assignment saved last, if there is one. Volume removals are left out: the
 /// operator may have declared a Volume again since, so only the Coordinator's
 /// own answer may delete data.
-pub(super) fn load_assignment(state_dir: &Path) -> Result<Option<HeartbeatResponse>> {
+pub(in crate::application::keeper) fn load_assignment(
+    state_dir: &Path,
+) -> Result<Option<HeartbeatResponse>> {
     let path = state_dir.join(ASSIGNMENT_FILE);
     let json = match std::fs::read(&path) {
         Ok(json) => json,
@@ -235,14 +139,6 @@ pub(super) fn load_assignment(state_dir: &Path) -> Result<Option<HeartbeatRespon
         serde_json::from_slice(&json).with_context(|| format!("parsing {}", path.display()))?;
     assignment.removed_volumes.clear();
     Ok(Some(assignment))
-}
-
-pub(super) fn format_labels(labels: &BTreeMap<String, String>) -> String {
-    labels
-        .iter()
-        .map(|(k, v)| format!("{k}={v}"))
-        .collect::<Vec<_>>()
-        .join(",")
 }
 
 #[cfg(test)]

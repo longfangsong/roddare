@@ -30,7 +30,7 @@ type RunningExecs = Arc<tokio::sync::Mutex<HashMap<u64, mpsc::UnboundedSender<St
 impl CoordinatorClient {
     /// Open one stream and keep reading commands until the Coordinator closes it.
     /// The caller reconnects in a loop after this returns.
-    pub(super) async fn run_stream(&self) -> Result<()> {
+    pub(in crate::application::keeper) async fn run_stream(&self) -> Result<()> {
         let cfg = &self.cfg;
         let (out_tx, out_rx) = mpsc::unbounded_channel::<Bytes>();
         let _ = out_tx.send(encode_message(&KeeperMessage::Hello)?);
@@ -323,9 +323,9 @@ async fn read_output<R: AsyncReadExt + Unpin + Send + 'static>(
 
 #[cfg(test)]
 mod tests {
-    use super::super::Config;
     use super::*;
     use crate::application::coordinator::{CoordinatorAppService, router};
+    use crate::application::keeper::Config;
     use crate::domain::coordinator::DesiredState;
     use roddare_sdk::ServiceSpec;
     use std::collections::BTreeMap;

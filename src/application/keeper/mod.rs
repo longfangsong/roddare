@@ -12,40 +12,31 @@
 //! When the Coordinator is unreachable the Keeper changes nothing: running
 //! Instances keep running and keep being restarted as before (ADR 0003).
 //!
-//! Split by the question each file answers:
+//! It has two halves, which only share data: the [`Assignment`] and the DNS mapping
+//! that come in, and the [`Reports`] that go out.
 //!
-//! - [`heartbeat`]: the join, the heartbeat, and what the Coordinator's
-//!   answers teach this Machine;
-//! - [`stream`]: the long-lived bidirectional stream for on-demand operations
-//!   such as `exec`;
-//! - [`reconcile`]: one reconciliation pass — the domain's decisions, and the
-//!   restart policy for an Instance that exits;
-//! - [`instance`]: one Instance on this Machine — create, remove, and the spec
-//!   stamps a restarted Keeper adopts them from;
-//! - [`host_network`]: the Machine's own networking — bridge, routes, NAT and
-//!   the Machine ports forwarded to Instances.
+//! - [`coordinator_client`]: the conversation with the Coordinator;
+//! - [`reconcile`]: bringing the Machine in line with the assignment.
+//!
+//! This file starts both and holds what they share.
 
-mod heartbeat;
-mod host_network;
-mod instance;
+mod coordinator_client;
 mod reconcile;
-mod stream;
 
 use crate::domain::keeper::restart::RestartTracker;
 use crate::domain::{InstanceReport, RoutingPeer, ServiceSpec};
 use crate::infra::utils::create_private_dir;
 use crate::infra::{dns, machine_facts, network};
 use anyhow::{Context, Result};
-use heartbeat::{Inbox, format_labels, load_assignment};
+use coordinator_client::{CoordinatorClient, Inbox, load_assignment};
 use std::collections::{BTreeMap, HashMap};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(3);
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(1);
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct Config {
     pub machine: String,
@@ -62,45 +53,6 @@ pub struct Config {
     pub access_key: Option<String>,
     /// Optional PEM certificate for an HTTPS Coordinator listener.
     pub coordinator_cert: Option<PathBuf>,
-}
-
-/// How this Machine talks to its Coordinator, and what it says about itself when it
-/// does. None of it changes while the Keeper runs.
-struct CoordinatorClient {
-    http: reqwest::Client,
-    cfg: Config,
-    /// Labels detected from the Machine itself (`os`, `arch`).
-    detected: BTreeMap<String, String>,
-    lan_ipv4: Option<Ipv4Addr>,
-    lan_ipv6: Option<Ipv6Addr>,
-}
-
-impl CoordinatorClient {
-    /// Trusts an operator-provided certificate if one was configured.
-    fn new(
-        cfg: Config,
-        detected: BTreeMap<String, String>,
-        lan_ipv4: Option<Ipv4Addr>,
-        lan_ipv6: Option<Ipv6Addr>,
-    ) -> Result<Self> {
-        // A Coordinator host that is down answers nothing at all; do not wait out the
-        // kernel's own connect timeout, which is minutes.
-        let mut builder = reqwest::Client::builder().connect_timeout(CONNECT_TIMEOUT);
-        if let Some(path) = &cfg.coordinator_cert {
-            let pem = std::fs::read(path)
-                .with_context(|| format!("reading Coordinator certificate {}", path.display()))?;
-            let cert = reqwest::Certificate::from_pem(&pem)
-                .with_context(|| format!("parsing Coordinator certificate {}", path.display()))?;
-            builder = builder.add_root_certificate(cert);
-        }
-        Ok(Self {
-            http: builder.build().context("building HTTP client")?,
-            cfg,
-            detected,
-            lan_ipv4,
-            lan_ipv6,
-        })
-    }
 }
 
 /// What the Coordinator last told this Machine to run and hold. A pass follows one
@@ -347,6 +299,14 @@ pub async fn run(cfg: Config) -> Result<()> {
         }
         tokio::time::sleep(RECONCILE_INTERVAL).await;
     }
+}
+
+fn format_labels(labels: &BTreeMap<String, String>) -> String {
+    labels
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// The DNS responder on this Machine's bridge gateways, one task per address.
