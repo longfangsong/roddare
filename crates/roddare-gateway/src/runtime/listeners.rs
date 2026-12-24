@@ -145,6 +145,9 @@ async fn bind_udp(port: u16) -> Result<UdpSocket> {
 fn dual_stack_tcp(port: u16) -> Result<TcpListener> {
     let socket = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP))?;
     socket.set_only_v6(false)?;
+    // Connections of an earlier listener may still occupy the port: those left by
+    // a gateway that was killed, or of a route that was removed and is back.
+    socket.set_reuse_address(true)?;
     socket.set_nonblocking(true)?;
     socket.bind(&SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), port).into())?;
     socket.listen(1024)?;
@@ -173,5 +176,23 @@ async fn tcp_accept_loop(port: u16, listener: TcpListener, state: Arc<GatewaySta
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpStream;
+
+    #[tokio::test]
+    async fn a_port_with_a_connection_left_on_it_can_be_bound_again() {
+        let listener = bind_tcp(0).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let _client = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+            .await
+            .unwrap();
+        let (_connection, _) = listener.accept().await.unwrap();
+        drop(listener);
+        assert!(bind_tcp(port).await.is_ok());
     }
 }

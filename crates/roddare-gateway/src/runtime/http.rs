@@ -11,6 +11,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
+use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioIo;
 use std::convert::Infallible;
 use std::error::Error;
@@ -20,9 +21,26 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::watch;
 
-const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(30);
-const UPSTREAM_BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+/// How long an upstream may take to accept a connection, or to acknowledge what
+/// was sent on one: after this its Machine is taken to be gone.
+const UPSTREAM_REACHABLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long either side may stay silent when it is its turn: an upstream that owes
+/// a response, or whoever is sending a body.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Connects to upstreams, and notices when one vanishes without closing its
+/// connections: a kept-alive connection to it would otherwise look usable.
+pub(super) fn upstream_connector() -> HttpConnector {
+    let mut connector = HttpConnector::new();
+    connector.set_connect_timeout(Some(UPSTREAM_REACHABLE_TIMEOUT));
+    connector.set_keepalive(Some(UPSTREAM_REACHABLE_TIMEOUT));
+    connector.set_keepalive_interval(Some(Duration::from_secs(10)));
+    #[cfg(target_os = "linux")]
+    connector.set_tcp_user_timeout(Some(UPSTREAM_REACHABLE_TIMEOUT));
+    connector
+}
 
 pub(super) async fn serve_connection<S>(io: S, state: Arc<GatewayState>, is_https: bool)
 where
@@ -109,10 +127,15 @@ async fn proxy_http(
             );
         }
     };
+    let (turn_tx, turn_rx) = watch::channel(Turn::Upstream);
+    let body = TurnBody {
+        inner: timed_body(body, IDLE_TIMEOUT),
+        turn: turn_tx,
+    };
     let mut upstream_req = match Request::builder()
         .method(parts.method.clone())
         .uri(upstream_uri)
-        .body(timed_body(body, UPSTREAM_BODY_IDLE_TIMEOUT))
+        .body(body.boxed_unsync())
     {
         Ok(req) => req,
         Err(e) => {
@@ -125,15 +148,15 @@ async fn proxy_http(
     *upstream_req.headers_mut() = end_to_end_headers(&parts.headers, wants_upgrade);
 
     let mut upstream_response =
-        match tokio::time::timeout(UPSTREAM_TIMEOUT, state.client().request(upstream_req)).await {
-            Ok(Ok(resp)) => resp,
-            Ok(Err(e)) => {
+        match await_response(state.client().request(upstream_req), turn_rx, IDLE_TIMEOUT).await {
+            Some(Ok(resp)) => resp,
+            Some(Err(e)) => {
                 return text_response(
                     StatusCode::BAD_GATEWAY,
                     format!("upstream {target} unreachable: {e}"),
                 );
             }
-            Err(_) => {
+            None => {
                 return text_response(
                     StatusCode::GATEWAY_TIMEOUT,
                     format!("upstream {target} timed out"),
@@ -144,7 +167,7 @@ async fn proxy_http(
     let headers = upstream_response.headers().clone();
     let is_upgrade_response = status == StatusCode::SWITCHING_PROTOCOLS;
     let upstream_upgrade = is_upgrade_response.then(|| hyper::upgrade::on(&mut upstream_response));
-    let body = timed_body(upstream_response.into_body(), UPSTREAM_BODY_IDLE_TIMEOUT);
+    let body = timed_body(upstream_response.into_body(), IDLE_TIMEOUT);
     let mut response = match Response::builder().status(status).body(body) {
         Ok(response) => response,
         Err(_) => return text_response(StatusCode::INTERNAL_SERVER_ERROR, "response".into()),
@@ -155,6 +178,69 @@ async fn proxy_http(
         tokio::spawn(tunnel_upgrade(client_upgrade, upstream_upgrade));
     }
     response
+}
+
+/// Whose move it is while a request is on its way.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Turn {
+    /// The client owes the next part of the request body.
+    Client,
+    /// The upstream owes a response, or has to take in what was sent.
+    Upstream,
+}
+
+/// Wait for `response` for as long as the upstream is not silent for `timeout`
+/// when it is its turn. A slow upload is not the upstream's silence; that it does
+/// not stall either is for the body's own timeout to see to. `None` means the
+/// upstream took too long.
+async fn await_response<T>(
+    response: impl Future<Output = T>,
+    mut turn: watch::Receiver<Turn>,
+    timeout: Duration,
+) -> Option<T> {
+    let mut response = std::pin::pin!(response);
+    let mut sending = true;
+    loop {
+        let upstream_owes = *turn.borrow_and_update() == Turn::Upstream || !sending;
+        tokio::select! {
+            result = &mut response => return Some(result),
+            // An error means that the body is gone: nothing more will be sent.
+            changed = turn.changed(), if sending => sending = changed.is_ok(),
+            _ = tokio::time::sleep(timeout), if upstream_owes => return None,
+        }
+    }
+}
+
+/// A request body that tells whose turn it is as it is sent.
+struct TurnBody {
+    inner: GatewayBody,
+    turn: watch::Sender<Turn>,
+}
+
+impl Body for TurnBody {
+    type Data = Bytes;
+    type Error = Box<dyn Error + Send + Sync>;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        let frame = Pin::new(&mut this.inner).poll_frame(cx);
+        this.turn.send_replace(match frame {
+            Poll::Ready(_) => Turn::Upstream,
+            Poll::Pending => Turn::Client,
+        });
+        frame
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
 }
 
 async fn tunnel_upgrade(client: hyper::upgrade::OnUpgrade, upstream: hyper::upgrade::OnUpgrade) {
@@ -209,7 +295,7 @@ fn timed_body(body: Incoming, timeout: Duration) -> GatewayBody {
     TimeoutBody::new(body, timeout).boxed_unsync()
 }
 
-/// Wraps a body so that a stalled upstream yields a timeout error instead of
+/// Wraps a body so that a stalled sender yields a timeout error instead of
 /// keeping the connection open forever. Each frame resets the timeout.
 struct TimeoutBody<B> {
     inner: B,
@@ -258,7 +344,7 @@ where
                     this.sleep = None;
                     Poll::Ready(Some(Err(Box::new(std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
-                        "upstream body timed out",
+                        "body timed out",
                     )) as Self::Error)))
                 } else {
                     Poll::Pending
@@ -326,6 +412,40 @@ fn text_response(status: StatusCode, text: String) -> Response<GatewayBody> {
 mod tests {
     use super::*;
     use http::HeaderValue;
+
+    const TIMEOUT: Duration = Duration::from_secs(30);
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_upload_does_not_use_up_the_upstreams_time() {
+        let (turn, turns) = watch::channel(Turn::Upstream);
+        let response = async {
+            for _ in 0..10 {
+                turn.send_replace(Turn::Client);
+                tokio::time::sleep(TIMEOUT * 2).await;
+                turn.send_replace(Turn::Upstream);
+                tokio::time::sleep(TIMEOUT / 2).await;
+            }
+            drop(turn);
+            tokio::time::sleep(TIMEOUT / 2).await;
+            "answer"
+        };
+        assert_eq!(
+            await_response(response, turns, TIMEOUT).await,
+            Some("answer")
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_upstream_that_does_not_answer_is_given_up() {
+        for last_turn in [Turn::Upstream, Turn::Client] {
+            let (turn, turns) = watch::channel(last_turn);
+            drop(turn);
+            let started = tokio::time::Instant::now();
+            let response = std::future::pending::<()>();
+            assert_eq!(await_response(response, turns, TIMEOUT).await, None);
+            assert_eq!(started.elapsed(), TIMEOUT);
+        }
+    }
 
     #[test]
     fn https_redirect_omits_default_port() {

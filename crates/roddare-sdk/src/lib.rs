@@ -504,74 +504,6 @@ pub fn render_declarations(declarations: &[Declaration]) -> Result<String, Strin
     Ok(file)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_declaration_file_round_trips_and_skips_empty_documents() {
-        let file = b"kind: volume\nname: data\nmachine: m1\n---\n\n---\nkind: service\nname: web\nimage: nginx:alpine\n";
-        let declarations = parse_declarations(file).unwrap();
-        assert_eq!(declarations.len(), 2);
-        assert_eq!(declarations[0].label(), "volume/data");
-        assert_eq!(declarations[1].label(), "service/web");
-
-        let rendered = render_declarations(&declarations).unwrap();
-        assert!(rendered.contains("kind: volume"), "{rendered}");
-        assert!(rendered.contains("---"), "{rendered}");
-        assert_eq!(
-            parse_declarations(rendered.as_bytes()).unwrap(),
-            declarations
-        );
-    }
-
-    #[test]
-    fn json_is_a_declaration_file_too() {
-        let file = br#"{"kind":"service","name":"web","image":"nginx:alpine"}"#;
-        let declarations = parse_declarations(file).unwrap();
-        assert_eq!(declarations.len(), 1);
-        assert_eq!(declarations[0].label(), "service/web");
-    }
-
-    #[test]
-    fn an_empty_file_declares_nothing_and_an_unknown_kind_is_refused() {
-        assert!(parse_declarations(b"").unwrap().is_empty());
-        let err = parse_declarations(b"kind: task\nname: backup\n").unwrap_err();
-        assert!(err.contains("task"), "{err}");
-    }
-
-    #[test]
-    fn service_views_expose_a_readable_exit_reason_not_a_raw_code() {
-        let view = ServiceView {
-            name: "web".to_string(),
-            image: "nginx:alpine".to_string(),
-            command: None,
-            env: BTreeMap::new(),
-            user: None,
-            on: None,
-            constraints: Vec::new(),
-            ports: Vec::new(),
-            mounts: Vec::new(),
-            files: Vec::new(),
-            cap_add: Vec::new(),
-            machine: Some("m1".to_string()),
-            state: ServiceStateView::Restarting {
-                last_exit_reason: Some("killed by signal 9 (SIGKILL)".to_string()),
-            },
-            restarts: 1,
-            last_exit_reason: Some("killed by signal 9 (SIGKILL)".to_string()),
-        };
-        let json = serde_json::to_value(&view).unwrap();
-        assert_eq!(json["last_exit_reason"], "killed by signal 9 (SIGKILL)");
-        assert_eq!(
-            json["state"]["last_exit_reason"],
-            "killed by signal 9 (SIGKILL)"
-        );
-        assert!(json.get("last_exit_code").is_none());
-        assert!(json["state"].get("last_exit_code").is_none());
-    }
-}
-
 // ---- Client ----------------------------------------------------------------
 
 #[derive(Debug)]
@@ -1038,5 +970,73 @@ impl Client {
         self.send(Method::DELETE, &format!("/api/v1/keys/{name}"))
             .await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_declaration_file_round_trips_and_skips_empty_documents() {
+        let file = b"kind: volume\nname: data\nmachine: m1\n---\n\n---\nkind: service\nname: web\nimage: nginx:alpine\n";
+        let declarations = parse_declarations(file).unwrap();
+        assert_eq!(declarations.len(), 2);
+        assert_eq!(declarations[0].label(), "volume/data");
+        assert_eq!(declarations[1].label(), "service/web");
+
+        let rendered = render_declarations(&declarations).unwrap();
+        assert!(rendered.contains("kind: volume"), "{rendered}");
+        assert!(rendered.contains("---"), "{rendered}");
+        assert_eq!(
+            parse_declarations(rendered.as_bytes()).unwrap(),
+            declarations
+        );
+    }
+
+    #[test]
+    fn json_is_a_declaration_file_too() {
+        let file = br#"{"kind":"service","name":"web","image":"nginx:alpine"}"#;
+        let declarations = parse_declarations(file).unwrap();
+        assert_eq!(declarations.len(), 1);
+        assert_eq!(declarations[0].label(), "service/web");
+    }
+
+    #[test]
+    fn an_empty_file_declares_nothing_and_an_unknown_kind_is_refused() {
+        assert!(parse_declarations(b"").unwrap().is_empty());
+        let err = parse_declarations(b"kind: task\nname: backup\n").unwrap_err();
+        assert!(err.contains("task"), "{err}");
+    }
+
+    #[test]
+    fn service_views_expose_a_readable_exit_reason_not_a_raw_code() {
+        let view = ServiceView {
+            name: "web".to_string(),
+            image: "nginx:alpine".to_string(),
+            command: None,
+            env: BTreeMap::new(),
+            user: None,
+            on: None,
+            constraints: Vec::new(),
+            ports: Vec::new(),
+            mounts: Vec::new(),
+            files: Vec::new(),
+            cap_add: Vec::new(),
+            machine: Some("m1".to_string()),
+            state: ServiceStateView::Restarting {
+                last_exit_reason: Some("killed by signal 9 (SIGKILL)".to_string()),
+            },
+            restarts: 1,
+            last_exit_reason: Some("killed by signal 9 (SIGKILL)".to_string()),
+        };
+        let json = serde_json::to_value(&view).unwrap();
+        assert_eq!(json["last_exit_reason"], "killed by signal 9 (SIGKILL)");
+        assert_eq!(
+            json["state"]["last_exit_reason"],
+            "killed by signal 9 (SIGKILL)"
+        );
+        assert!(json.get("last_exit_code").is_none());
+        assert!(json["state"].get("last_exit_code").is_none());
     }
 }

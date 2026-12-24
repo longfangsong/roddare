@@ -203,7 +203,6 @@ pub struct UdpRoute {
 #[derive(Debug, Clone)]
 pub struct ResolvedConfig {
     pub ports: Ports,
-    pub base_domain: Option<String>,
     pub acme: ResolvedAcme,
     pub http_routes: Vec<ResolvedHttpRoute>,
     pub tcp_routes: Vec<ResolvedTcpRoute>,
@@ -232,7 +231,6 @@ pub struct ResolvedHttpRoute {
     pub port: u16,
     pub tls: ResolvedTls,
     pub redirect_https: bool,
-    pub subdomain: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -352,10 +350,13 @@ impl ResolvedConfig {
         }
     }
 
+    /// The route for a request to `host`. An exact name wins over a wildcard,
+    /// wherever the two are in the file.
     pub fn http_route_for(&self, host: &str) -> Option<&ResolvedHttpRoute> {
-        self.http_routes
-            .iter()
-            .find(|route| domain::matches(&route.host, host))
+        let routes = || self.http_routes.iter();
+        routes()
+            .find(|route| route.host == host)
+            .or_else(|| routes().find(|route| domain::matches(&route.host, host)))
     }
 
     /// The route for a connection to `port`. An exact name wins over a wildcard,
@@ -413,7 +414,6 @@ pub fn resolve(config: Config, base_dir: &Path, ports: Ports) -> Result<Resolved
 
     Ok(ResolvedConfig {
         ports,
-        base_domain,
         acme,
         http_routes,
         tcp_routes,
@@ -445,7 +445,6 @@ fn resolve_http_routes(
             port: route.port,
             tls,
             redirect_https: route.redirect_https.unwrap_or(http_redirect),
-            subdomain,
         });
     }
     Ok(http_routes)
@@ -683,9 +682,7 @@ mod tests {
         unsafe { std::env::set_var("DYNU_API_KEY", "test-key") };
         let yaml = include_str!("../config.example.yaml");
         let resolved = parse(yaml).unwrap();
-        assert_eq!(resolved.base_domain.as_deref(), Some("apps.example.com"));
-        let generated = resolved.http_routes.iter().find(|r| r.subdomain).unwrap();
-        assert_eq!(generated.host, "web.apps.example.com");
+        assert_eq!(resolved.http_routes[0].host, "web.apps.example.com");
         assert!(
             resolved
                 .tcp_routes
@@ -790,6 +787,29 @@ udp:
             "admin"
         );
         assert!(resolved.udp_route(5353).is_some());
+    }
+
+    #[test]
+    fn an_exact_http_host_wins_over_a_wildcard_listed_before_it() {
+        let yaml = "\
+http:
+  routes:
+    - host: '*.example.com'
+      service: any
+      port: 1
+    - host: www.example.com
+      service: web
+      port: 1
+";
+        let resolved = parse(yaml).unwrap();
+        let service = |host| {
+            resolved
+                .http_route_for(host)
+                .map(|route| route.service.as_str())
+        };
+        assert_eq!(service("www.example.com"), Some("web"));
+        assert_eq!(service("other.example.com"), Some("any"));
+        assert_eq!(service("example.com"), None);
     }
 
     #[test]

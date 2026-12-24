@@ -4,19 +4,29 @@
 use crate::config::ExecHooks;
 use crate::dns::{BoxFuture, DnsHooks};
 use anyhow::{Context, Result, bail};
+use std::time::Duration;
 
-async fn run_command(command: &[String], envs: &[(&str, &str)]) -> Result<()> {
+/// How long one command may run. Certificates are handled one after another, so
+/// a command that hangs would keep every other one from being renewed.
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(300);
+
+async fn run_command(command: &[String], envs: &[(&str, &str)], timeout: Duration) -> Result<()> {
     let Some((program, args)) = command.split_first() else {
         bail!("empty DNS provider command");
     };
     let mut cmd = tokio::process::Command::new(program);
-    cmd.args(args);
+    cmd.args(args).kill_on_drop(true);
     for (key, value) in envs {
         cmd.env(key, value);
     }
-    let output = cmd
-        .output()
+    let output = tokio::time::timeout(timeout, cmd.output())
         .await
+        .with_context(|| {
+            format!(
+                "DNS provider command {program} did not finish within {}s",
+                timeout.as_secs()
+            )
+        })?
         .with_context(|| format!("spawning DNS provider command {program}"))?;
     if !output.status.success() {
         bail!(
@@ -42,6 +52,7 @@ async fn run_txt_command(
             ("RODDARE_DNS_RECORD_NAME", record_name),
             ("RODDARE_DNS_RECORD_VALUE", value),
         ],
+        COMMAND_TIMEOUT,
     )
     .await
     .with_context(|| format!("exec DNS provider {action}"))
@@ -75,6 +86,17 @@ impl DnsHooks for ExecHooks {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[tokio::test]
+    async fn a_command_that_hangs_is_given_up() {
+        let command = ["/bin/sleep".to_string(), "60".to_string()];
+        let started = std::time::Instant::now();
+        let error = run_command(&command, &[], Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("did not finish"), "{error:#}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
 
     #[tokio::test]
     async fn exec_provider_passes_the_documented_environment() {

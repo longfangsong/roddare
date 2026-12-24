@@ -23,6 +23,7 @@ UDP_LISTEN_PORT = 15354
 UDP_BACKEND_PORT = 15353
 UDP_LISTEN_V6_PORT = 15356
 UDP_BACKEND_V6_PORT = 15355
+UDP_LISTEN_V4_PORT = 15357
 
 
 def udp_echo(stop: threading.Event, family: int, host: str, port: int) -> None:
@@ -38,6 +39,17 @@ def udp_echo(stop: threading.Event, family: int, host: str, port: int) -> None:
             server.sendto(data, addr)
     finally:
         server.close()
+
+
+def udp_answers(port: int) -> bool:
+    """Whether one datagram to the gateway's UDP `port` comes back."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+        client.settimeout(1)
+        client.sendto(b"ping", ("127.0.0.1", port))
+        try:
+            return client.recvfrom(1024)[0] == b"ping"
+        except OSError:
+            return False
 
 
 def read_http_response(sock) -> bytes:
@@ -72,6 +84,8 @@ def main() -> None:
     ipv6 = lib.ipv6_available()
     if ipv6:
         hosts["udpecho6.roddare"] = "::1"
+        # On IPv4 only, though the name has both, as on a dual-stack Machine.
+        hosts["udpecho4.roddare"] = ["::1", "127.0.0.1"]
     restore_hosts = lib.add_hosts(hosts)
     stop = threading.Event()
     threads = [
@@ -95,7 +109,7 @@ def main() -> None:
         work = lib.WORK / "gateway-tcp-udp"
         work.mkdir(parents=True, exist_ok=True)
         config = work / "config.yaml"
-        config.write_text(
+        routes = (
             f"""tcp:
   routes:
     - listen: {RAW_TCP_PORT}
@@ -127,22 +141,24 @@ udp:
                 f"    - listen: {UDP_LISTEN_V6_PORT}\n"
                 f"      service: udpecho6\n"
                 f"      port: {UDP_BACKEND_V6_PORT}\n"
+                f"    - listen: {UDP_LISTEN_V4_PORT}\n"
+                f"      service: udpecho4\n"
+                f"      port: {UDP_BACKEND_PORT}\n"
                 if ipv6
                 else ""
             )
         )
-        lib.start_process(
-            [
-                str(lib.GATEWAY_BIN),
-                "--config",
-                str(config),
-                "--http-port",
-                str(HTTP_PORT),
-                "--https-port",
-                str(HTTPS_PORT),
-            ],
-            "gateway-tcp-udp.log",
-        )
+        config.write_text(routes)
+        command = [
+            str(lib.GATEWAY_BIN),
+            "--config",
+            str(config),
+            "--http-port",
+            str(HTTP_PORT),
+            "--https-port",
+            str(HTTPS_PORT),
+        ]
+        gateway = lib.start_process(command, "gateway-tcp-udp.log")
 
         # Raw TCP: wait until the backend answers an HTTP request over the
         # plain TCP route.
@@ -205,11 +221,45 @@ udp:
             if data != b"ping-upstream6":
                 lib.fail(f"UDP echo via IPv6 upstream returned {data!r}")
             print("PASS: UDP forwards to IPv6 upstreams")
+
+            # The first datagram may be lost to the address nobody listens on.
+            lib.retry(5, "a UDP Service on IPv4 only answers", lambda: udp_answers(UDP_LISTEN_V4_PORT))
+            for _ in range(5):
+                if not udp_answers(UDP_LISTEN_V4_PORT):
+                    lib.fail("the gateway went back to the address that refuses")
+            print("PASS: UDP reaches a dual-stack Service that listens on IPv4 only")
+
+        # Routes that go and come back, with a client still connected.
+        connected = socket.create_connection(("127.0.0.1", RAW_TCP_PORT), timeout=5)
+        connected.sendall(b"GET / HTTP/1.1\r\nHost: web1\r\n\r\n")
+        read_http_response(connected)
+        config.write_text("tcp:\n  routes: []\n")
+        lib.retry(10, "the TCP route is gone", lambda: not accepts(RAW_TCP_PORT))
+        config.write_text(routes)
+        lib.retry(10, "the TCP route is back", lambda: accepts(RAW_TCP_PORT))
+        lib.retry(5, "the UDP route is back", lambda: udp_answers(UDP_LISTEN_PORT))
+        print("PASS: a removed route can be added again while an old connection is open")
+
+        # A new gateway takes over the ports of one that died with clients connected.
+        gateway.kill()
+        gateway.wait()
+        gateway = lib.start_process(command, "gateway-tcp-udp-restarted.log")
+        lib.retry(5, "the gateway is back", lambda: accepts(RAW_TCP_PORT))
+        connected.close()
+        print("PASS: the gateway restarts while clients of the old one are connected")
     finally:
         stop.set()
         for thread in threads:
             thread.join(timeout=2)
         restore_hosts()
+
+
+def accepts(port: int) -> bool:
+    try:
+        socket.create_connection(("127.0.0.1", port), timeout=2).close()
+        return True
+    except OSError:
+        return False
 
 
 def raw_http(port: int, sni, host: str, connect_host: str = "127.0.0.1") -> bytes:
