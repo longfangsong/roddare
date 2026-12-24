@@ -221,8 +221,10 @@ pub fn ensure_bridge_with_local_subnets(
                 bridge_has_address(BRIDGE_NAME, &gateway_ipv4_for(index)).unwrap_or(false)
             });
             if !keep_v4 {
+                // Only IPv4. The bridge's IPv6 link-local address is what the kernel
+                // looks for an Instance from when a packet comes from another Machine.
                 let _ = Command::new("ip")
-                    .args(["addr", "flush", "dev", BRIDGE_NAME])
+                    .args(["-4", "addr", "flush", "dev", BRIDGE_NAME])
                     .status();
             }
             run_ip(&[
