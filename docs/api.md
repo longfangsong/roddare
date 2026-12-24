@@ -282,7 +282,7 @@ Secret 的值由 Coordinator 保存在 Desired state 文件中，以便下发给
 
 ### 声明文件（Declaration files）
 
-**Declaration file** 是一个 YAML 文件，可声明任意多个 **Service** 和 **Volume**：每份文档一个对象，自带 `kind`（`service` / `volume`）和 `name`。JSON 是合法的 YAML，所以同样接受。文档顺序无关，空文档被跳过。
+**Declaration file** 是一个 YAML 文件，可声明任意多个 **Service** 和 **Volume**：每份文档一个对象，自带 `kind`（`service` / `volume`）和 `name`。JSON 是合法的 YAML，所以同样接受。文档顺序无关，空文档被跳过。不认识的字段（例如把 `mounts` 写成 `mount`）会让整个文件被拒绝，返回 `400` 并指出字段名。
 
 ```yaml
 kind: volume
@@ -375,4 +375,6 @@ client.delete_declarations(file_bytes).await?;
 let yaml = client.desired_state().await?;
 ```
 
-错误类型区分 `Error::Unreachable`（连不上 Coordinator）与 `Error::Api { status, message }`（API 拒绝）。
+错误类型区分 `Error::Unreachable`（连不上 Coordinator）、`Error::Api { status, message }`（API 拒绝）、`Error::Decode`（读不懂响应）与 `Error::InvalidName`（名字为空、`.` 或 `..`，请求没有发出）。连接最多等 10 秒。
+
+Coordinator 比 SDK 新时，SDK 不认识的 Service 状态读作 `ServiceStateView::Other`。
