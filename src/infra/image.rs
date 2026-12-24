@@ -146,6 +146,17 @@ pub struct Image {
     pub config: ImageConfig,
 }
 
+impl Image {
+    /// Which image this is: the name of its store directory, which comes from the
+    /// digest. A tag such as `latest` may name another one later.
+    pub fn id(&self) -> Result<&str> {
+        self.rootfs
+            .parent()
+            .and_then(|dir| dir.file_name()?.to_str())
+            .with_context(|| format!("no image directory in {}", self.rootfs.display()))
+    }
+}
+
 /// Pull `image_ref` (e.g. `docker.io/library/alpine:latest`) into `store_dir`,
 /// returning its extracted rootfs and the config blob's run fields.
 ///
@@ -473,8 +484,12 @@ fn is_latest_tag(reference: &Reference) -> bool {
 /// The store is small (one directory per distinct image on one Machine), so a
 /// linear scan beats maintaining an index that could drift out of sync with
 /// what is actually on disk.
+///
+/// Once `latest` has moved, the old image and the new one both name it. The marker
+/// written last is the one that counts.
 fn find_for_reference(store_dir: &Path, image_ref: &str) -> Option<PathBuf> {
     let entries = std::fs::read_dir(store_dir).ok()?;
+    let mut newest = None;
     for entry in entries.flatten() {
         let dir = entry.path();
         // Staging directories are dot-prefixed and only ever hold partial or
@@ -489,13 +504,13 @@ fn find_for_reference(store_dir: &Path, image_ref: &str) -> Option<PathBuf> {
         if !dir.join("rootfs").exists() {
             continue;
         }
-        if let Ok(marker) = std::fs::read_to_string(dir.join("roddare.reference"))
-            && marker.trim() == image_ref
-        {
-            return Some(dir);
+        let marker = dir.join("roddare.reference");
+        if std::fs::read_to_string(&marker).is_ok_and(|name| name.trim() == image_ref) {
+            let written = marker.metadata().and_then(|m| m.modified()).ok();
+            newest = newest.max(Some((written, dir)));
         }
     }
-    None
+    newest.map(|(_, dir)| dir)
 }
 
 /// The store directory for one manifest digest: `<store_dir>/<algo>-<hex12>`.
@@ -1197,6 +1212,29 @@ mod tests {
         )
         .unwrap();
         assert!(!is_latest_tag(&digest));
+    }
+
+    #[test]
+    fn find_for_reference_prefers_the_image_a_moved_tag_named_last() {
+        let store = std::env::temp_dir().join(format!("roddare-moved-tag-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&store);
+        let now = std::time::SystemTime::now();
+        for (name, age) in [("sha256-a", 20), ("sha256-b", 10), ("sha256-c", 30)] {
+            let dir = store.join(name);
+            std::fs::create_dir_all(dir.join("rootfs")).unwrap();
+            std::fs::write(dir.join("roddare.reference"), "alpine:latest").unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(dir.join("roddare.reference"))
+                .unwrap()
+                .set_modified(now - Duration::from_secs(age))
+                .unwrap();
+        }
+        assert_eq!(
+            find_for_reference(&store, "alpine:latest"),
+            Some(store.join("sha256-b"))
+        );
+        std::fs::remove_dir_all(&store).unwrap();
     }
 
     #[test]

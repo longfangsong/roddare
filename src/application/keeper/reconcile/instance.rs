@@ -141,6 +141,7 @@ impl Keeper {
         let container_spec = container::ContainerSpec {
             service: &spec.name,
             rootfs,
+            image_id: image.id()?,
             args: args.as_deref(),
             env: &env,
             user,
