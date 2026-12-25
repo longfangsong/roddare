@@ -21,9 +21,9 @@
 //!
 //! Like the application layer, this talks to the outside world (a registry over
 //! HTTPS, the filesystem, the network stack); unlike the domain layer, none of
-//! its code encodes a business rule. There is currently a single caller
-//! (`application::keeper`), so no port/adapter traits are introduced yet; they
-//! can be extracted when a second consumer appears.
+//! its code encodes a business rule. Each mechanism has a single implementation,
+//! so its callers use it directly, with no port/adapter traits; one can be
+//! extracted when a second implementation appears.
 
 pub mod container;
 pub mod dns;

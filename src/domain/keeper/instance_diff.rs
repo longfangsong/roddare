@@ -1,6 +1,6 @@
 //! How the Instances on a Machine differ from what the Coordinator assigned to
 //! it, and so which ones its Keeper creates, replaces or removes. Pure domain
-//! logic — no runc, no HTTP: `application/keeper/reconcile.rs` observes the
+//! logic — no runc, no HTTP: `application/keeper/reconcile/` observes the
 //! Instances and carries the actions out. When an exited Instance should come
 //! back is [`super::restart`]'s rule.
 
