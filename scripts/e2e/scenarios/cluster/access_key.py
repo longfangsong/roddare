@@ -101,6 +101,11 @@ def main() -> None:
     harness.retry(20, "the other key still works", lambda: status("GET", "services", None, laptop) == 200)
     check_refused(default, "a revoked key after a restart")
     print("PASS: a restarted Coordinator knows which keys are valid")
+    # m2 joined with the revoked one, and nobody gave it another.
+    services.wait_running("later-m1", "later-m2", timeout_secs=30)
+    services.run("last", on="m2")
+    services.wait_running("last")
+    print("PASS: and its Machines, whichever key they joined with")
 
 
 if __name__ == "__main__":
