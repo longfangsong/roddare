@@ -6,29 +6,21 @@ When a rule here makes the code harder to follow, say so in the pull request and
 
 ## Layers
 
-The `roddare` crate has three layers. Each one answers a different question:
+The `roddare` crate follows the standard domain driven design layered architecture:
 
-| Layer | Question | May use | Must not |
+| Layer | What does it contain | May use | Must not |
 |---|---|---|---|
-| `domain/` | What should happen? | itself, plain types of `roddare-sdk` | do IO, know HTTP, read the clock |
-| `application/` | In what order, and with what state? | `domain`, `infra` | decide a cluster rule |
-| `infra/` | How is it done on this Machine? | the shared vocabulary re-exported by `domain` | call a rule, know `application` |
+| `domain/` | Encapsulate core business logic, invariants, and domain concepts (such as entities, value objects, aggregates, domain services, and domain events) | itself, plain types of `roddare-sdk` | do IO, know HTTP, read the clock |
+| `application/` | Orchestrating use cases and transaction boundaries; validating invocation permissions and external inputs | `domain`, `infra` | decide a cluster rule |
+| `infra/` | Provides general technical capabilities and external integration implementations for the upper layers (such as database persistence, repository implementations, message queues, caching, and third-party API clients) | the shared vocabulary re-exported by `domain` | call a rule, know `application` |
 
-`main.rs` sits on top: it parses and checks the command line, then calls a role's entry point or the API client. Its `image` and `network` commands try out a single mechanism and call `infra` directly.
-
-- **The domain decides, the application carries out.** `domain/keeper/instance_diff.rs` returns `InstanceAction`s; `application/keeper/reconcile/` executes them. A rule written this way can be tested without runc, a network or a server.
-- **Pass in what a rule needs.** The domain takes `now: Instant` as a parameter instead of asking for the time, and gets observations as values.
-- **A refusal is a domain value.** `Refusal` says why the cluster will not do something and whose move is next. Only the HTTP module turns it into a status code.
-- **Infra reports facts and does what it is told.** `rules_present()` says whether the firewall rules are there. That they must be restored is the application's business.
-
-There are no port or adapter traits. `application` calls `infra` directly, because each mechanism has one implementation. Add a trait when a second one exists, not before.
+`main.rs` sits on top: it parses and checks the command line, then calls a role's entry point or the API client.
 
 ### Where does it go?
 
 1. Could it be wrong while every system call works? It is a rule: `domain/`.
 2. Does it run a command, touch a file or the kernel, or parse an external format? It is a mechanism: `infra/`.
 3. Does it hold state between steps, or put the two above in order? It is orchestration: `application/`.
-4. Does it only change the shape of data for a caller? It is an adapter or a view, at the edge of `application/`.
 
 If a function is several of these, split it.
 
@@ -49,8 +41,7 @@ The Coordinator and the Keeper are two programs that happen to share a binary. `
 | `roddare` | The cluster: both roles and the command line | `roddare-sdk` |
 | `roddare-gateway` | The ingress gateway, an ordinary Service | `roddare-sdk` |
 
-- A type an operator or a tool sees belongs in `roddare-sdk`. A type only Keepers and the Coordinator exchange belongs in `protocol.rs`.
-- Do not define the same shape twice and copy it field by field. Convert only where the two sides really differ.
+- A type an operator or a tool sees belongs in `roddare-sdk`.
 - Make a new crate for a separate program or a public contract. To group code, a module is enough.
 
 ## Modules
@@ -87,23 +78,13 @@ keeper/
 
 ### One subject, one place
 
-- Everything about one thing is in one file. A Volume's creation, first initialisation and deletion are all in `volume.rs`, not with the Instances that mount it, because the Volume outlives them.
+- Everything about one thing is in one module. A Volume's creation, first initialisation and deletion are all in `volume.rs`, not with the Instances that mount it, because the Volume outlives them.
 - A sequence is written out once. All steps of a reconciliation pass are listed in `reconcile()`.
 - A helper with one caller lives next to that caller.
 
 ### Visibility
 
 Give each item the smallest visibility that works: private, then `pub(super)`, then `pub(in crate::path)`. A child can already see its ancestors' private items, so shared state in `mod.rs` needs no `pub`. Keep the files of a role private and re-export what callers need; the parts of `infra/` and `domain/keeper/` are public modules, because callers name them (`network::ensure_route`).
-
-## State and types
-
-- **State has one owner.** The reconciliation loop owns the `Keeper`, so its fields need no lock. Share only what really crosses tasks, such as `Reports`.
-- **Work from one snapshot.** A pass follows one `Assignment` from beginning to end, however many arrive meanwhile.
-- **Group fields that belong together** into a named type (`Applied`, `Reports`) rather than prefixing their names.
-- **Use the real type.** An address is an `Ipv4Addr`, not a `String`. Parse at the edge, and compare values rather than text.
-- **"Not known yet" is not "empty".** Keep it apart, with an `Option` or a variant. Treating the first as the second would delete Instances and data.
-- **An action carries what it was decided on**, as `InstanceAction::Keep(ServiceSpec)` does, so that it cannot be carried out with something newer.
-- **Do not forget what may still exist.** A record goes only after the thing it describes is gone.
 
 ## Names
 
@@ -123,56 +104,8 @@ Give each item the smallest visibility that works: private, then `pub(super)`, t
 
 - **A test's name is the sentence it proves:** `a_volume_whose_initialisation_failed_is_initialised_again`.
 
-## Comments
-
-Write down what the code cannot say: why it is done this way, what would go wrong otherwise, and which decision it follows (`ADR 0003`). When you move or rename something, check the comments that mention it, including those in other modules.
-
 ## Tests
 
 - Rules are tested in `domain/`, with plain values.
 - Unit tests sit at the end of the file they test, and move along with it. When they outgrow it, they get a `tests.rs` beside it.
 - What needs runc, nftables or several Machines gets an end-to-end scenario. A fix there comes with a scenario that fails without it.
-
-### End-to-end scenarios
-
-CI does not run them, because they need root and runc. Run the ones your change touches, and all of them before a pull request that changes what a Keeper does to its Machine: `scripts/e2e-docker.sh`, or `scripts/e2e-docker.sh network` for one directory.
-
-A scenario goes into the directory of `scripts/e2e/scenarios/` for what it is about:
-
-| Directory | About |
-|---|---|
-| `cluster/` | joining, placement, Access keys, a Coordinator, Keeper or Machine that goes away |
-| `instance/` | the life of an Instance: start, restart, update, stop, removal |
-| `container/` | what a program finds inside: files, devices, Volumes, Secrets |
-| `network/` | addresses, DNS, routes, Machine ports, the firewall |
-| `gateway/` | `roddare-gateway` |
-
-What scenarios share is in `scripts/e2e/`:
-
-| Module | For |
-|---|---|
-| `harness.py` | waiting (`retry`), failing (`fail`), starting processes, cleaning up |
-| `cluster.py` | the Machines and the Coordinator; `roddare(...)` runs the command line |
-| `services.py` | declaring Services and looking at their Instances |
-| `lan.py` | Machines with a network of their own, whose cable can be pulled |
-| `localhost.py` | the host the scenario runs on |
-| `gateway.py` | the gateway, its config and requests to it |
-
-- **See it fail first.** Run a new check against a binary without the fix, or with the behaviour broken on purpose, and see it fail at the step you expect. A check that has never failed may not be able to.
-- **Show that a "no" means something.** Before checking that a port is closed or a file unreadable, show that the same request gets through when it should.
-- **Wait for the thing itself.** Use `retry` on what you are waiting for, not a fixed `sleep`. Only checking that nothing happens needs a fixed time. `running` says that a process was there, not that it is ready; `services.wait_output` waits for what it says.
-- **Choose the right Machines.** `cluster.boot_two_machines()` is quick, but both Keepers share one network. What is about traffic between Machines, or losing one, needs `lan.boot()`.
-- **One subject per scenario.** A failure ends the scenario, and hides every check after it.
-- **Leave nothing behind**, however the scenario ends. Start processes with `harness.start_process`, and register anything else you change on the host to be undone.
-
-## Changing the structure
-
-- Keep moving code apart from changing what it does, in separate commits. Each commit builds and passes the tests.
-- If behaviour does change along the way, however little, say so in the commit and the pull request.
-
-## Known exceptions
-
-These are left over, not examples to follow:
-
-- `DnsEntry` and `InstanceReport` carry addresses as strings.
-- `infra/utils.rs` is named for nothing in particular.
