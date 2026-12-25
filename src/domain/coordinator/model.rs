@@ -6,6 +6,7 @@ use roddare_sdk::VolumeState;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 /// What is kept of an Access key's secret: enough to recognise it, not to learn
 /// it. Plain SHA-256 will do because the secret is 32 random bytes, which nobody
@@ -76,4 +77,10 @@ pub struct MachineRecord {
     /// the same addresses back. `None` only before the first join completes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subnet_index: Option<u8>,
+    /// The LAN addresses the Machine last reported, by which a restarted
+    /// Coordinator still knows its Keeper (ADR 0008).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lan_ipv4: Option<Ipv4Addr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lan_ipv6: Option<Ipv6Addr>,
 }

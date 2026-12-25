@@ -69,6 +69,8 @@ mod tests {
                 name: "m1".into(),
                 labels: [("os".to_string(), "linux".to_string())].into(),
                 subnet_index: None,
+                lan_ipv4: Some("192.168.1.10".parse().unwrap()),
+                lan_ipv6: None,
             },
         );
         DesiredState {

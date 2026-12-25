@@ -275,6 +275,40 @@ async fn a_reported_loopback_or_link_local_address_is_not_trusted() {
 }
 
 #[tokio::test]
+async fn a_restarted_coordinator_knows_its_machines_by_their_last_lan_address() {
+    let path = std::env::temp_dir().join(format!(
+        "roddare-coord-remembered-lan-test-{}.json",
+        std::process::id()
+    ));
+    let start = |desired| CoordinatorAppService::new(path.clone(), desired, "m1".into(), 7777);
+    let beat = async |app: &CoordinatorAppService, ipv4: &str| {
+        let lan = Some(ipv4.parse().unwrap());
+        app.handle_heartbeat("m2".into(), BTreeMap::new(), vec![], lan, None, vec![])
+            .await
+            .unwrap()
+            .unwrap();
+    };
+    let (old, new) = ("192.168.1.10", "192.168.1.20");
+    let app = start(DesiredState::default());
+    app.join("m2".into(), BTreeMap::new(), None, None)
+        .await
+        .unwrap();
+    beat(&app, old).await;
+
+    // Whether or not the key it joined with is still valid.
+    let app = start(state_file::load(&path).await.unwrap());
+    assert!(app.is_in_cluster_source(old.parse().unwrap()).await);
+
+    // Once it reports from elsewhere, the old address is anyone's.
+    beat(&app, new).await;
+    for app in [app, start(state_file::load(&path).await.unwrap())] {
+        assert!(app.is_in_cluster_source(new.parse().unwrap()).await);
+        assert!(!app.is_in_cluster_source(old.parse().unwrap()).await);
+    }
+    std::fs::remove_file(&path).unwrap();
+}
+
+#[tokio::test]
 async fn exec_requests_use_the_keeper_stream_and_stream_their_output() {
     use base64::Engine as _;
 

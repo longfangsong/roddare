@@ -22,7 +22,9 @@ mod refusal;
 mod service;
 mod validation;
 
-pub use addressing::{dns_entries, routing_peers, unreported_services, unreported_subnets};
+pub use addressing::{
+    dns_entries, is_machine_lan_address, routing_peers, unreported_services, unreported_subnets,
+};
 pub use desired::DesiredState;
 pub use model::{AccessKeyHash, AccessKeyRecord, MachineRecord, Secret, Volume};
 pub use observed::ObservedState;

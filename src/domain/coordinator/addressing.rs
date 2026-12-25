@@ -4,6 +4,21 @@
 
 use super::{DesiredState, ObservedState};
 use crate::domain::{DnsEntry, InstancePhase, RoutingPeer};
+use std::net::IpAddr;
+
+/// Whether `addr` is the LAN address of a joined Machine: the one its Keeper
+/// reported, or the one remembered from before the Coordinator started until it
+/// reports again.
+pub fn is_machine_lan_address(
+    desired: &DesiredState,
+    observed: &ObservedState,
+    addr: IpAddr,
+) -> bool {
+    desired.machines.values().any(|m| match addr {
+        IpAddr::V4(ip) => observed.lan_ipv4_of(&m.name).or(m.lan_ipv4) == Some(ip),
+        IpAddr::V6(ip) => observed.lan_ipv6_of(&m.name).or(m.lan_ipv6) == Some(ip),
+    })
+}
 
 /// The other Machines `for_machine` must route to, each with the LAN address
 /// that is the next hop for its subnet (ADR 0006). A Machine without a subnet

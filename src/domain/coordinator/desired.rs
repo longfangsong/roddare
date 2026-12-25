@@ -12,6 +12,7 @@ use crate::domain::{EnvValue, ServiceSpec};
 use roddare_sdk::{Declaration, DeclarationDiff, VolumeRequest, VolumeState};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DesiredState {
@@ -90,10 +91,29 @@ impl DesiredState {
                 name,
                 labels: BTreeMap::new(),
                 subnet_index: None,
+                lan_ipv4: None,
+                lan_ipv6: None,
             });
         machine.subnet_index = Some(subnet_index);
         machine.labels.extend(labels);
         Ok(())
+    }
+
+    /// Keep the LAN addresses a Machine reported for the next start; a family that is
+    /// absent stays as it was. Returns whether anything changed.
+    pub fn remember_lan_addresses(
+        &mut self,
+        machine: &str,
+        lan_ipv4: Option<Ipv4Addr>,
+        lan_ipv6: Option<Ipv6Addr>,
+    ) -> bool {
+        let Some(record) = self.machines.get_mut(machine) else {
+            return false;
+        };
+        let known = (record.lan_ipv4, record.lan_ipv6);
+        record.lan_ipv4 = lan_ipv4.or(record.lan_ipv4);
+        record.lan_ipv6 = lan_ipv6.or(record.lan_ipv6);
+        known != (record.lan_ipv4, record.lan_ipv6)
     }
 
     /// Refuse a Machine name the cluster cannot use. One it already has is let

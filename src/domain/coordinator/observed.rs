@@ -85,14 +85,6 @@ impl ObservedState {
         observation.update_lan_addresses(lan_ipv4, lan_ipv6);
     }
 
-    /// Whether any joined Machine has reported this LAN address (either family).
-    pub fn has_lan_address(&self, addr: IpAddr) -> bool {
-        self.machines.values().any(|o| match addr {
-            IpAddr::V4(ip) => o.lan_ipv4 == Some(ip),
-            IpAddr::V6(ip) => o.lan_ipv6 == Some(ip),
-        })
-    }
-
     pub fn last_heartbeat(&self, machine: &str) -> Option<Instant> {
         self.machines.get(machine)?.last_heartbeat
     }

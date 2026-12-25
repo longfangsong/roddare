@@ -32,5 +32,6 @@ Alternatives considered:
 - Internal traffic stays plain HTTP, consistent with ADR 0006's trusted-LAN assumption; outside traffic can be encrypted when the operator supplies a certificate.
 - The **Coordinator** needs to know its own **Machine** name (`init --name`) to find its subnet index and bind the internal listener; the listener starts once that **Machine** has joined and its bridge exists.
 - A **Machine**'s LAN address changing (DHCP) makes its heartbeats look external until it re-authenticates with its **Access key**; the Keeper retries with the key on rejection.
+- The **Desired state** file keeps each **Machine**'s last LAN address, so a restarted **Coordinator** recognizes its **Machines** before they have reported, also when the key they joined with was revoked. A **Machine** whose key was revoked and whose address changes has to join with a valid one.
 - Because the trust boundary is source-IP based, an attacker able to spoof a cluster address on the LAN is inside. Acceptable for the single-trusted-operator model, and the reason outside entry points still require a key.
 - **Events** and their attribution are not part of this decision; PRD 0001 story 78 keeps the eventual requirement.
