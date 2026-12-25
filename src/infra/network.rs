@@ -584,6 +584,9 @@ pub fn apply_machine_ports(desired: &BTreeMap<String, PortForward>, gateways: &[
 /// `fib daddr type local` is iptables' `-m addrtype --dst-type LOCAL`: any
 /// address of this Machine. The table is `inet`, so each rule names its family
 /// (`meta nfproto ipv4/ipv6`) and DNATs to the Instance's matching address.
+/// `::1` is not forwarded: the kernel takes no reply for it from the bridge, and has
+/// no `route_localnet` for IPv6. A client is refused at once and can try 127.0.0.1,
+/// where it would wait for an answer that never comes.
 /// The comment names the Service and the port, which is what an operator sees
 /// in `nft list table inet roddare`.
 ///
@@ -628,21 +631,15 @@ fn machine_port_rules(
                     "meta nfproto ipv6 {not_gateway_ipv6}fib daddr type local {protocol} dport {number} {to_instance_ipv6}"
                 );
                 prerouting.push(rule.clone());
-                output.push(rule);
+                output.push(format!("ip6 daddr != ::1 {rule}"));
             }
         }
-        // `ip daddr 127.0.0.1` / `ip6 daddr ::1` is the whole point: traffic
-        // from the LAN arrives with the Machine's LAN address as its destination
-        // and is left alone.
+        // `ip daddr 127.0.0.1` is the whole point: traffic from the LAN arrives
+        // with the Machine's LAN address as its destination and is left alone.
         PortBind::Loopback => {
             output.push(format!(
                 "ip daddr 127.0.0.1 {protocol} dport {number} {to_instance_ipv4}"
             ));
-            if let Some(to_instance_ipv6) = &to_instance_ipv6 {
-                output.push(format!(
-                    "ip6 daddr ::1 {protocol} dport {number} {to_instance_ipv6}"
-                ));
-            }
         }
     }
     (prerouting, output)
@@ -1224,13 +1221,15 @@ mod tests {
         });
         // `prerouting` catches clients on the LAN; a connection the Machine
         // itself makes never reaches it, so `output` is needed too. Both
-        // families are forwarded, each DNATing to the matching Instance address.
+        // families are forwarded, each DNATing to the matching Instance address,
+        // but not `::1`, whose replies the kernel drops.
         let expected_ipv4 = "meta nfproto ipv4 fib daddr type local tcp dport 3425 \
              dnat to 10.1.0.2:3425 comment \"roddare-web-tcp-3425\"";
         let expected_ipv6 = "meta nfproto ipv6 fib daddr type local tcp dport 3425 \
              dnat to [fe00:1::2]:3425 comment \"roddare-web-tcp-3425\"";
         assert_eq!(lan, vec![expected_ipv4, expected_ipv6]);
-        assert_eq!(local, vec![expected_ipv4, expected_ipv6]);
+        let expected_ipv6 = format!("ip6 daddr != ::1 {expected_ipv6}");
+        assert_eq!(local, vec![expected_ipv4, &expected_ipv6]);
     }
 
     #[test]
@@ -1246,10 +1245,6 @@ mod tests {
             vec![
                 "ip daddr 127.0.0.1 udp dport 3430 dnat to 10.1.0.2:3430 \
                  comment \"roddare-web-udp-3430\""
-                    .to_string(),
-                "ip6 daddr ::1 udp dport 3430 dnat to [fe00:1::2]:3430 \
-                 comment \"roddare-web-udp-3430\""
-                    .to_string(),
             ]
         );
     }
