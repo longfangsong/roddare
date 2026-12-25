@@ -20,6 +20,7 @@ Terms in **bold** are defined in `CONTEXT.md`. Revises the mechanism of ADR 0006
 1. **One table, one owner.** Every rule lives in `table inet roddare`. Nothing outside it is touched, so an operator's own firewall is unaffected and `nft list table inet roddare` is the complete answer to "what did roddare do to my packet path".
 2. **One chain per concern**, each written by exactly one function in `infra::network`:
    - `postrouting` (nat, priority 100) — `ensure_nat`: loopback-source masquerade, and the Instance subnet's masquerade with peer subnets excluded *inside the rule* (`ip daddr != { 10.2.0.0/24 }`). Ordering between rules stops mattering.
+   - `loopback` (filter, prerouting, priority -300) — `ensure_nat`: drops what an **Instance** sends to the **Machine**'s `127.0.0.0/8` (ADR 0007).
    - `input` (filter, priority 0) — `ensure_dns_reachable`: Instances may query the DNS responder.
    - `prerouting` + `output` (nat, priority -100) — `apply_machine_ports`: the DNAT rules for every **Machine port** on the Machine, as a whole set.
 3. **Whole-chain replacement in one `nft -f -` transaction.** Each chain is `flush`ed and re-populated from the desired set in a single script, so re-applying is a no-op with no duplicate and no stale rule, and a failure lands nothing at all. The Keeper only writes when the set it wants differs from the set it last applied, or when its rules are gone. To notice the latter it lists its own table once per reconcile pass; a steady cluster runs no other `nft`.

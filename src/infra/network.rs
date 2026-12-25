@@ -49,6 +49,11 @@ const CHAIN_OUTPUT: (&str, &str) = (
     "output",
     "type nat hook output priority -100; policy accept;",
 );
+/// Before connection tracking and NAT (-300 is `raw`): it judges packets as they arrive.
+const CHAIN_LOOPBACK: (&str, &str) = (
+    "loopback",
+    "type filter hook prerouting priority -300; policy accept;",
+);
 const CHAIN_INPUT: (&str, &str) = ("input", "type filter hook input priority 0; policy accept;");
 
 /// The ports roddare itself answers on at a bridge gateway: the DNS responder and
@@ -360,12 +365,14 @@ fn ensure_bridge_route(index: u8, ipv6: bool) -> Result<()> {
 /// the bridge gateway_ipv4 is what Docker does for `-p 127.0.0.1:…`. Harmless when
 /// no Machine port exists.
 ///
+/// Also keeps Instances from the Machine's own loopback, see [`loopback_rules`].
+///
 /// The whole chain is replaced in one transaction, so repeated calls (every
 /// heartbeat, in practice) neither duplicate nor reorder anything, and the
 /// exclusion is written into the masquerade rule itself rather than as a
 /// separate rule that has to sit above it.
 pub fn ensure_nat(subnet_index: u8, peers: &[RoutingPeer], ipv6: bool) -> Result<()> {
-    replace_chains(&[(CHAIN_POSTROUTING, nat_rules(subnet_index, peers, ipv6))])
+    ensure_nat_with_local_subnets(subnet_index, &[], peers, ipv6)
 }
 
 /// Like [`ensure_nat`], but also masquerades the subnets of other local
@@ -376,19 +383,30 @@ pub fn ensure_nat_with_local_subnets(
     peers: &[RoutingPeer],
     ipv6: bool,
 ) -> Result<()> {
-    replace_chains(&[(
-        CHAIN_POSTROUTING,
-        nat_rules_with_local_subnets(subnet_index, local_subnets, peers, ipv6),
-    )])
+    replace_chains(&[
+        (
+            CHAIN_POSTROUTING,
+            nat_rules_with_local_subnets(subnet_index, local_subnets, peers, ipv6),
+        ),
+        (CHAIN_LOOPBACK, loopback_rules()),
+    ])
+}
+
+/// The rule that drops what an Instance sends to the Machine's `127.0.0.0/8`.
+///
+/// `route_localnet` on the bridge, which Machine ports on loopback need, would let
+/// it in, to programs that listen there to be out of reach. No reply is lost: one
+/// from an Instance arrives addressed to the bridge gateway. IPv6 needs no rule,
+/// the kernel drops `::1` from any other interface.
+fn loopback_rules() -> Vec<String> {
+    vec![format!(
+        "iifname \"{BRIDGE_NAME}\" ip daddr 127.0.0.0/8 drop"
+    )]
 }
 
 /// The `postrouting` rules for one Machine: loopback-source masquerade plus the
 /// Instance subnet's outbound masquerade with peer subnets excluded. IPv6 gets
 /// the symmetric NAT66 rules when the Machine is dual-stack.
-fn nat_rules(subnet_index: u8, peers: &[RoutingPeer], ipv6: bool) -> Vec<String> {
-    nat_rules_with_local_subnets(subnet_index, &[], peers, ipv6)
-}
-
 fn nat_rules_with_local_subnets(
     subnet_index: u8,
     local_subnets: &[u8],
@@ -956,7 +974,8 @@ fn device_exists(name: &str) -> Result<bool> {
 /// Which of roddare's rules the kernel holds.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct RulesPresent {
-    /// NAT and DNS reachability: `postrouting` and `input` both have rules.
+    /// NAT, DNS reachability and the guard of the Machine's loopback: `postrouting`,
+    /// `input` and `loopback` all have rules.
     pub network: bool,
     /// Machine ports: `output` has rules, as it does whenever any port is
     /// forwarded.
@@ -982,7 +1001,7 @@ pub fn rules_present() -> Result<RulesPresent> {
     let filled = chains_with_rules(&String::from_utf8_lossy(&out.stdout));
     let has = |(chain, _): (&str, &str)| filled.contains(chain);
     Ok(RulesPresent {
-        network: has(CHAIN_POSTROUTING) && has(CHAIN_INPUT),
+        network: has(CHAIN_POSTROUTING) && has(CHAIN_INPUT) && has(CHAIN_LOOPBACK),
         machine_ports: has(CHAIN_OUTPUT),
     })
 }
@@ -1311,6 +1330,14 @@ mod tests {
     }
 
     #[test]
+    fn what_instances_send_to_the_machines_loopback_is_dropped() {
+        assert_eq!(
+            loopback_rules(),
+            ["iifname \"roddare0\" ip daddr 127.0.0.0/8 drop"]
+        );
+    }
+
+    #[test]
     fn a_chain_counts_only_when_it_holds_a_rule() {
         let listing = "table inet roddare {
 \tchain postrouting {
@@ -1473,7 +1500,7 @@ mod tests {
             lan_ipv4: "192.168.1.11".parse().unwrap(),
             lan_ipv6: Some("fe00::11".parse().unwrap()),
         };
-        let dual = nat_rules(1, std::slice::from_ref(&peer), true);
+        let dual = nat_rules_with_local_subnets(1, &[], std::slice::from_ref(&peer), true);
         assert_eq!(
             dual[0],
             "ip saddr 127.0.0.0/8 ip daddr != 127.0.0.0/8 masquerade"
@@ -1488,7 +1515,7 @@ mod tests {
             "ip6 saddr fe00:1::/64 ip6 daddr != { fe00:2::/64 } masquerade"
         );
 
-        let v4_only = nat_rules(1, &[peer], false);
+        let v4_only = nat_rules_with_local_subnets(1, &[], &[peer], false);
         assert_eq!(v4_only.len(), 2);
         assert!(v4_only.iter().all(|r| !r.contains("ip6")));
     }
