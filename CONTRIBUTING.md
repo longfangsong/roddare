@@ -131,7 +131,39 @@ Write down what the code cannot say: why it is done this way, what would go wron
 
 - Rules are tested in `domain/`, with plain values.
 - Unit tests sit at the end of the file they test, and move along with it. When they outgrow it, they get a `tests.rs` beside it.
-- What needs runc, nftables or several Machines gets a scenario in `scripts/e2e/scenarios/`. A fix there comes with a scenario that fails without it.
+- What needs runc, nftables or several Machines gets an end-to-end scenario. A fix there comes with a scenario that fails without it.
+
+### End-to-end scenarios
+
+CI does not run them, because they need root and runc. Run the ones your change touches, and all of them before a pull request that changes what a Keeper does to its Machine: `scripts/e2e-docker.sh`, or `scripts/e2e-docker.sh network` for one directory.
+
+A scenario goes into the directory of `scripts/e2e/scenarios/` for what it is about:
+
+| Directory | About |
+|---|---|
+| `cluster/` | joining, placement, Access keys, a Coordinator, Keeper or Machine that goes away |
+| `instance/` | the life of an Instance: start, restart, update, stop, removal |
+| `container/` | what a program finds inside: files, devices, Volumes, Secrets |
+| `network/` | addresses, DNS, routes, Machine ports, the firewall |
+| `gateway/` | `roddare-gateway` |
+
+What scenarios share is in `scripts/e2e/`:
+
+| Module | For |
+|---|---|
+| `harness.py` | waiting (`retry`), failing (`fail`), starting processes, cleaning up |
+| `cluster.py` | the Machines and the Coordinator; `roddare(...)` runs the command line |
+| `services.py` | declaring Services and looking at their Instances |
+| `lan.py` | Machines with a network of their own, whose cable can be pulled |
+| `localhost.py` | the host the scenario runs on |
+| `gateway.py` | the gateway, its config and requests to it |
+
+- **See it fail first.** Run a new check against a binary without the fix, or with the behaviour broken on purpose, and see it fail at the step you expect. A check that has never failed may not be able to.
+- **Show that a "no" means something.** Before checking that a port is closed or a file unreadable, show that the same request gets through when it should.
+- **Wait for the thing itself.** Use `retry` on what you are waiting for, not a fixed `sleep`. Only checking that nothing happens needs a fixed time. `running` says that a process was there, not that it is ready; `services.wait_output` waits for what it says.
+- **Choose the right Machines.** `cluster.boot_two_machines()` is quick, but both Keepers share one network. What is about traffic between Machines, or losing one, needs `lan.boot()`.
+- **One subject per scenario.** A failure ends the scenario, and hides every check after it.
+- **Leave nothing behind**, however the scenario ends. Start processes with `harness.start_process`, and register anything else you change on the host to be undone.
 
 ## Changing the structure
 
