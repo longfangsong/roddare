@@ -3,8 +3,8 @@
 
 use super::{ApiError, ndjson_response};
 use crate::application::coordinator::{CoordinatorAppServiceRef, exec_session};
-use crate::domain::ServiceSpec;
-use axum::extract::{Path, Query, State};
+use crate::domain::{ForwardingPlan, ServiceSpec};
+use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -25,6 +25,14 @@ pub(super) fn routes() -> Router<CoordinatorAppServiceRef> {
             "/api/v1/services/{name}",
             get(get_service).put(update_service).delete(delete_service),
         )
+        .route(
+            "/api/v1/services/{name}/forwarding",
+            axum::routing::put(set_service_forwarding).delete(clear_service_forwarding),
+        )
+        .route(
+            "/api/v1/forwarding",
+            axum::routing::put(set_own_forwarding).delete(clear_own_forwarding),
+        )
         .route("/api/v1/services/{name}/logs", get(get_service_logs))
         .route("/api/v1/services/{name}/exec", post(exec_service))
         .route(
@@ -43,6 +51,52 @@ pub(super) fn routes() -> Router<CoordinatorAppServiceRef> {
         .route("/api/v1/desired-state", get(export_desired_state))
         .route("/api/v1/keys", get(list_keys).post(create_key))
         .route("/api/v1/keys/{name}", delete(revoke_key))
+}
+
+/// Replace a Service's forwarding plan. Called by the Service itself, the
+/// Service is whoever owns the source address.
+async fn set_own_forwarding(
+    State(c): State<CoordinatorAppServiceRef>,
+    ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
+    Json(plan): Json<ForwardingPlan>,
+) -> Result<StatusCode, ApiError> {
+    let service = c
+        .service_at(addr.ip())
+        .await
+        .ok_or_else(|| ApiError::bad_request("request does not come from a Service Instance"))?;
+    c.set_forwarding(service, plan.forwards).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn clear_own_forwarding(
+    State(c): State<CoordinatorAppServiceRef>,
+    ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
+) -> Result<StatusCode, ApiError> {
+    let service = c
+        .service_at(addr.ip())
+        .await
+        .ok_or_else(|| ApiError::bad_request("request does not come from a Service Instance"))?;
+    c.clear_forwarding(service).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Replace Service `name`'s forwarding plan, for an authenticated caller that
+/// is not the Service's Instance.
+async fn set_service_forwarding(
+    State(c): State<CoordinatorAppServiceRef>,
+    Path(name): Path<String>,
+    Json(plan): Json<ForwardingPlan>,
+) -> Result<StatusCode, ApiError> {
+    c.set_forwarding(name, plan.forwards).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn clear_service_forwarding(
+    State(c): State<CoordinatorAppServiceRef>,
+    Path(name): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    c.clear_forwarding(name).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Add or remove operator-set labels. `os` and `arch` are detected by the Keeper

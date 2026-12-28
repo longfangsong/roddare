@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 pub use roddare_sdk::{
-    DeclaredFile, EnvValue, LabelConstraint, MachinePort, Mount, PortBind, PortProtocol, SecretRef,
-    ServiceSpec,
+    DeclaredFile, EnvValue, Forwarding, ForwardingPlan, LabelConstraint, MachinePort, Mount,
+    PortBind, PortProtocol, SecretRef, ServiceSpec,
 };
 
 /// One DNS entry: a Service name mapped to the addresses its Instance listens

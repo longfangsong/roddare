@@ -17,7 +17,7 @@
 //! transaction, so the host never sees a half-applied set and roddare never
 //! touches a rule it does not own.
 
-use crate::domain::{MachinePort, PortBind, RoutingPeer};
+use crate::domain::{MachinePort, PortBind, PortProtocol, RoutingPeer};
 use anyhow::{Context, Result, bail};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -55,6 +55,18 @@ const CHAIN_LOOPBACK: (&str, &str) = (
     "type filter hook prerouting priority -300; policy accept;",
 );
 const CHAIN_INPUT: (&str, &str) = ("input", "type filter hook input priority 0; policy accept;");
+/// Source NAT for Machine ports a Service forwards straight to another Service.
+/// Before `postrouting`, whose masquerade rules leave marked packets alone.
+const CHAIN_FORWARDING: (&str, &str) = (
+    "forwarding",
+    "type nat hook postrouting priority 90; policy accept;",
+);
+
+/// Marks the packets of a Service's forwarded Machine ports. The high bits say
+/// they are roddare's, so the postrouting masquerade leaves them to the
+/// forwarding chain; the low bits pick the Service's own source address.
+pub const FORWARD_MARK_BASE: u32 = 0x5244_0000;
+const FORWARD_MARK_MASK: u32 = 0xffff_0000;
 
 /// The ports roddare itself answers on at a bridge gateway: the DNS responder and
 /// the Coordinator's internal listener (ADR 0008).
@@ -424,7 +436,10 @@ fn nat_rules_with_local_subnets(
         }
     }
 
-    let mut rules = vec!["ip saddr 127.0.0.0/8 ip daddr != 127.0.0.0/8 masquerade".to_string()];
+    let untouched = format!("meta mark & {FORWARD_MARK_MASK:#x} != {FORWARD_MARK_BASE:#x} ");
+    let mut rules = vec![format!(
+        "{untouched}ip saddr 127.0.0.0/8 ip daddr != 127.0.0.0/8 masquerade"
+    )];
     for &index in &locals {
         let cidrs: Vec<String> = all_subnets
             .iter()
@@ -437,13 +452,15 @@ fn nat_rules_with_local_subnets(
             format!("ip daddr != {{ {} }} ", cidrs.join(", "))
         };
         rules.push(format!(
-            "ip saddr {} {not_peer}masquerade",
+            "{untouched}ip saddr {} {not_peer}masquerade",
             subnet_cidr_ipv4(index)
         ));
     }
 
     if ipv6 {
-        rules.push("ip6 saddr ::1 ip6 daddr != ::1 masquerade".to_string());
+        rules.push(format!(
+            "{untouched}ip6 saddr ::1 ip6 daddr != ::1 masquerade"
+        ));
         for &index in &locals {
             let cidrs: Vec<String> = all_subnets
                 .iter()
@@ -456,7 +473,7 @@ fn nat_rules_with_local_subnets(
                 format!("ip6 daddr != {{ {} }} ", cidrs.join(", "))
             };
             rules.push(format!(
-                "ip6 saddr {} {not_peer}masquerade",
+                "{untouched}ip6 saddr {} {not_peer}masquerade",
                 subnet_cidr_ipv6(index)
             ));
         }
@@ -556,16 +573,41 @@ fn dns_reachability_rules_with_local_subnets(
     rules
 }
 
-/// One Service's Instance IPv4, Instance IPv6 and Machine ports.
-pub type PortForward = (String, Option<String>, Vec<MachinePort>);
+/// Where one of a Service's Machine ports is forwarded straight to: another
+/// Service's Instance addresses and port. A target that has no address in a
+/// family leaves that family to the Service's own Instance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardTarget {
+    pub port: u16,
+    pub protocol: PortProtocol,
+    pub to_port: u16,
+    pub ipv4: String,
+    pub ipv6: Option<String>,
+}
+
+/// One Service's Instance addresses, Machine ports and the forwards that
+/// bypass its Instance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortForward {
+    pub instance_ipv4: String,
+    pub instance_ipv6: Option<String>,
+    pub ports: Vec<MachinePort>,
+    pub forwards: Vec<ForwardTarget>,
+}
 
 /// Forward every Service's Machine ports to its Instance (PRD 0002): DNAT rules
 /// in roddare's `nat` chains, so a client outside the cluster reaches the
 /// Instance at the Machine's address and the Service's own port.
 ///
-/// `desired` is the whole set: Service name → (Instance IPv4, Instance IPv6,
-/// its ports). Both chains are replaced in one transaction, so a port that is
-/// gone is closed in the same commit that opens the new one.
+/// A Machine port with a forward in `PortForward::forwards` goes straight to
+/// the target Service's Instance instead. Its packets carry a mark, and the
+/// `forwarding` chain source-NATs them to the source Service's own Instance
+/// address, so the target's reply finds its way back even across Machines and
+/// the target sees the same source as through the Service's own proxy.
+///
+/// `desired` is the whole set: Service name → its addresses, ports and
+/// forwards. All chains are replaced in one transaction, so a port that is gone
+/// is closed in the same commit that opens the new one.
 ///
 /// A port bound to `Any` answers on every address of the Machine (its LAN
 /// addresses and its loopbacks), so it needs a rule on the `output` chain as
@@ -578,20 +620,56 @@ pub type PortForward = (String, Option<String>, Vec<MachinePort>);
 pub fn apply_machine_ports(desired: &BTreeMap<String, PortForward>, gateways: &[u8]) -> Result<()> {
     let mut prerouting = Vec::new();
     let mut output = Vec::new();
-    for (service, (instance_ipv4, instance_ipv6, ports)) in desired {
-        for port in ports {
+    let mut forwarding = Vec::new();
+    for (index, (service, forward)) in desired.iter().enumerate() {
+        let mark = FORWARD_MARK_BASE | (index as u32 + 1);
+        let target_for = |port: &MachinePort| {
+            forward
+                .forwards
+                .iter()
+                .find(|t| t.port == port.port && t.protocol == port.protocol)
+        };
+        let mut uses_ipv4 = false;
+        let mut uses_ipv6 = false;
+        for port in &forward.ports {
+            let target = target_for(port);
+            if target.is_some() {
+                uses_ipv4 = true;
+                if port.bind == PortBind::Any
+                    && forward.instance_ipv6.is_some()
+                    && target.is_some_and(|t| t.ipv6.is_some())
+                {
+                    uses_ipv6 = true;
+                }
+            }
             let (lan, local) = machine_port_rules(
                 service,
-                instance_ipv4,
-                instance_ipv6.as_deref(),
+                &forward.instance_ipv4,
+                forward.instance_ipv6.as_deref(),
                 port,
                 gateways,
+                target.map(|target| (target, mark)),
             );
             prerouting.extend(lan);
             output.extend(local);
         }
+        if uses_ipv4 {
+            forwarding.push(format!(
+                "meta nfproto ipv4 meta mark {mark:#x} snat to {}",
+                forward.instance_ipv4
+            ));
+        }
+        if uses_ipv6 && let Some(ipv6) = &forward.instance_ipv6 {
+            forwarding.push(format!(
+                "meta nfproto ipv6 meta mark {mark:#x} snat to [{ipv6}]"
+            ));
+        }
     }
-    replace_chains(&[(CHAIN_PREROUTING, prerouting), (CHAIN_OUTPUT, output)])
+    replace_chains(&[
+        (CHAIN_PREROUTING, prerouting),
+        (CHAIN_OUTPUT, output),
+        (CHAIN_FORWARDING, forwarding),
+    ])
 }
 
 /// The rules behind one Machine port: those catching clients on the LAN
@@ -612,19 +690,40 @@ pub fn apply_machine_ports(desired: &BTreeMap<String, PortForward>, gateways: &[
 /// the DNS responder and the Coordinator there. A Machine port with one of those
 /// numbers leaves the gateways out, or it would take over the cluster's own DNS
 /// and API.
+///
+/// With an `offload` target the DNAT goes to that target and the packet is
+/// marked for the forwarding chain's source NAT; a family the target has no
+/// address in stays with the Instance.
 fn machine_port_rules(
     service: &str,
     instance_ipv4: &str,
     instance_ipv6: Option<&str>,
     port: &MachinePort,
     gateways: &[u8],
+    offload: Option<(&ForwardTarget, u32)>,
 ) -> (Vec<String>, Vec<String>) {
     let protocol = port.protocol.as_str();
     let number = port.port;
     let tag = format!("roddare-{service}-{protocol}-{number}");
-    let to_instance_ipv4 = format!("dnat to {instance_ipv4}:{number} comment \"{tag}\"");
-    let to_instance_ipv6 =
-        instance_ipv6.map(|ipv6| format!("dnat to [{ipv6}]:{number} comment \"{tag}\""));
+    let to_ipv4 = match offload {
+        Some((target, mark)) => format!(
+            "meta mark set {mark:#x} dnat to {}:{}",
+            target.ipv4, target.to_port
+        ),
+        None => format!("dnat to {instance_ipv4}:{number}"),
+    };
+    let to_instance_ipv4 = format!("{to_ipv4} comment \"{tag}\"");
+    let to_instance_ipv6 = instance_ipv6.map(|ipv6| {
+        let dnat = match offload {
+            Some((target, mark)) if target.ipv6.is_some() => format!(
+                "meta mark set {mark:#x} dnat to [{}]:{}",
+                target.ipv6.as_deref().unwrap_or(ipv6),
+                target.to_port
+            ),
+            _ => format!("dnat to [{ipv6}]:{number}"),
+        };
+        format!("{dnat} comment \"{tag}\"")
+    });
 
     let mut prerouting = Vec::new();
     let mut output = Vec::new();
@@ -1228,7 +1327,7 @@ mod tests {
     use crate::domain::PortProtocol;
 
     fn rules(port: MachinePort) -> (Vec<String>, Vec<String>) {
-        machine_port_rules("web", "10.1.0.2", Some("fe00:1::2"), &port, &[1])
+        machine_port_rules("web", "10.1.0.2", Some("fe00:1::2"), &port, &[1], None)
     }
 
     #[test]
@@ -1269,6 +1368,77 @@ mod tests {
     }
 
     #[test]
+    fn a_forwarded_machine_port_goes_straight_to_the_target_and_is_marked_for_source_nat() {
+        let target = ForwardTarget {
+            port: 15432,
+            protocol: PortProtocol::Tcp,
+            to_port: 80,
+            ipv4: "10.1.0.3".into(),
+            ipv6: Some("fe00:1::3".into()),
+        };
+        let port = MachinePort {
+            port: 15432,
+            protocol: PortProtocol::Tcp,
+            bind: PortBind::Any,
+        };
+        let mark = FORWARD_MARK_BASE | 1;
+        let (lan, local) = machine_port_rules(
+            "gateway",
+            "10.1.0.2",
+            Some("fe00:1::2"),
+            &port,
+            &[1],
+            Some((&target, mark)),
+        );
+        assert_eq!(
+            lan,
+            vec![
+                format!(
+                    "meta nfproto ipv4 fib daddr type local tcp dport 15432 \
+                     meta mark set {mark:#x} dnat to 10.1.0.3:80 comment \"roddare-gateway-tcp-15432\""
+                ),
+                format!(
+                    "meta nfproto ipv6 fib daddr type local tcp dport 15432 \
+                     meta mark set {mark:#x} dnat to [fe00:1::3]:80 comment \"roddare-gateway-tcp-15432\""
+                ),
+            ]
+        );
+        assert_eq!(local[0], lan[0]);
+        assert_eq!(local[1], format!("ip6 daddr != ::1 {}", lan[1]));
+    }
+
+    #[test]
+    fn a_target_without_ipv6_leaves_ipv6_to_the_service_itself() {
+        let target = ForwardTarget {
+            port: 15432,
+            protocol: PortProtocol::Tcp,
+            to_port: 80,
+            ipv4: "10.1.0.3".into(),
+            ipv6: None,
+        };
+        let port = MachinePort {
+            port: 15432,
+            protocol: PortProtocol::Tcp,
+            bind: PortBind::Any,
+        };
+        let mark = FORWARD_MARK_BASE | 1;
+        let (lan, _) = machine_port_rules(
+            "gateway",
+            "10.1.0.2",
+            Some("fe00:1::2"),
+            &port,
+            &[1],
+            Some((&target, mark)),
+        );
+        assert!(lan[0].contains("dnat to 10.1.0.3:80"), "{}", lan[0]);
+        assert!(
+            lan[1].contains("dnat to [fe00:1::2]:15432") && !lan[1].contains("meta mark"),
+            "{}",
+            lan[1]
+        );
+    }
+
+    #[test]
     fn an_ipv4_only_instance_gets_only_ipv4_port_rules() {
         let (lan, local) = machine_port_rules(
             "web",
@@ -1280,6 +1450,7 @@ mod tests {
                 bind: PortBind::Any,
             },
             &[1],
+            None,
         );
         let expected = "meta nfproto ipv4 fib daddr type local tcp dport 3425 \
              dnat to 10.1.0.2:3425 comment \"roddare-web-tcp-3425\"";
@@ -1296,7 +1467,7 @@ mod tests {
                 bind: PortBind::Any,
             };
             let (lan, local) =
-                machine_port_rules("x", "10.1.0.2", Some("fe00:1::2"), &port, &[2, 1]);
+                machine_port_rules("x", "10.1.0.2", Some("fe00:1::2"), &port, &[2, 1], None);
             for rules in [lan, local] {
                 assert!(
                     rules[0].contains("ip daddr != { 10.2.0.1, 10.1.0.1 } "),
@@ -1503,16 +1674,19 @@ mod tests {
         let dual = nat_rules_with_local_subnets(1, &[], std::slice::from_ref(&peer), true);
         assert_eq!(
             dual[0],
-            "ip saddr 127.0.0.0/8 ip daddr != 127.0.0.0/8 masquerade"
+            "meta mark & 0xffff0000 != 0x52440000 ip saddr 127.0.0.0/8 ip daddr != 127.0.0.0/8 masquerade"
         );
         assert_eq!(
             dual[1],
-            "ip saddr 10.1.0.0/24 ip daddr != { 10.2.0.0/24 } masquerade"
+            "meta mark & 0xffff0000 != 0x52440000 ip saddr 10.1.0.0/24 ip daddr != { 10.2.0.0/24 } masquerade"
         );
-        assert_eq!(dual[2], "ip6 saddr ::1 ip6 daddr != ::1 masquerade");
+        assert_eq!(
+            dual[2],
+            "meta mark & 0xffff0000 != 0x52440000 ip6 saddr ::1 ip6 daddr != ::1 masquerade"
+        );
         assert_eq!(
             dual[3],
-            "ip6 saddr fe00:1::/64 ip6 daddr != { fe00:2::/64 } masquerade"
+            "meta mark & 0xffff0000 != 0x52440000 ip6 saddr fe00:1::/64 ip6 daddr != { fe00:2::/64 } masquerade"
         );
 
         let v4_only = nat_rules_with_local_subnets(1, &[], &[peer], false);
@@ -1531,9 +1705,9 @@ mod tests {
         assert_eq!(
             rules,
             vec![
-                "ip saddr 127.0.0.0/8 ip daddr != 127.0.0.0/8 masquerade",
-                "ip saddr 10.1.0.0/24 ip daddr != { 10.2.0.0/24 } masquerade",
-                "ip saddr 10.2.0.0/24 ip daddr != { 10.1.0.0/24 } masquerade",
+                "meta mark & 0xffff0000 != 0x52440000 ip saddr 127.0.0.0/8 ip daddr != 127.0.0.0/8 masquerade",
+                "meta mark & 0xffff0000 != 0x52440000 ip saddr 10.1.0.0/24 ip daddr != { 10.2.0.0/24 } masquerade",
+                "meta mark & 0xffff0000 != 0x52440000 ip saddr 10.2.0.0/24 ip daddr != { 10.1.0.0/24 } masquerade",
             ]
         );
     }

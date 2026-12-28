@@ -1,6 +1,6 @@
 use super::*;
 use crate::application::protocol::{CoordinatorMessage, ExecOutputStream, KeeperMessage};
-use roddare_sdk::parse_declarations;
+use roddare_sdk::{Forwarding, ForwardingPlan, PortProtocol, parse_declarations};
 use std::net::SocketAddr;
 
 /// A Machine that has joined and sent a heartbeat, so it takes Services.
@@ -712,4 +712,65 @@ async fn a_closed_stream_fails_what_waits_for_it_unless_a_newer_one_took_over() 
     let event = events.recv().await;
     assert!(matches!(event, Some(ExecEvent::Failed { .. })));
     assert!(streams.send_exec_stdin(id, vec![]).await.is_err());
+}
+
+#[tokio::test]
+async fn a_service_hands_its_machine_ports_to_another_service_through_the_api() {
+    let path = std::env::temp_dir().join(format!(
+        "roddare-coord-forwarding-test-{}.json",
+        std::process::id()
+    ));
+    let app = Arc::new(CoordinatorAppService::new(
+        path.clone(),
+        DesiredState::default(),
+        "m1".to_string(),
+        7777,
+    ));
+    join_live(&app, "m1").await;
+    let client = serve(&app).await;
+    client
+        .service_create(&service("gateway", Some(15432)))
+        .await
+        .unwrap();
+    client.service_create(&service("db", None)).await.unwrap();
+    let plan = ForwardingPlan {
+        forwards: vec![Forwarding {
+            port: 15432,
+            protocol: PortProtocol::Tcp,
+            to_service: "db".into(),
+            to_port: 5432,
+        }],
+    };
+    client
+        .service_set_forwarding("gateway", &plan)
+        .await
+        .unwrap();
+    let reply = app
+        .handle_heartbeat("m1".into(), BTreeMap::new(), vec![], None, None, vec![])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply.forwardings["gateway"], plan.forwards);
+    assert_eq!(app.service_at("10.1.0.2".parse().unwrap()).await, None);
+
+    // A port the Service does not declare is refused with a 400.
+    let mut bad = plan.clone();
+    bad.forwards[0].port = 9999;
+    let error = client
+        .service_set_forwarding("gateway", &bad)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, roddare_sdk::Error::Api { status: 400, .. }),
+        "{error}"
+    );
+
+    client.service_clear_forwarding("gateway").await.unwrap();
+    let reply = app
+        .handle_heartbeat("m1".into(), BTreeMap::new(), vec![], None, None, vec![])
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(reply.forwardings.is_empty());
+    std::fs::remove_file(&path).unwrap();
 }

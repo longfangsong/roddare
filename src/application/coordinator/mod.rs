@@ -42,7 +42,7 @@ use crate::application::protocol::{CoordinatorMessage, HeartbeatResponse};
 use crate::domain::coordinator::{
     self, AccessKeyHash, DesiredState, ObservedState, Refusal, ReservedPort,
 };
-use crate::domain::{DnsEntry, InstanceReport, PortProtocol, ServiceSpec};
+use crate::domain::{DnsEntry, Forwarding, InstanceReport, PortProtocol, ServiceSpec};
 use crate::infra::network;
 use crate::infra::random::random_token;
 use anyhow::Result;
@@ -329,6 +329,7 @@ impl CoordinatorAppService {
             removed_volumes,
             unreported_services: coordinator::unreported_services(&desired, &observed),
             unreported_subnets: coordinator::unreported_subnets(&desired, &observed, &name),
+            forwardings: desired.forwardings_assigned_to(&name),
         }))
     }
 
@@ -444,6 +445,31 @@ impl CoordinatorAppService {
     /// its Keeper at the next heartbeat. Its Volumes are untouched.
     pub async fn delete_service(&self, name: String) -> Result<(), AppError> {
         self.change(|desired| desired.delete_service(&name)).await
+    }
+
+    /// The Service whose running Instance is at `addr`, if any.
+    pub async fn service_at(&self, addr: IpAddr) -> Option<String> {
+        self.observed
+            .lock()
+            .await
+            .service_at(addr)
+            .map(str::to_string)
+    }
+
+    /// Replace one Service's forwarding plan (domain: `set_forwarding`).
+    pub async fn set_forwarding(
+        &self,
+        service: String,
+        forwards: Vec<Forwarding>,
+    ) -> Result<(), AppError> {
+        self.change(|desired| desired.set_forwarding(&service, forwards))
+            .await
+    }
+
+    /// Withdraw one Service's forwarding plan.
+    pub async fn clear_forwarding(&self, service: String) -> Result<(), AppError> {
+        self.change(|desired| desired.clear_forwarding(&service))
+            .await
     }
 
     /// Declare a Volume on a Machine (domain: `create_volume`).

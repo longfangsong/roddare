@@ -1,7 +1,7 @@
 //! The observed state: what Keepers last reported about their Machine's
 //! Instances, and the address each Machine is reached at.
 
-use crate::domain::InstanceReport;
+use crate::domain::{InstancePhase, InstanceReport};
 use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, Instant};
@@ -97,6 +97,23 @@ impl ObservedState {
     /// The IPv6 LAN address one Machine's Keeper last reported.
     pub fn lan_ipv6_of(&self, machine: &str) -> Option<Ipv6Addr> {
         self.machines.get(machine)?.lan_ipv6
+    }
+
+    /// The Service whose running Instance has `addr` as one of its bridge
+    /// addresses. This is how a request from inside the cluster names its
+    /// Service without carrying a name it could forge.
+    pub fn service_at(&self, addr: IpAddr) -> Option<&str> {
+        let text = addr.to_string();
+        self.machines.values().find_map(|machine| {
+            machine.instances.values().find_map(|report| {
+                if report.phase != InstancePhase::Running {
+                    return None;
+                }
+                let matches = report.ipv4.as_deref() == Some(text.as_str())
+                    || report.ipv6.as_deref() == Some(text.as_str());
+                matches.then_some(report.service.as_str())
+            })
+        })
     }
 
     /// The Instances one Machine's Keeper has reported, by Service name.

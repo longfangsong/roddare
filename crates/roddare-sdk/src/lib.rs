@@ -15,8 +15,8 @@ mod declarations;
 
 pub use api::{
     AccessKeyCreated, AccessKeyRequest, AccessKeyView, ErrorResponse, ExecRequest, ExecResult,
-    ExecStreamKind, ExecStreamMessage, LabelsRequest, MachineView, SecretRequest, SecretView,
-    ServiceStateView, ServiceView, VolumeState, VolumeView,
+    ExecStreamKind, ExecStreamMessage, Forwarding, ForwardingPlan, LabelsRequest, MachineView,
+    SecretRequest, SecretView, ServiceStateView, ServiceView, VolumeState, VolumeView,
 };
 pub use client::{Client, Error};
 pub use declarations::{

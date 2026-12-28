@@ -79,6 +79,7 @@ mod tests {
             volumes: BTreeMap::new(),
             secrets: BTreeMap::new(),
             access_keys: BTreeMap::new(),
+            forwardings: BTreeMap::new(),
         }
     }
 

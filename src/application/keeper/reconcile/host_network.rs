@@ -7,9 +7,38 @@
 //! when to touch the host, and with what.
 
 use crate::application::keeper::{Assignment, Keeper, MachineNetwork, PortForwarding};
+use crate::domain::Forwarding;
 use crate::infra::network;
 use anyhow::{Context, Result, bail};
 use std::collections::BTreeMap;
+
+/// Match each forwarding entry to its Service's declared Machine port and the
+/// target's current cluster DNS addresses. A target that is not running has no
+/// entry, so that port stays with the Service's own Instance.
+fn resolve_forwards(
+    forwards: &[Forwarding],
+    ports: &[crate::domain::MachinePort],
+    dns: &BTreeMap<String, crate::infra::dns::Entry>,
+) -> Vec<network::ForwardTarget> {
+    forwards
+        .iter()
+        .filter(|forward| {
+            ports
+                .iter()
+                .any(|port| port.port == forward.port && port.protocol == forward.protocol)
+        })
+        .filter_map(|forward| {
+            let target = dns.get(&forward.to_service.to_ascii_lowercase())?;
+            Some(network::ForwardTarget {
+                port: forward.port,
+                protocol: forward.protocol,
+                to_port: forward.to_port,
+                ipv4: target.ipv4.to_string(),
+                ipv6: target.ipv6.map(|ipv6| ipv6.to_string()),
+            })
+        })
+        .collect()
+}
 
 impl Keeper {
     /// Bring the host's networking in line with what the Coordinator reports:
@@ -139,18 +168,30 @@ impl Keeper {
                 gateways.push(network.subnet_index);
                 gateways
             });
+        let dns = self.dns_entries.read().unwrap();
         let services: BTreeMap<String, network::PortForward> = assignment
             .services
             .iter()
             .filter(|spec| !spec.ports.is_empty())
             .filter_map(|spec| {
                 let allocation = network::instance_addresses(&spec.name, &self.state_dir)?;
+                let forwards = assignment
+                    .forwardings
+                    .get(&spec.name)
+                    .map(|forwards| resolve_forwards(forwards, &spec.ports, &dns))
+                    .unwrap_or_default();
                 Some((
                     spec.name.clone(),
-                    (allocation.ipv4, allocation.ipv6, spec.ports.clone()),
+                    network::PortForward {
+                        instance_ipv4: allocation.ipv4,
+                        instance_ipv6: allocation.ipv6,
+                        ports: spec.ports.clone(),
+                        forwards,
+                    },
                 ))
             })
             .collect();
+        drop(dns);
         let desired = PortForwarding { services, gateways };
         if self.applied.ports.as_ref() == Some(&desired) {
             return Ok(());
@@ -162,7 +203,7 @@ impl Keeper {
         let count: usize = desired
             .services
             .values()
-            .map(|(_, _, ports)| ports.len())
+            .map(|forward| forward.ports.len())
             .sum();
         if count > 0 {
             eprintln!(

@@ -24,7 +24,7 @@ mod coordinator_client;
 mod reconcile;
 
 use crate::domain::keeper::restart::RestartTracker;
-use crate::domain::{InstanceReport, RoutingPeer, ServiceSpec};
+use crate::domain::{Forwarding, InstanceReport, RoutingPeer, ServiceSpec};
 use crate::infra::utils::create_private_dir;
 use crate::infra::{dns, machine_facts, network};
 use anyhow::{Context, Result};
@@ -64,6 +64,8 @@ struct Assignment {
     /// `None` if the Coordinator has not handed out a subnet: the Keeper then does
     /// not know where its Instances belong (ADR 0006).
     network: Option<MachineNetwork>,
+    /// Each Service's forwarding plan, by Service name.
+    forwardings: BTreeMap<String, Vec<Forwarding>>,
 }
 
 /// What the Keeper has to tell the Coordinator, sent with the next heartbeat.

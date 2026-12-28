@@ -218,6 +218,41 @@ Service 不存在返回 `404`；尚未分配到 Machine 返回 `409`。
 
 `state.kind` 取值：`waiting`（附 `reason`）、`unknown`（所在 Machine 超过 10 秒没有心跳，Instance 的状况无从得知，它可能仍在运行）、`starting`、`pulling`、`running`、`restarting`（附可读的 `last_exit_reason`：上次退出的原因，或 Instance 无法创建的原因，例如 image 拉取失败）。
 
+### Forwarding
+
+**Forwarding** 是 Service 请求把它的某个 Machine port 直接转给另一个 Service 的 Instance，不再经过自己的进程。它是可选的优化：集群没有应用（或还不支持）时，Service 仍可照常通过自己的 Instance 工作。它不是声明文件的一部分，由 Service 在运行时提交，随 Desired state 保存，Service 删除或端口从声明中去掉时自动清理；目标 Service 暂时不存在时计划保留，该端口回落到 Service 自己的 Instance。
+
+请求体是一份完整的计划，替换该 Service 之前的计划；计划里没提到的 Machine port 回到 Service 自己的 Instance：
+
+```json
+{
+  "forwards": [
+    { "port": 15432, "protocol": "tcp", "to_service": "db", "to_port": 5432 }
+  ]
+}
+```
+
+- `port` 必须是该 Service 已声明的 Machine port；`protocol` 默认 `tcp`，须与声明的协议一致。转发继承该 Machine port 的 `bind`。
+- `to_service` 必须存在，`to_port` 为 1–65535。
+- 目标 Service 没有运行或暂时不存在（DNS 中没有地址）时，该端口继续由 Service 自己的 Instance 处理，目标恢复后自动重新生效。
+- 同一 `(protocol, port)` 不能出现两次。
+
+#### `PUT /api/v1/forwarding`
+
+由集群内 Service 的 Instance 调用，不需要 Access key：Coordinator 按请求来源 IP 识别是哪个 Service。成功返回 `204`。
+
+#### `DELETE /api/v1/forwarding`
+
+撤回调用方 Service 的转发计划，成功返回 `204`。
+
+#### `PUT /api/v1/services/{name}/forwarding`
+
+与上面相同，但由已认证的外部调用方指定 Service 名称；成功返回 `204`。
+
+#### `DELETE /api/v1/services/{name}/forwarding`
+
+撤回指定 Service 的转发计划，成功返回 `204`。
+
 ### Volumes
 
 #### `GET /api/v1/volumes`

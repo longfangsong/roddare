@@ -72,11 +72,13 @@ impl Inbox {
             declared: std::mem::take(&mut response.volumes),
             removed: std::mem::take(&mut response.removed_volumes),
         };
+        let forwardings = std::mem::take(&mut response.forwardings);
         self.learn_addresses(response);
         self.assignment.send_replace(Some(Arc::new(Assignment {
             services,
             volumes,
             network: self.network.clone(),
+            forwardings,
         })));
     }
 
@@ -157,6 +159,7 @@ mod tests {
             removed_volumes: vec!["old".to_string()],
             unreported_services: Vec::new(),
             unreported_subnets: Vec::new(),
+            forwardings: Default::default(),
         }
     }
 

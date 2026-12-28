@@ -21,6 +21,7 @@ pub mod keeper;
 pub mod model;
 
 pub use model::{
-    DeclaredFile, DnsEntry, EnvValue, InstancePhase, InstanceReport, LabelConstraint, MachinePort,
-    Mount, PortBind, PortProtocol, RoutingPeer, SecretRef, ServiceSpec,
+    DeclaredFile, DnsEntry, EnvValue, Forwarding, ForwardingPlan, InstancePhase, InstanceReport,
+    LabelConstraint, MachinePort, Mount, PortBind, PortProtocol, RoutingPeer, SecretRef,
+    ServiceSpec,
 };
