@@ -39,6 +39,7 @@ pub(super) fn service_view(
         ports: spec.ports.clone(),
         mounts: spec.mounts.clone(),
         files: spec.files.clone(),
+        devices: spec.devices.clone(),
         cap_add: spec.cap_add.clone(),
         shm_size: spec.shm_size.clone(),
         ulimits: spec.ulimits.clone(),

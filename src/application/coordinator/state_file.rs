@@ -47,6 +47,7 @@ mod tests {
             "web".to_string(),
             assigned_to_m1(ServiceSpec {
                 files: Vec::new(),
+                devices: Vec::new(),
                 cap_add: Vec::new(),
                 shm_size: None,
                 ulimits: BTreeMap::new(),

@@ -61,6 +61,7 @@ mod tests {
             ports: Vec::new(),
             mounts: Vec::new(),
             files: Vec::new(),
+            devices: Vec::new(),
             cap_add: Vec::new(),
             shm_size: None,
             ulimits: BTreeMap::new(),
