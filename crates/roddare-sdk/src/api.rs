@@ -31,6 +31,14 @@ pub struct ServiceView {
     /// defaults.
     #[serde(default)]
     pub cap_add: Vec<String>,
+    /// Size of the Instance's `/dev/shm` tmpfs, e.g. `2g`; absent for the
+    /// default 64MB.
+    #[serde(default)]
+    pub shm_size: Option<String>,
+    /// Resource limits by Linux name (e.g. `memlock`, `nofile`), with soft and
+    /// hard set to the same value. `-1` means unlimited.
+    #[serde(default)]
+    pub ulimits: BTreeMap<String, i64>,
     /// The Machine this Service is assigned to.
     pub machine: Option<String>,
     pub state: ServiceStateView,
@@ -232,6 +240,8 @@ mod tests {
             mounts: Vec::new(),
             files: Vec::new(),
             cap_add: Vec::new(),
+            shm_size: None,
+            ulimits: BTreeMap::new(),
             machine: Some("m1".to_string()),
             state: ServiceStateView::Restarting {
                 last_exit_reason: Some("killed by signal 9 (SIGKILL)".to_string()),

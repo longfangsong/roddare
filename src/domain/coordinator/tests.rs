@@ -19,6 +19,8 @@ fn validation_rejects_bad_names_and_images() {
     let mut spec = ServiceSpec {
         files: Vec::new(),
         cap_add: Vec::new(),
+        shm_size: None,
+        ulimits: BTreeMap::new(),
         mounts: Vec::new(),
         ports: Vec::new(),
         name: "web-1".into(),
@@ -59,6 +61,39 @@ fn validation_rejects_bad_names_and_images() {
             "capability {bad:?} should be rejected"
         );
     }
+}
+
+#[test]
+fn validation_rejects_bad_shm_sizes_and_ulimits() {
+    let mut s = spec("train");
+    for good in ["64m", "2g", "1048576"] {
+        s.shm_size = Some(good.into());
+        assert!(
+            validate_spec(&s).is_ok(),
+            "shm_size {good:?} should be accepted"
+        );
+    }
+    for bad in ["", "0", "-1", "2x", "g"] {
+        s.shm_size = Some(bad.into());
+        assert!(
+            validate_spec(&s).is_err(),
+            "shm_size {bad:?} should be rejected"
+        );
+    }
+    s.shm_size = None;
+
+    s.ulimits.insert("memlock".into(), -1);
+    s.ulimits.insert("nofile".into(), 65536);
+    assert!(validate_spec(&s).is_ok());
+    s.ulimits.insert("memory".into(), 1);
+    assert!(validate_spec(&s).is_err());
+    s.ulimits.clear();
+    s.ulimits.insert("memlock".into(), -2);
+    assert!(validate_spec(&s).is_err());
+    s.ulimits.clear();
+    s.ulimits.insert("memlock".into(), -1);
+    s.ulimits.insert("RLIMIT_MEMLOCK".into(), -1);
+    assert!(validate_spec(&s).is_err());
 }
 
 fn machine(name: &str, labels: &[(&str, &str)]) -> MachineRecord {
@@ -114,6 +149,8 @@ fn spec(name: &str) -> ServiceSpec {
     ServiceSpec {
         files: Vec::new(),
         cap_add: Vec::new(),
+        shm_size: None,
+        ulimits: BTreeMap::new(),
         mounts: Vec::new(),
         ports: Vec::new(),
         name: name.into(),
@@ -167,6 +204,8 @@ fn least_loaded_qualifying_machine_wins() {
     let gpu = ServiceSpec {
         files: Vec::new(),
         cap_add: Vec::new(),
+        shm_size: None,
+        ulimits: BTreeMap::new(),
         mounts: Vec::new(),
         constraints: vec![LabelConstraint {
             key: "gpu".into(),
@@ -180,6 +219,8 @@ fn least_loaded_qualifying_machine_wins() {
         ServiceSpec {
             files: Vec::new(),
             cap_add: Vec::new(),
+            shm_size: None,
+            ulimits: BTreeMap::new(),
             mounts: Vec::new(),
             ports: Vec::new(),
             constraints: gpu.constraints.clone(),
@@ -199,6 +240,8 @@ fn on_constraint_pins_to_the_named_machine() {
     let pinned = ServiceSpec {
         files: Vec::new(),
         cap_add: Vec::new(),
+        shm_size: None,
+        ulimits: BTreeMap::new(),
         mounts: Vec::new(),
         on: Some("m2".into()),
         ..spec("p")
@@ -222,6 +265,8 @@ fn unplaceable_service_waits_with_a_reason() {
     let gpu = ServiceSpec {
         files: Vec::new(),
         cap_add: Vec::new(),
+        shm_size: None,
+        ulimits: BTreeMap::new(),
         mounts: Vec::new(),
         constraints: vec![LabelConstraint {
             key: "gpu".into(),
@@ -248,6 +293,8 @@ fn waiting_reasons_name_the_missing_machine_or_label() {
     let missing_machine = ServiceSpec {
         files: Vec::new(),
         cap_add: Vec::new(),
+        shm_size: None,
+        ulimits: BTreeMap::new(),
         mounts: Vec::new(),
         on: Some("m9".into()),
         ..spec("x")
@@ -258,6 +305,8 @@ fn waiting_reasons_name_the_missing_machine_or_label() {
     let lacks_label = ServiceSpec {
         files: Vec::new(),
         cap_add: Vec::new(),
+        shm_size: None,
+        ulimits: BTreeMap::new(),
         mounts: Vec::new(),
         on: Some("m1".into()),
         constraints: vec![LabelConstraint {
@@ -279,6 +328,8 @@ fn machine_satisfies_checks_every_constraint() {
     let both = ServiceSpec {
         files: Vec::new(),
         cap_add: Vec::new(),
+        shm_size: None,
+        ulimits: BTreeMap::new(),
         mounts: Vec::new(),
         on: Some("m1".into()),
         constraints: vec![
@@ -297,6 +348,8 @@ fn machine_satisfies_checks_every_constraint() {
     let ok = ServiceSpec {
         files: Vec::new(),
         cap_add: Vec::new(),
+        shm_size: None,
+        ulimits: BTreeMap::new(),
         mounts: Vec::new(),
         on: Some("m1".into()),
         constraints: vec![LabelConstraint {
@@ -370,6 +423,8 @@ fn create_rejects_duplicates_and_update_clears_bad_assignment() {
     let gpu_only = ServiceSpec {
         files: Vec::new(),
         cap_add: Vec::new(),
+        shm_size: None,
+        ulimits: BTreeMap::new(),
         mounts: Vec::new(),
         constraints: vec![LabelConstraint {
             key: "gpu".into(),
@@ -701,6 +756,8 @@ fn a_machine_port_keeps_a_service_off_the_machine_that_claims_it() {
             ServiceSpec {
                 files: Vec::new(),
                 cap_add: Vec::new(),
+                shm_size: None,
+                ulimits: BTreeMap::new(),
                 mounts: Vec::new(),
                 on: Some("m1".into()),
                 ..spec("a")
@@ -766,6 +823,8 @@ fn a_pinned_machine_port_conflict_is_rejected_at_submission() {
         ServiceSpec {
             files: Vec::new(),
             cap_add: Vec::new(),
+            shm_size: None,
+            ulimits: BTreeMap::new(),
             mounts: Vec::new(),
             on: Some("m1".into()),
             ..spec("b")
@@ -794,6 +853,8 @@ fn updating_a_service_into_a_claimed_port_moves_it_off_that_machine() {
             ServiceSpec {
                 files: Vec::new(),
                 cap_add: Vec::new(),
+                shm_size: None,
+                ulimits: BTreeMap::new(),
                 mounts: Vec::new(),
                 on: Some("m1".into()),
                 ..spec("a")
@@ -1031,6 +1092,8 @@ fn a_service_cannot_reach_two_machines_data_or_contradict_its_volume() {
     let contradicting = ServiceSpec {
         files: Vec::new(),
         cap_add: Vec::new(),
+        shm_size: None,
+        ulimits: BTreeMap::new(),
         on: Some("m2".into()),
         ..with_mount(spec("b"), "data", "/config")
     };
@@ -1105,6 +1168,8 @@ fn coordinator_is_a_reserved_service_name() {
     let spec = ServiceSpec {
         files: Vec::new(),
         cap_add: Vec::new(),
+        shm_size: None,
+        ulimits: BTreeMap::new(),
         name: "coordinator".into(),
         image: "alpine".into(),
         command: None,

@@ -199,6 +199,85 @@ pub fn canonical_capability(name: &str) -> Option<String> {
     Some(format!("CAP_{bare}"))
 }
 
+/// Canonical OCI rlimit name for a Linux resource limit such as `memlock` or
+/// `nofile`. Accepts the common short name (in any case) and the `RLIMIT_`
+/// form, and returns the `RLIMIT_*` name OCI expects. Returns `None` for a name
+/// that is not one of Linux's resource limits.
+pub fn canonical_rlimit(name: &str) -> Option<String> {
+    let upper = name.to_ascii_uppercase();
+    let bare = upper.strip_prefix("RLIMIT_").unwrap_or(&upper);
+    let canonical = match bare {
+        "AS" => "RLIMIT_AS",
+        "CORE" => "RLIMIT_CORE",
+        "CPU" => "RLIMIT_CPU",
+        "DATA" => "RLIMIT_DATA",
+        "FSIZE" => "RLIMIT_FSIZE",
+        "LOCKS" => "RLIMIT_LOCKS",
+        "MEMLOCK" => "RLIMIT_MEMLOCK",
+        "MSGQUEUE" => "RLIMIT_MSGQUEUE",
+        "NICE" => "RLIMIT_NICE",
+        "NOFILE" | "OFILE" => "RLIMIT_NOFILE",
+        "NPROC" => "RLIMIT_NPROC",
+        "RSS" => "RLIMIT_RSS",
+        "RTPRIO" => "RLIMIT_RTPRIO",
+        "RTTIME" => "RLIMIT_RTTIME",
+        "SIGPENDING" => "RLIMIT_SIGPENDING",
+        "STACK" => "RLIMIT_STACK",
+        _ => return None,
+    };
+    Some(canonical.to_string())
+}
+
+/// Parse a size such as `2g`, `512m` or a plain number of bytes into bytes.
+/// Binary multiples are used (`1k` is 1024 bytes). Returns `None` for an
+/// invalid or zero size, or one that overflows.
+pub fn parse_size(value: &str) -> Option<u64> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    let split = value
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(value.len());
+    let (digits, suffix) = value.split_at(split);
+    if digits.is_empty() {
+        return None;
+    }
+    let number: u64 = digits.parse().ok()?;
+    if number == 0 {
+        return None;
+    }
+    let multiplier: u64 = match suffix.to_ascii_lowercase().as_str() {
+        "" | "b" => 1,
+        "k" | "kb" | "kib" => 1024,
+        "m" | "mb" | "mib" => 1024 * 1024,
+        "g" | "gb" | "gib" => 1024 * 1024 * 1024,
+        "t" | "tb" | "tib" => 1024 * 1024 * 1024 * 1024,
+        _ => return None,
+    };
+    number.checked_mul(multiplier)
+}
+
+/// Read a size declared as either a string such as `2g` or a number of bytes.
+fn deserialize_shm_size<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Size {
+        Text(String),
+        Signed(i64),
+        Unsigned(u64),
+    }
+    let value = Option::<Size>::deserialize(deserializer)?;
+    Ok(value.map(|value| match value {
+        Size::Text(text) => text,
+        Size::Signed(number) => number.to_string(),
+        Size::Unsigned(number) => number.to_string(),
+    }))
+}
+
 /// A Container Service as declared by the operator.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ServiceSpec {
@@ -236,6 +315,18 @@ pub struct ServiceSpec {
     /// defaults, e.g. `SYS_ADMIN` or `CAP_NET_ADMIN`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cap_add: Vec<String>,
+    /// Size of the Instance's `/dev/shm` tmpfs, e.g. `2g` or `512m`. Left out
+    /// for the default 64MB.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_shm_size"
+    )]
+    pub shm_size: Option<String>,
+    /// Resource limits by Linux name (e.g. `memlock`, `nofile`), with soft and
+    /// hard set to the same value. `-1` means unlimited.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ulimits: BTreeMap<String, i64>,
 }
 
 impl ServiceSpec {
@@ -415,6 +506,43 @@ mod tests {
     }
 
     #[test]
+    fn sizes_parse_to_bytes_and_accept_common_units() {
+        assert_eq!(parse_size("64m"), Some(64 * 1024 * 1024));
+        assert_eq!(parse_size("2g"), Some(2 * 1024 * 1024 * 1024));
+        assert_eq!(parse_size("512MB"), Some(512 * 1024 * 1024));
+        assert_eq!(parse_size("1048576"), Some(1048576));
+        for bad in ["", "0", "-1", "2x", "g", "1.5g", "999999999999999999999g"] {
+            assert_eq!(parse_size(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn rlimit_names_are_canonicalised_and_checked() {
+        for (name, canonical) in [
+            ("memlock", "RLIMIT_MEMLOCK"),
+            ("NOFILE", "RLIMIT_NOFILE"),
+            ("RLIMIT_NPROC", "RLIMIT_NPROC"),
+            ("RLIMIT_OFILE", "RLIMIT_NOFILE"),
+        ] {
+            assert_eq!(canonical_rlimit(name).as_deref(), Some(canonical));
+        }
+        for bad in ["", "memory", "RLIMIT_BOGUS"] {
+            assert_eq!(canonical_rlimit(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn shm_size_may_be_a_number_of_bytes_too() {
+        let file = br#"{"kind":"service","name":"train","image":"pytorch","shm_size":1048576,"ulimits":{"memlock":-1}}"#;
+        let declarations = parse_declarations(file).unwrap();
+        let Declaration::Service(spec) = &declarations[0] else {
+            panic!("expected service");
+        };
+        assert_eq!(spec.shm_size.as_deref(), Some("1048576"));
+        assert_eq!(spec.ulimits.get("memlock"), Some(&-1));
+    }
+
+    #[test]
     fn every_field_a_service_can_have_is_a_known_one() {
         let file = b"kind: service
 name: db
@@ -428,6 +556,8 @@ ports: [{port: 5432, protocol: tcp, bind: loopback}]
 mounts: [{volume: data, path: /data}]
 files: [{path: /etc/db.conf, content: x}]
 cap_add: [SYS_NICE]
+shm_size: 2g
+ulimits: {memlock: -1, nofile: 65536}
 ";
         let declarations = parse_declarations(file).unwrap();
         let exported = render_declarations(&declarations).unwrap();

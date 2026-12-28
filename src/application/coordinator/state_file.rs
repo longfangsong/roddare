@@ -48,6 +48,8 @@ mod tests {
             assigned_to_m1(ServiceSpec {
                 files: Vec::new(),
                 cap_add: Vec::new(),
+                shm_size: None,
+                ulimits: BTreeMap::new(),
                 mounts: Vec::new(),
                 ports: Vec::new(),
                 name: "web".into(),

@@ -187,7 +187,9 @@ Service 不存在返回 `404`；尚未分配到 Machine 返回 `409`。
   "ports": [ { "port": 8080, "protocol": "tcp", "bind": "any" } ],
   "mounts": [ { "volume": "data", "path": "/data" } ],
   "files": [ { "path": "/etc/app/config.yaml", "content": "listen: 8080\n" } ],
-  "cap_add": [ "SYS_ADMIN", "CAP_NET_ADMIN" ]
+  "cap_add": [ "SYS_ADMIN", "CAP_NET_ADMIN" ],
+  "shm_size": "2g",
+  "ulimits": { "memlock": -1, "nofile": 65536 }
 }
 ```
 
@@ -202,6 +204,10 @@ Service 不存在返回 `404`；尚未分配到 Machine 返回 `409`。
 `files` 是 **Declared File**（PRD 0006）：内容内联写在声明里，随 **Desired state** 一起导出，以只读方式挂进 Instance 的绝对路径；内容变化即重启 Instance。每个文件上限 65536 字节；路径必须绝对、不以 `/` 结尾、不含空段（`//`）、`.` 或 `..`，不得与自身、另一个 Declared File 或某个 Volume 的挂载路径重合或互为父子，也不得落在 roddare 自己挂载的 `/proc`、`/dev`、`/sys`、`/etc/hosts`、`/etc/resolv.conf` 上。Declared File 不会把 Service 固定到某台 Machine。
 
 `cap_add` 在 roddare 的默认容器能力之外为 Instance 增加 Linux capability，例如 `SYS_ADMIN`、`NET_ADMIN`；带不带 `CAP_` 前缀均可，大小写不敏感。命令行对应可重复的 `--cap-add`。
+
+`shm_size` 设置 Instance 的 `/dev/shm` tmpfs 大小，省略时为 64MB；支持 `k`/`m`/`g`（按 1024 进制，可带 `b` 后缀）或直接的字节数，必须大于 0。命令行对应 `--shm-size`。
+
+`ulimits` 以 Linux 常用名（如 `memlock`、`nofile`，也接受 `RLIMIT_` 形式）声明资源限制，soft 与 hard 设为同一个值；值为 `-1` 表示不限，其余必须为非负数。默认保留 `nofile=65536`，声明同名项时覆盖它。命令行对应可重复的 `--ulimit NAME=VALUE`。
 
 `ServiceView` 在 `ServiceSpec` 字段之外增加：
 

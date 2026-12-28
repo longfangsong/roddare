@@ -155,6 +155,8 @@ impl Keeper {
             overlay_dir: &instance_dir.join("overlay"),
             mounts: &mounts,
             cap_add: &spec.cap_add,
+            shm_size: spec.shm_size.as_deref(),
+            ulimits: &spec.ulimits,
             stop_signal: image.config.stop_signal.as_deref(),
         };
         container::create_and_start_logged(&container_spec, &log_path, &exit_code_path)?;
