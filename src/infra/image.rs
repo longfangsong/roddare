@@ -216,14 +216,14 @@ pub async fn pull(image_ref: &str, store_dir: &Path) -> Result<Image> {
         }
     }
 
-    let download = download(&client, &reference)
+    let manifest = fetch_manifest(&client, &reference)
         .await
         .with_context(|| format!("pulling image '{image_ref}'"))?;
 
     // The digest the registry reported for the manifest we actually got. This
     // is what names the store directory, so a tag that moves to a new manifest
     // lands in a fresh directory instead of corrupting an old one.
-    let dir = image_dir(store_dir, &download.digest);
+    let dir = image_dir(store_dir, &manifest.digest);
     // Layers are staged in a temporary directory beside the final one and only
     // renamed into place once every layer has extracted successfully — the same
     // write-then-rename discipline `private_file` uses for the Desired state. An
@@ -238,26 +238,33 @@ pub async fn pull(image_ref: &str, store_dir: &Path) -> Result<Image> {
     crate::infra::utils::create_private_dir(store_dir)?;
     std::fs::create_dir_all(tmp.join("rootfs"))
         .with_context(|| format!("creating store directory {}", dir.display()))?;
+    let mut staging = StagingCleanup::new(tmp.clone());
     // Keep the raw config blob in the store, and parse the fields roddare runs
     // with out of it. The blob is also what a later feature reads `EXPOSE` and
     // `HEALTHCHECK` from without a re-pull. It is written into the staging
     // directory, so it is published together with the rootfs.
-    std::fs::write(tmp.join(CONFIG_BLOB), &download.config)
+    std::fs::write(tmp.join(CONFIG_BLOB), &manifest.config)
         .with_context(|| format!("writing config blob in {}", tmp.display()))?;
-    let config = ImageConfig::parse(download.config.as_bytes())
+    let config = ImageConfig::parse(manifest.config.as_bytes())
         .with_context(|| format!("reading the config of '{image_ref}'"))?;
+
+    // Stream every layer to a file in the staging directory while hashing it,
+    // so a large image does not have to fit in memory all at once.
+    let layers_dir = tmp.join("layers");
+    let downloaded = download_layers(&client, &reference, &manifest.manifest, &layers_dir)
+        .await
+        .with_context(|| format!("pulling image '{image_ref}'"))?;
 
     // Verify every layer before unpacking anything, in the order in which they
     // are unpacked: the rootfs is only right when a later layer overwrites an
     // earlier one.
-    let digests: Vec<&str> = download
+    let digests: Vec<&str> = manifest
         .manifest
         .layers
         .iter()
         .map(|d| d.digest.as_str())
         .collect();
-    let received: Vec<&[u8]> = download.layers.iter().map(|l| &l[..]).collect();
-    let layers = layers_in_manifest_order(&digests, &received)
+    let layers = layer_files_in_manifest_order(&digests, &downloaded)
         .with_context(|| format!("verifying the layers of '{image_ref}'"))?;
 
     for (i, layer) in layers.iter().enumerate() {
@@ -266,9 +273,13 @@ pub async fn pull(image_ref: &str, store_dir: &Path) -> Result<Image> {
             i + 1,
             layers.len()
         );
-        extract_layer(layer, &tmp.join("rootfs"))
+        extract_layer_file(layer, &tmp.join("rootfs"))
             .with_context(|| format!("extracting layer {}/{}", i + 1, layers.len()))?;
     }
+    // The compressed layers are only needed while extracting; leaving them in
+    // the staging directory would publish them with the image and waste disk.
+    std::fs::remove_dir_all(&layers_dir)
+        .with_context(|| format!("removing layer files in {}", layers_dir.display()))?;
 
     // If this digest was already published while we were downloading — a
     // concurrent pull, or two tags sharing one manifest — keep the existing
@@ -278,6 +289,7 @@ pub async fn pull(image_ref: &str, store_dir: &Path) -> Result<Image> {
     if dir.join("roddare.reference").exists() {
         std::fs::remove_dir_all(&tmp)
             .with_context(|| format!("discarding staging directory {}", tmp.display()))?;
+        staging.disarm();
         std::fs::write(dir.join("roddare.reference"), &marker)
             .with_context(|| format!("writing reference marker in {}", dir.display()))?;
         // The published directory is the same digest, so the config we just
@@ -304,6 +316,7 @@ pub async fn pull(image_ref: &str, store_dir: &Path) -> Result<Image> {
     // every layer has extracted and the marker is in place.
     std::fs::rename(&tmp, &dir)
         .with_context(|| format!("publishing store directory {}", dir.display()))?;
+    staging.disarm();
 
     Ok(Image {
         rootfs: dir.join("rootfs"),
@@ -311,18 +324,24 @@ pub async fn pull(image_ref: &str, store_dir: &Path) -> Result<Image> {
     })
 }
 
-/// An image as the registry sent it, not verified yet.
-struct Download {
+/// An image's manifest and config as the registry sent them, not verified yet.
+struct Manifest {
     manifest: OciImageManifest,
     /// The digest of this platform's manifest.
     digest: String,
     config: String,
-    layers: Vec<Vec<u8>>,
 }
 
-/// Fetch everything an image consists of. The client's own `pull` does the same but
-/// waits for ever on a registry that stops sending.
-async fn download(client: &Client, reference: &Reference) -> Result<Download> {
+/// One compressed layer streamed to a temporary file while it was received.
+struct DownloadedLayer {
+    /// The digest of the file's bytes, in `algo:hex` form.
+    digest: String,
+    path: PathBuf,
+}
+
+/// Fetch an image's manifest and config. The client's own `pull` does the same
+/// but waits for ever on a registry that stops sending.
+async fn fetch_manifest(client: &Client, reference: &Reference) -> Result<Manifest> {
     let (manifest, digest, config) =
         answer(client.pull_manifest_and_config(reference, &RegistryAuth::Anonymous)).await?;
     if manifest.layers.is_empty() {
@@ -335,23 +354,39 @@ async fn download(client: &Client, reference: &Reference) -> Result<Download> {
     {
         bail!("unsupported layer media type '{}'", layer.media_type);
     }
-    let layers = stream::iter(&manifest.layers)
-        .map(|layer| async move {
-            receive(answer(client.pull_blob_stream(reference, layer)).await?).await
+    Ok(Manifest {
+        manifest,
+        digest,
+        config,
+    })
+}
+
+/// Stream every layer of `manifest` to its own file under `layers_dir`,
+/// hashing it on the way. The files are returned in the manifest's order; the
+/// digest check happens when they are matched up with the manifest.
+async fn download_layers(
+    client: &Client,
+    reference: &Reference,
+    manifest: &OciImageManifest,
+    layers_dir: &Path,
+) -> Result<Vec<DownloadedLayer>> {
+    std::fs::create_dir_all(layers_dir)
+        .with_context(|| format!("creating layer directory {}", layers_dir.display()))?;
+    stream::iter(manifest.layers.iter().enumerate())
+        .map(|(index, layer)| async move {
+            let blob = answer(client.pull_blob_stream(reference, layer)).await?;
+            let path = layers_dir.join(format!("{index}.layer"));
+            let digest = receive_to_file(blob, &path).await?;
+            Ok::<_, anyhow::Error>(DownloadedLayer { digest, path })
         })
         .boxed()
         .buffered(DEFAULT_MAX_CONCURRENT_DOWNLOAD)
         .try_collect()
-        .await?;
-    Ok(Download {
-        manifest,
-        digest,
-        config,
-        layers,
-    })
+        .await
 }
 
 /// Read one blob to its end, for as long as the registry keeps sending.
+#[cfg(test)]
 async fn receive<B: AsRef<[u8]>>(blob: impl Stream<Item = std::io::Result<B>>) -> Result<Vec<u8>> {
     let mut blob = std::pin::pin!(blob);
     let mut data = Vec::new();
@@ -359,6 +394,30 @@ async fn receive<B: AsRef<[u8]>>(blob: impl Stream<Item = std::io::Result<B>>) -
         data.extend_from_slice(chunk.as_ref());
     }
     Ok(data)
+}
+
+/// Read one blob to its end into `path`, hashing as it goes, for as long as the
+/// registry keeps sending. Returns the digest of the bytes written.
+async fn receive_to_file<B: AsRef<[u8]>>(
+    blob: impl Stream<Item = std::io::Result<B>>,
+    path: &Path,
+) -> Result<String> {
+    use std::io::Write as _;
+
+    let mut blob = std::pin::pin!(blob);
+    let file = std::fs::File::create(path)
+        .with_context(|| format!("creating layer file {}", path.display()))?;
+    let mut file = std::io::BufWriter::new(file);
+    let mut hasher = Sha256::new();
+    while let Some(chunk) = answer(async { blob.next().await.transpose() }).await? {
+        let chunk = chunk.as_ref();
+        hasher.update(chunk);
+        file.write_all(chunk)
+            .with_context(|| format!("writing layer file {}", path.display()))?;
+    }
+    file.flush()
+        .with_context(|| format!("writing layer file {}", path.display()))?;
+    Ok(format!("sha256:{}", hex::encode(hasher.finalize())))
 }
 
 /// Wait for one thing the registry owes us, unless it has gone silent.
@@ -541,9 +600,35 @@ fn staging_dir(dir: &Path) -> PathBuf {
     tmp
 }
 
+/// Remove a staging directory on failure, so an aborted pull does not leave
+/// temporary layer files behind. Disarmed once the directory is published.
+struct StagingCleanup {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl StagingCleanup {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StagingCleanup {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
 /// The received layers in the order the manifest lists them, each matched to its
 /// descriptor by the hash of its bytes. A digest no received layer hashes to is
 /// an error: that layer is corrupt or missing.
+#[cfg(test)]
 fn layers_in_manifest_order<'a>(digests: &[&str], layers: &[&'a [u8]]) -> Result<Vec<&'a [u8]>> {
     let by_digest: BTreeMap<String, &'a [u8]> = layers
         .iter()
@@ -564,6 +649,32 @@ fn layers_in_manifest_order<'a>(digests: &[&str], layers: &[&'a [u8]]) -> Result
         .collect()
 }
 
+/// The downloaded layer files in the order the manifest lists them, each
+/// matched to its descriptor by the digest of its bytes. A digest no downloaded
+/// layer hashes to is an error: that layer is corrupt or missing.
+fn layer_files_in_manifest_order<'a>(
+    digests: &[&str],
+    layers: &'a [DownloadedLayer],
+) -> Result<Vec<&'a Path>> {
+    let by_digest: BTreeMap<&str, &Path> = layers
+        .iter()
+        .map(|layer| (layer.digest.as_str(), layer.path.as_path()))
+        .collect();
+    digests
+        .iter()
+        .map(|digest| {
+            let (algo, _) = digest.split_once(':').context("layer digest missing ':'")?;
+            if algo != "sha256" {
+                bail!("unsupported layer digest algorithm '{algo}'");
+            }
+            by_digest
+                .get(digest)
+                .copied()
+                .with_context(|| format!("no received layer matches the manifest digest {digest}"))
+        })
+        .collect()
+}
+
 /// What a layer entry's file name starts with when the entry deletes something
 /// from the layers below instead of adding to them.
 const WHITEOUT_PREFIX: &str = ".wh.";
@@ -575,17 +686,34 @@ const OPAQUE_WHITEOUT: &str = ".wh..wh..opq";
 /// Files keep their owner, their full mode and their capabilities: an image that
 /// runs as its own user relies on owning its directories. Only root can hand a
 /// file to someone else, so anyone else's pull leaves the files theirs.
+#[cfg(test)]
 fn extract_layer(data: &[u8], target: &Path) -> Result<()> {
-    use flate2::read::GzDecoder;
-
-    // A whiteout only hides what the layers below put there, never what its own
-    // layer adds, wherever in the archive either of them comes. Applying every
-    // whiteout before anything is unpacked is what keeps the two apart.
     apply_whiteouts(data, target)?;
+    unpack_layer(flate2::read::GzDecoder::new(data), target)
+}
 
+/// Apply one gzipped tar layer from a file to `target`, in place. The file is
+/// read twice, once for whiteouts and once for entries, so the compressed layer
+/// never has to sit in memory.
+fn extract_layer_file(path: &Path, target: &Path) -> Result<()> {
+    apply_whiteouts_from(open_layer_file(path)?, target)?;
+    unpack_layer(open_layer_file(path)?, target)
+}
+
+fn open_layer_file(
+    path: &Path,
+) -> Result<flate2::read::GzDecoder<std::io::BufReader<std::fs::File>>> {
+    let file = std::fs::File::open(path)
+        .with_context(|| format!("opening layer file {}", path.display()))?;
+    Ok(flate2::read::GzDecoder::new(std::io::BufReader::new(file)))
+}
+
+/// Unpack one decompressed tar layer into `target`, after its whiteouts have
+/// already been applied.
+fn unpack_layer<R: std::io::Read>(reader: R, target: &Path) -> Result<()> {
     // SAFETY: geteuid has no preconditions and cannot fail.
     let is_root = unsafe { libc::geteuid() } == 0;
-    let mut archive = tar::Archive::new(GzDecoder::new(data));
+    let mut archive = tar::Archive::new(reader);
     archive.set_preserve_permissions(true);
     archive.set_preserve_ownerships(is_root);
 
@@ -707,8 +835,14 @@ fn whiteout_name(path: &Path) -> Option<&str> {
 }
 
 /// Delete from `target` everything the layer's whiteouts name.
+#[cfg(test)]
 fn apply_whiteouts(data: &[u8], target: &Path) -> Result<()> {
-    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(data));
+    apply_whiteouts_from(flate2::read::GzDecoder::new(data), target)
+}
+
+/// Delete from `target` everything the whiteouts in a tar stream name.
+fn apply_whiteouts_from<R: std::io::Read>(reader: R, target: &Path) -> Result<()> {
+    let mut archive = tar::Archive::new(reader);
     for entry in archive.entries()? {
         let path = sanitize_entry_path(&entry?.path()?)?;
         let Some(name) = whiteout_name(&path) else {
@@ -858,6 +992,18 @@ mod tests {
         let slow = receive(chunks(Duration::ZERO)).await.unwrap();
         assert_eq!(slow, b"xxxxxxxxxxx");
         assert!(receive(chunks(REGISTRY_SILENCE_TIMEOUT * 2)).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_layer_streams_to_a_file_with_its_digest() {
+        let dir = temp_store("stream-layer");
+        let path = dir.join("layer.blob");
+        let chunks =
+            stream::iter([b"abc".as_slice(), b"def".as_slice()].map(Ok::<_, std::io::Error>));
+        let digest = receive_to_file(chunks, &path).await.unwrap();
+        assert_eq!(digest, sha256(b"abcdef"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"abcdef");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1122,6 +1268,29 @@ mod tests {
     }
 
     #[test]
+    fn extract_layer_file_unpacks_a_gzipped_layer() {
+        let base = temp_store("extract-file");
+        let rootfs = base.join("rootfs");
+        std::fs::create_dir_all(&rootfs).unwrap();
+        let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        let mut builder = tar::Builder::new(gz);
+        let mut header = tar::Header::new_gnu();
+        header.set_size(2);
+        header.set_mode(0o644);
+        header.set_uid(0);
+        header.set_gid(0);
+        builder
+            .append_data(&mut header, "etc/probe", b"hi".as_slice())
+            .unwrap();
+        let data = builder.into_inner().unwrap().finish().unwrap();
+        let path = base.join("layer.blob");
+        std::fs::write(&path, data).unwrap();
+        extract_layer_file(&path, &rootfs).unwrap();
+        assert_eq!(std::fs::read(rootfs.join("etc/probe")).unwrap(), b"hi");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
     fn a_file_keeps_its_setuid_bit() {
         use std::os::unix::fs::PermissionsExt as _;
         let rootfs = temp_store("setuid");
@@ -1155,6 +1324,16 @@ mod tests {
             staging_dir(Path::new("/store/sha256-abcdef123456")),
             Path::new("/store/.sha256-abcdef123456.tmp")
         );
+    }
+
+    #[test]
+    fn an_unpublished_staging_directory_is_removed_on_drop() {
+        let dir = temp_store("cleanup");
+        let path = dir.join("staging");
+        std::fs::create_dir_all(&path).unwrap();
+        drop(StagingCleanup::new(path.clone()));
+        assert!(!path.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A fresh store directory for one test; the caller removes it when done.
