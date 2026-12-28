@@ -26,6 +26,7 @@
 
 use super::logs::open_log_append;
 use anyhow::{Context, Result, bail};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -106,6 +107,11 @@ pub struct ContainerSpec<'a> {
     pub mounts: &'a [BindMount],
     /// Extra Linux capabilities to add to the container beyond the defaults.
     pub cap_add: &'a [String],
+    /// Size of the Instance's `/dev/shm` tmpfs, e.g. `2g`; absent for 64MB.
+    pub shm_size: Option<&'a str>,
+    /// Resource limits by Linux name (e.g. `memlock`, `nofile`), with soft and
+    /// hard set to the same value. `-1` means unlimited.
+    pub ulimits: &'a BTreeMap<String, i64>,
     /// The signal that asks the program to end, if the image names one.
     pub stop_signal: Option<&'a str>,
 }
@@ -712,6 +718,11 @@ fn generate_spec(spec: &ContainerSpec<'_>, resolv_conf: &Path, hosts: &Path) -> 
             capabilities.push(name);
         }
     }
+    let shm_size = spec
+        .shm_size
+        .and_then(roddare_sdk::parse_size)
+        .map(|bytes| format!("size={bytes}"))
+        .unwrap_or_else(|| "size=65536k".to_string());
     let mut mounts = serde_json::json!([
             {"destination": "/proc", "type": "proc", "source": "proc"},
             {"destination": "/dev", "type": "tmpfs", "source": "tmpfs",
@@ -719,7 +730,7 @@ fn generate_spec(spec: &ContainerSpec<'_>, resolv_conf: &Path, hosts: &Path) -> 
             {"destination": "/dev/pts", "type": "devpts", "source": "devpts",
              "options": ["nosuid", "noexec", "newinstance", "ptmxmode=0666", "mode=0620", "gid=5"]},
             {"destination": "/dev/shm", "type": "tmpfs", "source": "shm",
-             "options": ["nosuid", "noexec", "nodev", "mode=1777", "size=65536k"]},
+             "options": ["nosuid", "noexec", "nodev", "mode=1777", shm_size]},
             {"destination": "/sys", "type": "sysfs", "source": "sysfs",
              "options": ["nosuid", "noexec", "nodev", "ro"]},
             {"destination": "/etc/resolv.conf", "type": "bind",
@@ -756,6 +767,24 @@ fn generate_spec(spec: &ContainerSpec<'_>, resolv_conf: &Path, hosts: &Path) -> 
         }));
     }
 
+    let mut rlimits: BTreeMap<String, i64> = BTreeMap::new();
+    rlimits.insert("RLIMIT_NOFILE".to_string(), 65536);
+    for (name, value) in spec.ulimits {
+        if let Some(kind) = roddare_sdk::canonical_rlimit(name) {
+            rlimits.insert(kind, *value);
+        }
+    }
+    let rlimits: Vec<serde_json::Value> = rlimits
+        .into_iter()
+        .map(|(kind, value)| {
+            let value = match value {
+                -1 => u64::MAX,
+                value if value >= 0 => value as u64,
+                _ => 0,
+            };
+            serde_json::json!({"type": kind, "hard": value, "soft": value})
+        })
+        .collect();
     let mut config = serde_json::json!({
         "ociVersion": "1.0.2",
         "process": {
@@ -770,7 +799,7 @@ fn generate_spec(spec: &ContainerSpec<'_>, resolv_conf: &Path, hosts: &Path) -> 
                 "inheritable": &capabilities,
                 "permitted": &capabilities
             },
-            "rlimits": [{"type": "RLIMIT_NOFILE", "hard": 65536, "soft": 65536}]
+            "rlimits": rlimits
         },
         // The rootfs is an overlay stacked on the shared image store (see
         // `prepare_bundle`), so the container writes to its own layer.
@@ -864,6 +893,8 @@ mod tests {
         std::fs::remove_dir_all(&overlay).unwrap();
     }
 
+    static EMPTY_ULIMITS: BTreeMap<String, i64> = BTreeMap::new();
+
     fn spec<'a>(args: Option<&'a [String]>, env: &'a [(String, String)]) -> ContainerSpec<'a> {
         ContainerSpec {
             service: "web",
@@ -880,6 +911,8 @@ mod tests {
             overlay_dir: Path::new("/var/lib/roddare/instances/web/overlay"),
             mounts: &[],
             cap_add: &[],
+            shm_size: None,
+            ulimits: &EMPTY_ULIMITS,
             stop_signal: None,
         }
     }
@@ -1064,6 +1097,54 @@ mod tests {
         assert_eq!(
             mount("/etc/hosts")["source"],
             "/run/roddare/bundles/web/hosts"
+        );
+    }
+
+    #[test]
+    fn spec_uses_the_declared_shm_size_and_ulimits() {
+        let env: [(String, String); 0] = [];
+        let ulimits = BTreeMap::from([("memlock".to_string(), -1), ("nofile".to_string(), 1024)]);
+        let s = ContainerSpec {
+            shm_size: Some("2g"),
+            ulimits: &ulimits,
+            ..spec(None, &env)
+        };
+        let config = generate_spec(
+            &s,
+            Path::new("/run/roddare/bundles/web/resolv.conf"),
+            Path::new("/run/roddare/bundles/web/hosts"),
+        );
+        let mounts = config["mounts"].as_array().unwrap();
+        let shm = mounts
+            .iter()
+            .find(|m| m["destination"] == "/dev/shm")
+            .unwrap();
+        assert!(
+            shm["options"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|o| o == &format!("size={}", 2u64 * 1024 * 1024 * 1024))
+        );
+
+        let rlimits = config["process"]["rlimits"].as_array().unwrap();
+        let limit = |kind: &str| {
+            rlimits
+                .iter()
+                .find(|r| r["type"] == kind)
+                .unwrap_or_else(|| panic!("no rlimit {kind}"))
+        };
+        assert_eq!(limit("RLIMIT_MEMLOCK")["soft"], u64::MAX);
+        assert_eq!(limit("RLIMIT_MEMLOCK")["hard"], u64::MAX);
+        assert_eq!(limit("RLIMIT_NOFILE")["soft"], 1024);
+        assert_eq!(limit("RLIMIT_NOFILE")["hard"], 1024);
+        // The default NOFILE is replaced, not duplicated.
+        assert_eq!(
+            rlimits
+                .iter()
+                .filter(|r| r["type"] == "RLIMIT_NOFILE")
+                .count(),
+            1
         );
     }
 

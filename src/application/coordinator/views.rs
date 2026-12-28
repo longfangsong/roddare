@@ -40,6 +40,8 @@ pub(super) fn service_view(
         mounts: spec.mounts.clone(),
         files: spec.files.clone(),
         cap_add: spec.cap_add.clone(),
+        shm_size: spec.shm_size.clone(),
+        ulimits: spec.ulimits.clone(),
         machine: service.machine().map(str::to_string),
         state,
         restarts,

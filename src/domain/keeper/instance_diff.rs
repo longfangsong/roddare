@@ -62,6 +62,8 @@ mod tests {
             mounts: Vec::new(),
             files: Vec::new(),
             cap_add: Vec::new(),
+            shm_size: None,
+            ulimits: BTreeMap::new(),
             name: name.to_string(),
             image: image.to_string(),
             user: None,

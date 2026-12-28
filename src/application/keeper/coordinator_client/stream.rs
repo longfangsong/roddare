@@ -359,6 +359,8 @@ mod tests {
             mounts: Vec::new(),
             files: Vec::new(),
             cap_add: Vec::new(),
+            shm_size: None,
+            ulimits: BTreeMap::new(),
         };
         app.handle_heartbeat("m1".into(), BTreeMap::new(), vec![], None, None, vec![])
             .await

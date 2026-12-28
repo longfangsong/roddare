@@ -59,6 +59,8 @@ pub fn validate_spec(spec: &ServiceSpec) -> Result<(), Refusal> {
         return invalid("image must not be empty".to_string());
     }
     validate_capabilities(&spec.cap_add)?;
+    validate_shm_size(&spec.shm_size)?;
+    validate_ulimits(&spec.ulimits)?;
     validate_env(&spec.env)?;
     validate_ports(&spec.ports)?;
     validate_mounts(&spec.mounts)?;
@@ -86,6 +88,37 @@ fn validate_capabilities(capabilities: &[String]) -> Result<(), Refusal> {
             return invalid(format!(
                 "invalid capability {capability:?}: expected a name like SYS_ADMIN or CAP_SYS_ADMIN"
             ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_shm_size(shm_size: &Option<String>) -> Result<(), Refusal> {
+    if let Some(size) = shm_size
+        && roddare_sdk::parse_size(size).is_none()
+    {
+        return invalid(format!(
+            "invalid shm_size {size:?}: expected a positive size such as 2g, 512m or a number of bytes"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_ulimits(ulimits: &BTreeMap<String, i64>) -> Result<(), Refusal> {
+    let mut seen: BTreeMap<String, &str> = BTreeMap::new();
+    for (name, value) in ulimits {
+        let Some(canonical) = roddare_sdk::canonical_rlimit(name) else {
+            return invalid(format!(
+                "invalid ulimit {name:?}: expected a Linux resource limit name such as memlock or nofile"
+            ));
+        };
+        if *value < -1 {
+            return invalid(format!(
+                "invalid ulimit {name:?} value {value}: expected -1 (unlimited) or a non-negative number"
+            ));
+        }
+        if let Some(other) = seen.insert(canonical, name) {
+            return invalid(format!("ulimit {name:?} duplicates {other:?}"));
         }
     }
     Ok(())

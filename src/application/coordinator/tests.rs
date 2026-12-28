@@ -336,6 +336,8 @@ async fn exec_requests_use_the_keeper_stream_and_stream_their_output() {
         mounts: Vec::new(),
         files: Vec::new(),
         cap_add: Vec::new(),
+        shm_size: None,
+        ulimits: BTreeMap::new(),
     };
     app.create_service(spec).await.unwrap();
 
@@ -413,6 +415,8 @@ async fn log_requests_use_the_keeper_stream_and_tail_lines() {
         mounts: Vec::new(),
         files: Vec::new(),
         cap_add: Vec::new(),
+        shm_size: None,
+        ulimits: BTreeMap::new(),
     };
     app.create_service(spec).await.unwrap();
 
@@ -478,6 +482,8 @@ async fn exec_stream_round_trips_stdin_output_tty_and_exit_code() {
         mounts: Vec::new(),
         files: Vec::new(),
         cap_add: Vec::new(),
+        shm_size: None,
+        ulimits: BTreeMap::new(),
     };
     app.create_service(spec).await.unwrap();
 

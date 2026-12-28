@@ -208,6 +208,19 @@ pub async fn show_service(client: &Client, name: &str, json: bool) -> Result<()>
         ),
         ("CAP_ADD", joined(view.cap_add.clone())),
         (
+            "SHM_SIZE",
+            view.shm_size.clone().unwrap_or_else(|| "64m".into()),
+        ),
+        (
+            "ULIMITS",
+            joined(
+                view.ulimits
+                    .iter()
+                    .map(|(name, value)| format!("{name}={value}"))
+                    .collect(),
+            ),
+        ),
+        (
             "MACHINE",
             view.machine.clone().unwrap_or_else(|| "-".into()),
         ),

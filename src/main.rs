@@ -237,6 +237,14 @@ enum ServiceCmd {
         /// CAP_NET_ADMIN. Repeatable.
         #[arg(long = "cap-add")]
         cap_add: Vec<String>,
+        /// Size of the Instance's /dev/shm tmpfs, e.g. 2g or 512m. Defaults to
+        /// 64MB.
+        #[arg(long = "shm-size")]
+        shm_size: Option<String>,
+        /// Resource limit NAME=VALUE (e.g. memlock=-1), with soft and hard set
+        /// to VALUE; -1 means unlimited. Repeatable.
+        #[arg(long = "ulimit")]
+        ulimits: Vec<String>,
         /// Command for the container, after `--`. Replaces the image's Cmd;
         /// the image's Entrypoint still comes first.
         #[arg(last = true, allow_hyphen_values = true)]
@@ -457,6 +465,8 @@ async fn main() -> Result<()> {
                 volumes,
                 files,
                 cap_add,
+                shm_size,
+                ulimits,
                 command,
             } => {
                 let mut parsed_env = parse_env(&env)?;
@@ -479,6 +489,8 @@ async fn main() -> Result<()> {
                     mounts: parse_mounts(&volumes)?,
                     files: parse_declared_files(&files)?,
                     cap_add,
+                    shm_size,
+                    ulimits: parse_ulimits(&ulimits)?,
                 };
                 client::upsert_service(&api, &spec).await
             }
@@ -847,6 +859,25 @@ fn parse_declared_files(items: &[String]) -> Result<Vec<DeclaredFile>> {
         .collect()
 }
 
+/// Parse `--ulimit` items: `NAME=VALUE`, where VALUE is -1 (unlimited) or a
+/// non-negative number. Soft and hard limits are set to the same value.
+fn parse_ulimits(items: &[String]) -> Result<BTreeMap<String, i64>> {
+    let mut limits = BTreeMap::new();
+    for item in items {
+        let (name, value) = item
+            .split_once('=')
+            .with_context(|| format!("expected NAME=VALUE ulimit, got {item:?}"))?;
+        if name.is_empty() || value.is_empty() {
+            bail!("invalid ulimit {item:?}: expected NAME=VALUE");
+        }
+        let value: i64 = value
+            .parse()
+            .with_context(|| format!("ulimit value in {item:?}"))?;
+        limits.insert(name.to_string(), value);
+    }
+    Ok(limits)
+}
+
 fn parse_constraints(items: &[String]) -> Result<Vec<LabelConstraint>> {
     items
         .iter()
@@ -1056,6 +1087,41 @@ mod tests {
                 cmd: ServiceCmd::Run { cap_add, .. },
             } => assert_eq!(cap_add, vec!["SYS_ADMIN", "CAP_NET_ADMIN"]),
             _ => panic!("expected service run"),
+        }
+    }
+
+    #[test]
+    fn shm_size_and_ulimit_flags_parse_from_the_command_line() {
+        let cli = Cli::try_parse_from([
+            "roddare",
+            "service",
+            "run",
+            "train",
+            "--image",
+            "pytorch/pytorch",
+            "--shm-size",
+            "2g",
+            "--ulimit",
+            "memlock=-1",
+            "--ulimit",
+            "nofile=65536",
+        ])
+        .unwrap();
+        match cli.cmd {
+            Cmd::Service {
+                cmd: ServiceCmd::Run {
+                    shm_size, ulimits, ..
+                },
+            } => {
+                assert_eq!(shm_size.as_deref(), Some("2g"));
+                let parsed = parse_ulimits(&ulimits).unwrap();
+                assert_eq!(parsed.get("memlock"), Some(&-1));
+                assert_eq!(parsed.get("nofile"), Some(&65536));
+            }
+            _ => panic!("expected service run"),
+        }
+        for bad in ["memlock", "=1", "memlock=", "memlock=x"] {
+            assert!(parse_ulimits(&[bad.to_string()]).is_err(), "{bad}");
         }
     }
 
