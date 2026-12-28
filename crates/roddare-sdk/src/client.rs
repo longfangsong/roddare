@@ -2,8 +2,8 @@
 
 use crate::api::{
     AccessKeyCreated, AccessKeyRequest, AccessKeyView, ErrorResponse, ExecRequest, ExecResult,
-    ExecStreamKind, ExecStreamMessage, LabelsRequest, MachineView, SecretRequest, SecretView,
-    ServiceView, VolumeView,
+    ExecStreamKind, ExecStreamMessage, ForwardingPlan, LabelsRequest, MachineView, SecretRequest,
+    SecretView, ServiceView, VolumeView,
 };
 use crate::declarations::{DeclarationDiff, ServiceSpec, VolumeRequest};
 use crate::{API_VERSION, IN_CLUSTER_URL};
@@ -253,6 +253,45 @@ impl Client {
 
     pub async fn service_delete(&self, name: &str) -> Result<(), Error> {
         self.delete(&["services", name]).await
+    }
+
+    /// Ask the cluster to forward this Service's Machine ports straight to
+    /// other Services. Called from the Service's own Instance, it names no
+    /// Service: the Coordinator knows which one is asking. The whole plan
+    /// replaces the previous one; a Service that cannot use it keeps working
+    /// through its own Instance.
+    pub async fn set_forwarding(&self, plan: &ForwardingPlan) -> Result<(), Error> {
+        self.send(
+            self.request(Method::PUT, self.url(&["forwarding"])?)
+                .json(plan),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Withdraw this Service's forwarding plan.
+    pub async fn clear_forwarding(&self) -> Result<(), Error> {
+        self.delete(&["forwarding"]).await
+    }
+
+    /// Replace Service `name`'s forwarding plan. For callers outside the
+    /// Service's Instance, such as an operator's tool.
+    pub async fn service_set_forwarding(
+        &self,
+        name: &str,
+        plan: &ForwardingPlan,
+    ) -> Result<(), Error> {
+        self.send(
+            self.request(Method::PUT, self.url(&["services", name, "forwarding"])?)
+                .json(plan),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Withdraw Service `name`'s forwarding plan.
+    pub async fn service_clear_forwarding(&self, name: &str) -> Result<(), Error> {
+        self.delete(&["services", name, "forwarding"]).await
     }
 
     /// Read a Service's logs. `previous` selects the Instance before the

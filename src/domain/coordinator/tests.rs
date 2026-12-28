@@ -7,8 +7,8 @@ use super::service::exit_reason;
 use super::validation::validate_spec;
 use super::*;
 use crate::domain::{
-    InstancePhase, InstanceReport, LabelConstraint, MachinePort, PortBind, PortProtocol,
-    RoutingPeer, ServiceSpec,
+    Forwarding, InstancePhase, InstanceReport, LabelConstraint, MachinePort, PortBind,
+    PortProtocol, RoutingPeer, ServiceSpec,
 };
 use roddare_sdk::VolumeState;
 use std::collections::{BTreeMap, BTreeSet};
@@ -132,6 +132,7 @@ fn state_with_machines(names: &[&str]) -> DesiredState {
         volumes: BTreeMap::new(),
         secrets: BTreeMap::new(),
         access_keys: BTreeMap::new(),
+        forwardings: BTreeMap::new(),
         machines: names
             .iter()
             .map(|n| ((*n).to_string(), machine(n, &[])))
@@ -157,6 +158,7 @@ fn least_loaded_qualifying_machine_wins() {
         volumes: BTreeMap::new(),
         secrets: BTreeMap::new(),
         access_keys: BTreeMap::new(),
+        forwardings: BTreeMap::new(),
         machines: [
             ("m1".to_string(), machine("m1", &[("gpu", "false")])),
             ("m2".to_string(), machine("m2", &[("gpu", "true")])),
@@ -1919,4 +1921,125 @@ fn a_lan_address_is_kept_until_a_usable_one_replaces_it() {
     assert_eq!(observed.lan_ipv4_of("m1"), ipv4("192.168.1.10"));
     observed.record_lan_addresses("m1".into(), ipv4("192.168.1.20"), None);
     assert_eq!(observed.lan_ipv4_of("m1"), ipv4("192.168.1.20"));
+}
+
+#[test]
+fn a_service_forwards_only_its_own_machine_ports_to_existing_services() {
+    let mut state = state_with_machines(&["m1", "m2"]);
+    insert(
+        &mut state,
+        with_ports(spec("gateway"), vec![port(15432)]),
+        Some("m1"),
+    );
+    insert(&mut state, spec("db"), Some("m2"));
+    place(&mut state);
+
+    let forward = |to_service: &str| Forwarding {
+        port: 15432,
+        protocol: PortProtocol::Tcp,
+        to_service: to_service.to_string(),
+        to_port: 5432,
+    };
+    state
+        .set_forwarding("gateway", vec![forward("db")])
+        .unwrap();
+    assert_eq!(state.forwardings["gateway"], vec![forward("db")]);
+    assert_eq!(
+        state.forwardings_assigned_to("m1")["gateway"],
+        vec![forward("db")]
+    );
+    assert!(state.forwardings_assigned_to("m2").is_empty());
+
+    // A port the Service did not declare cannot be forwarded.
+    let mut wrong_port = forward("db");
+    wrong_port.port = 9999;
+    let refusal = state
+        .set_forwarding("gateway", vec![wrong_port])
+        .unwrap_err();
+    assert!(matches!(refusal, Refusal::Invalid(_)), "{refusal:?}");
+    // Nor can the same port be listed twice, or a target that does not exist.
+    let refusal = state
+        .set_forwarding("gateway", vec![forward("db"), forward("db")])
+        .unwrap_err();
+    assert!(matches!(refusal, Refusal::Invalid(_)), "{refusal:?}");
+    let refusal = state
+        .set_forwarding("gateway", vec![forward("missing")])
+        .unwrap_err();
+    assert!(matches!(refusal, Refusal::Invalid(_)), "{refusal:?}");
+
+    // Clearing removes it; an empty plan is the same as clearing.
+    state.set_forwarding("gateway", vec![]).unwrap();
+    assert!(!state.forwardings.contains_key("gateway"));
+    state
+        .set_forwarding("gateway", vec![forward("db")])
+        .unwrap();
+    state.clear_forwarding("gateway").unwrap();
+    assert!(!state.forwardings.contains_key("gateway"));
+    assert!(matches!(
+        state.clear_forwarding("missing"),
+        Err(Refusal::NotFound(_))
+    ));
+}
+
+#[test]
+fn changing_or_removing_a_service_prunes_forwarding_plans() {
+    let mut state = state_with_machines(&["m1", "m2"]);
+    insert(
+        &mut state,
+        with_ports(spec("gateway"), vec![port(15432), port(15433)]),
+        Some("m1"),
+    );
+    insert(&mut state, spec("db"), Some("m2"));
+    place(&mut state);
+    let forward = |port: u16| Forwarding {
+        port,
+        protocol: PortProtocol::Tcp,
+        to_service: "db".into(),
+        to_port: 5432,
+    };
+    state
+        .set_forwarding("gateway", vec![forward(15432), forward(15433)])
+        .unwrap();
+
+    // Dropping a port from the declaration drops its forwarding entry.
+    state
+        .update_service(with_ports(spec("gateway"), vec![port(15432)]), &elsewhere())
+        .unwrap();
+    assert_eq!(state.forwardings["gateway"], vec![forward(15432)]);
+
+    // A target that goes away keeps the plan; a Service of that name can come
+    // back, and until then the port falls back to the Service's own Instance.
+    state.delete_service("db").unwrap();
+    assert_eq!(state.forwardings["gateway"], vec![forward(15432)]);
+    state.delete_service("gateway").unwrap();
+    assert!(!state.forwardings.contains_key("gateway"));
+}
+
+#[test]
+fn an_instance_is_found_by_its_reported_address() {
+    let mut observed = ObservedState::default();
+    observed.record_heartbeat(
+        "m1".into(),
+        vec![InstanceReport {
+            service: "gateway".into(),
+            phase: InstancePhase::Running,
+            restart_count: 0,
+            last_exit_code: None,
+            start_error: None,
+            ipv4: Some("10.1.0.2".into()),
+            ipv6: Some("fe00:1::2".into()),
+        }],
+        None,
+        None,
+        Instant::now(),
+    );
+    assert_eq!(
+        observed.service_at("10.1.0.2".parse().unwrap()),
+        Some("gateway")
+    );
+    assert_eq!(
+        observed.service_at("fe00:1::2".parse().unwrap()),
+        Some("gateway")
+    );
+    assert_eq!(observed.service_at("10.1.0.3".parse().unwrap()), None);
 }

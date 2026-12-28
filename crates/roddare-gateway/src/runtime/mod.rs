@@ -47,6 +47,7 @@ pub struct GatewayState {
     client: HttpClient,
     tls: TlsAcceptor,
     cert_notify: Notify,
+    config_notify: Notify,
 }
 
 impl GatewayState {
@@ -69,6 +70,7 @@ impl GatewayState {
             client,
             tls: TlsAcceptor::from(Arc::new(tls_config)),
             cert_notify: Notify::new(),
+            config_notify: Notify::new(),
         })
     }
 
@@ -119,6 +121,14 @@ impl GatewayState {
     pub async fn wait_for_cert_notify(&self) {
         self.cert_notify.notified().await;
     }
+
+    pub fn notify_config(&self) {
+        self.config_notify.notify_one();
+    }
+
+    pub async fn wait_for_config_notify(&self) {
+        self.config_notify.notified().await;
+    }
 }
 
 pub async fn run(config_path: PathBuf, ports: Ports) -> Result<()> {
@@ -141,6 +151,10 @@ pub async fn run(config_path: PathBuf, ports: Ports) -> Result<()> {
         certificates::cert_loop(cert_shared).await;
     });
     state.notify_certs();
+    let forwarding_state = state.clone();
+    tokio::spawn(async move {
+        crate::forwarding::run(forwarding_state).await;
+    });
 
     let mut last_text = std::fs::read_to_string(&config_path)
         .with_context(|| format!("reading gateway config {}", config_path.display()))?;
@@ -202,6 +216,7 @@ async fn apply_config(
     state.set_config(new_config.clone(), new_certs);
     listeners.commit(prepared, state);
     state.notify_certs();
+    state.notify_config();
     Ok(())
 }
 

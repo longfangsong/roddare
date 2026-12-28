@@ -1,6 +1,6 @@
 # roddare-gateway（官方入口网关）
 
-官方入口网关是一个普通的 **Container Service**：通过 **Machine ports** 暴露到集群外，按域名/端口把流量转发到 `<service>.roddare:<port>`，并负责 TLS 终止与 ACME 证书。数据面只依赖集群 DNS，不调用 Coordinator API，因此 Coordinator 宕机时仍可继续转发。
+官方入口网关是一个普通的 **Container Service**：通过 **Machine ports** 暴露到集群外，按域名/端口把流量转发到 `<service>.roddare:<port>`，并负责 TLS 终止与 ACME 证书。数据面只依赖集群 DNS，因此 Coordinator 宕机时仍可继续转发；把裸 TCP/UDP 路由交给内核（见下文）时才会调用 Coordinator API，失败时照常由网关自己转发。
 
 实现遵循 PRD 0004 与 ADR 0009。`config.yaml` 可以作为 **Declared File** 随 **Desired state** 一起保存和导出；只有 ACME 账户与证书需要一个 **Volume**，因此只有挂载该 Volume 的网关才是 **Pinned Service**。
 
@@ -86,6 +86,12 @@ HTTP 路由流式转发请求和响应体（SSE 等不会被缓冲），并支�
 客户端自己带来的 `X-Forwarded-*`、`X-Real-IP` 和 `Forwarded` 都会被丢弃，因此后端可以信任上表的值。网关前面还有 CDN 或其他代理时，`X-Forwarded-For` 是那个代理的地址。
 
 精确的 `host` 总是优先于通配符，与它们在文件里的先后无关。
+
+## 裸 TCP / UDP 的内核转发
+
+没有 `sni` 的裸 TCP 路由和所有 UDP 路由，网关会通过 Coordinator 的 `PUT /api/v1/forwarding` 交给集群：Keeper 在这些端口的 Machine port 规则上直接 DNAT 到目标 Service 的 Instance（跨 Machine 时自动源地址转换），流量不再经过网关进程。HTTP、HTTPS 和 HostSNI 路由需要网关读协议或终止 TLS，始终留在网关里。
+
+这是自动的，不需要额外配置：网关仍然监听自己的端口，提交失败（Coordinator 暂不可用、目标 Service 还没创建、旧版本集群没有该端点）时照常用户态转发并每 10 秒重试；计划变化会立刻重新提交。目标 Service 未运行时，对应端口回到网关自己的转发路径，目标恢复后自动重新生效。配置里监听端口仍须在网关 Service 上用 `--port` 声明为 Machine port。
 
 ## DNS provider
 

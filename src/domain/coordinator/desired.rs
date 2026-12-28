@@ -30,6 +30,11 @@ pub struct DesiredState {
     /// Access keys: name and the SHA-256 hash of the secret (PRD 0003).
     #[serde(default)]
     pub access_keys: BTreeMap<String, AccessKeyRecord>,
+    /// Each Service's forwarding plan: its own Machine ports that go straight
+    /// to another Service instead of through its Instance. Runtime state asked
+    /// for by the Service, not part of a declaration file.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub forwardings: BTreeMap<String, Vec<crate::domain::Forwarding>>,
 }
 
 impl DesiredState {
@@ -174,16 +179,22 @@ impl DesiredState {
         {
             service.assign(machine.to_string());
         }
-        self.services.insert(service.name().to_string(), service);
+        let name = service.name().to_string();
+        self.services.insert(name.clone(), service);
+        self.prune_forwardings_of(&name);
         Ok(())
     }
 
     /// Remove a Service. Its Instance is removed by its Keeper at the next
     /// heartbeat, when it stops being assigned. Its Volumes are untouched
-    /// (story 40).
+    /// (story 40). Its own forwarding plan goes with it; a plan that forwarded
+    /// to it stays, and works again if a Service of that name comes back.
     pub fn delete_service(&mut self, name: &str) -> Result<(), Refusal> {
         match self.services.remove(name) {
-            Some(_) => Ok(()),
+            Some(_) => {
+                self.forwardings.remove(name);
+                Ok(())
+            }
             None => Err(Refusal::not_found("service", name)),
         }
     }

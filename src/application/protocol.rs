@@ -3,7 +3,7 @@
 //! communication). Both roles use these shapes and neither owns them; they carry
 //! domain types (ServiceSpec, InstanceReport) across the boundary.
 
-use crate::domain::{DnsEntry, InstanceReport, RoutingPeer, ServiceSpec};
+use crate::domain::{DnsEntry, Forwarding, InstanceReport, RoutingPeer, ServiceSpec};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -76,6 +76,11 @@ pub struct HeartbeatResponse {
     /// The subnets missing from `peers` for the same reason.
     #[serde(default)]
     pub unreported_subnets: Vec<u8>,
+    /// The forwarding plans of this Machine's Services: each one's own Machine
+    /// ports that carry traffic straight to another Service. Sent in full every
+    /// heartbeat, like the assignment.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub forwardings: BTreeMap<String, Vec<Forwarding>>,
 }
 
 /// Messages the Coordinator sends down a Keeper's stream.

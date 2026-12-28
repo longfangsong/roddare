@@ -92,6 +92,10 @@ _Avoid_: Cordon, evacuate
 A port on a **Machine** that a **Service** declares and that the cluster forwards to that **Service**'s **Instance**; a client outside the cluster reaches the **Service** at the **Machine**'s address and this port. It exists only on the **Machine** running the **Service**, and moves with it. Whether it fronts the **Service** itself or a proxy **Service** is the operator's configuration.
 _Avoid_: Published port, exposed port, host port, NodePort, port mapping
 
+**Forwarding**:
+A **Service**'s request that one of its **Machine ports** carry traffic straight to another **Service**'s **Instance**, with the cluster's kernel doing the forwarding instead of the requesting **Service**. It is an optimization, not part of a declaration file; the **Service** keeps working through its own **Instance** when it is not applied.
+_Avoid_: Offload, shortcut, bypass, NAT rule
+
 **Access key**:
 A named credential that lets one person or automated system operate the cluster with full power, revocable on its own.
 _Avoid_: Token, account, user, role

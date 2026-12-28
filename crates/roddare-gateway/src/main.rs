@@ -10,6 +10,7 @@ mod acme;
 mod address;
 mod certs;
 mod config;
+mod forwarding;
 mod hostname;
 mod private_file;
 mod runtime;

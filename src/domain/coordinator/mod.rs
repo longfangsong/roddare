@@ -9,11 +9,14 @@
 //! - [`port_claims`]: who may use which port of a Machine;
 //! - [`service`]: a Service, and what it is doing right now;
 //! - [`addressing`]: the DNS entries and routes Keepers are given;
+//! - [`forwarding`]: a Service asking for its Machine ports to go straight to
+//!   another Service;
 //! - [`validation`]: what a declaration must look like to be taken;
 //! - [`refusal`]: why the cluster refuses an operation.
 
 mod addressing;
 mod desired;
+mod forwarding;
 mod model;
 mod observed;
 mod placement;

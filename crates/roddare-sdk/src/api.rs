@@ -1,6 +1,8 @@
 //! The requests and answers of the Coordinator's API, other than declarations.
 
-use crate::declarations::{DeclaredFile, EnvValue, LabelConstraint, MachinePort, Mount};
+use crate::declarations::{
+    DeclaredFile, EnvValue, LabelConstraint, MachinePort, Mount, PortProtocol,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -92,6 +94,35 @@ pub struct VolumeView {
     pub users: Vec<String>,
     #[serde(default)]
     pub state: VolumeState,
+}
+
+/// One of a Service's Machine ports forwarded straight to another Service.
+///
+/// The port is one the Service already declares as a Machine port, so its
+/// protocol and bind come from that declaration. The target is a Service name
+/// and port; addresses and how the forwarding is carried out stay the
+/// cluster's business.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Forwarding {
+    /// The Service's own Machine port number that carries the traffic.
+    pub port: u16,
+    #[serde(default)]
+    pub protocol: PortProtocol,
+    /// The Service the traffic is for.
+    pub to_service: String,
+    /// The port on the target Service.
+    pub to_port: u16,
+}
+
+/// A Service's complete forwarding intent: every Machine port it wants
+/// forwarded straight to another Service. Ports left out go back to the
+/// Service's own Instance.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForwardingPlan {
+    #[serde(default)]
+    pub forwards: Vec<Forwarding>,
 }
 
 /// A command to run once inside a running Service's Instance.
