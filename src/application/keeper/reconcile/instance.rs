@@ -100,6 +100,11 @@ impl Keeper {
             None => (0, 0),
         };
 
+        // Resolve declared host devices before touching the network or starting
+        // the container, so a missing or wrong device node is a clear start error.
+        let devices = container::resolve_devices(&spec.devices)
+            .with_context(|| format!("resolving devices of '{}/{}'", self.machine, spec.name))?;
+
         // Network namespace + address on this Machine's subnet. Reused across
         // restarts of the same Service (network.rs keeps allocations stable), so
         // DNS entries do not flap when an Instance is rebuilt.
@@ -154,6 +159,7 @@ impl Keeper {
             ipv6: net.ipv6.as_deref(),
             overlay_dir: &instance_dir.join("overlay"),
             mounts: &mounts,
+            devices: &devices,
             cap_add: &spec.cap_add,
             shm_size: spec.shm_size.as_deref(),
             ulimits: &spec.ulimits,

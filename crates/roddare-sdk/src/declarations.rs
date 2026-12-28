@@ -311,6 +311,9 @@ pub struct ServiceSpec {
     /// Instance (PRD 0006). Unlike a Volume, it does not pin the Service.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<DeclaredFile>,
+    /// Host device nodes under `/dev` exposed at the same path in the Instance.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub devices: Vec<String>,
     /// Extra Linux capabilities granted to the container beyond roddare's
     /// defaults, e.g. `SYS_ADMIN` or `CAP_NET_ADMIN`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -543,6 +546,24 @@ mod tests {
     }
 
     #[test]
+    fn devices_are_optional_and_round_trip() {
+        let without: ServiceSpec =
+            serde_json::from_str(r#"{"name":"web","image":"nginx:alpine"}"#).unwrap();
+        assert!(without.devices.is_empty());
+        let json = serde_json::to_string(&without).unwrap();
+        assert!(!json.contains("devices"), "{json}");
+
+        let file = b"kind: service\nname: web\nimage: nginx:alpine\ndevices:\n  - /dev/video0\n";
+        let declarations = parse_declarations(file).unwrap();
+        let Declaration::Service(spec) = &declarations[0] else {
+            panic!("expected a Service");
+        };
+        assert_eq!(spec.devices, vec!["/dev/video0"]);
+        let rendered = render_declarations(&declarations).unwrap();
+        assert!(rendered.contains("devices:"), "{rendered}");
+    }
+
+    #[test]
     fn every_field_a_service_can_have_is_a_known_one() {
         let file = b"kind: service
 name: db
@@ -555,6 +576,7 @@ constraints: [{key: disk, value: ssd}]
 ports: [{port: 5432, protocol: tcp, bind: loopback}]
 mounts: [{volume: data, path: /data}]
 files: [{path: /etc/db.conf, content: x}]
+devices: [/dev/video0, /dev/snd/controlC0]
 cap_add: [SYS_NICE]
 shm_size: 2g
 ulimits: {memlock: -1, nofile: 65536}

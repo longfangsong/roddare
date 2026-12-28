@@ -187,6 +187,7 @@ Service 不存在返回 `404`；尚未分配到 Machine 返回 `409`。
   "ports": [ { "port": 8080, "protocol": "tcp", "bind": "any" } ],
   "mounts": [ { "volume": "data", "path": "/data" } ],
   "files": [ { "path": "/etc/app/config.yaml", "content": "listen: 8080\n" } ],
+  "devices": [ "/dev/video0", "/dev/video1" ],
   "cap_add": [ "SYS_ADMIN", "CAP_NET_ADMIN" ],
   "shm_size": "2g",
   "ulimits": { "memlock": -1, "nofile": 65536 }
@@ -202,6 +203,8 @@ Service 不存在返回 `404`；尚未分配到 Machine 返回 `409`。
 变量名不能为空，也不能含 `=` 或 NUL；值不能含 NUL。`env` 的值是普通字符串（字面量）或 `{ "secret": "名称" }`（引用一个 **Secret**）。引用在 Coordinator 下发给 Keeper 时解析为当前值；`service ls/show` 和 API 返回的仍是引用，不会出现 Secret 的值。引用不存在的 Secret 时，Service 保持等待并显示原因，直到 Secret 被创建。
 
 `files` 是 **Declared File**（PRD 0006）：内容内联写在声明里，随 **Desired state** 一起导出，以只读方式挂进 Instance 的绝对路径；内容变化即重启 Instance。每个文件上限 65536 字节；路径必须绝对、不以 `/` 结尾、不含空段（`//`）、`.` 或 `..`，不得与自身、另一个 Declared File 或某个 Volume 的挂载路径重合或互为父子，也不得落在 roddare 自己挂载的 `/proc`、`/dev`、`/sys`、`/etc/hosts`、`/etc/resolv.conf` 上。Declared File 不会把 Service 固定到某台 Machine。
+
+`devices` 是主机上的设备节点路径列表，以读写方式在 Instance 内的**同一路径**挂载，不处理路径映射或权限后缀。每项必须以 `/dev/` 开头，不含空段（`//`）、`.`、`..` 或 NUL，且同一路径不能声明两次。Keeper 在启动 Instance 前确认节点存在、解析符号链接（如 `/dev/v4l/by-id/...`），并要求它是字符设备或块设备；缺失或类型不对时启动失败，原因显示在 Service 状态中。命令行对应可重复的 `--device`。
 
 `cap_add` 在 roddare 的默认容器能力之外为 Instance 增加 Linux capability，例如 `SYS_ADMIN`、`NET_ADMIN`；带不带 `CAP_` 前缀均可，大小写不敏感。命令行对应可重复的 `--cap-add`。
 
