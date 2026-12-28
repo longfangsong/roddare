@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 fn validation_rejects_bad_names_and_images() {
     let mut spec = ServiceSpec {
         files: Vec::new(),
+        devices: Vec::new(),
         cap_add: Vec::new(),
         mounts: Vec::new(),
         ports: Vec::new(),
@@ -59,6 +60,39 @@ fn validation_rejects_bad_names_and_images() {
             "capability {bad:?} should be rejected"
         );
     }
+}
+
+fn with_devices(mut spec: ServiceSpec, devices: &[&str]) -> ServiceSpec {
+    spec.devices = devices.iter().map(|d| (*d).to_string()).collect();
+    spec
+}
+
+#[test]
+fn devices_must_be_plain_paths_under_dev_and_declared_once() {
+    assert!(validate_spec(&with_devices(spec("a"), &["/dev/video0"])).is_ok());
+    assert!(
+        validate_spec(&with_devices(
+            spec("a"),
+            &["/dev/video0", "/dev/snd/controlC0"]
+        ))
+        .is_ok()
+    );
+    for bad in [
+        "video0",
+        "/etc/video0",
+        "/dev",
+        "/dev/",
+        "/dev//video0",
+        "/dev/./video0",
+        "/dev/../video0",
+        "/dev/video0/",
+        "/dev/vi\0deo0",
+    ] {
+        let err = validate_spec(&with_devices(spec("a"), &[bad])).unwrap_err();
+        assert!(err.to_string().contains("device path"), "{bad:?}: {err}");
+    }
+    let err = validate_spec(&with_devices(spec("a"), &["/dev/video0", "/dev/video0"])).unwrap_err();
+    assert!(err.to_string().contains("declared twice"), "{err}");
 }
 
 fn machine(name: &str, labels: &[(&str, &str)]) -> MachineRecord {
@@ -113,6 +147,7 @@ fn reason(spec: &ServiceSpec, state: &DesiredState) -> String {
 fn spec(name: &str) -> ServiceSpec {
     ServiceSpec {
         files: Vec::new(),
+        devices: Vec::new(),
         cap_add: Vec::new(),
         mounts: Vec::new(),
         ports: Vec::new(),
@@ -166,6 +201,7 @@ fn least_loaded_qualifying_machine_wins() {
     };
     let gpu = ServiceSpec {
         files: Vec::new(),
+        devices: Vec::new(),
         cap_add: Vec::new(),
         mounts: Vec::new(),
         constraints: vec![LabelConstraint {
@@ -179,6 +215,7 @@ fn least_loaded_qualifying_machine_wins() {
         &mut state,
         ServiceSpec {
             files: Vec::new(),
+            devices: Vec::new(),
             cap_add: Vec::new(),
             mounts: Vec::new(),
             ports: Vec::new(),
@@ -198,6 +235,7 @@ fn on_constraint_pins_to_the_named_machine() {
     let mut state = state_with_machines(&["m1", "m2"]);
     let pinned = ServiceSpec {
         files: Vec::new(),
+        devices: Vec::new(),
         cap_add: Vec::new(),
         mounts: Vec::new(),
         on: Some("m2".into()),
@@ -221,6 +259,7 @@ fn unplaceable_service_waits_with_a_reason() {
     let mut state = state_with_machines(&["m1"]);
     let gpu = ServiceSpec {
         files: Vec::new(),
+        devices: Vec::new(),
         cap_add: Vec::new(),
         mounts: Vec::new(),
         constraints: vec![LabelConstraint {
@@ -247,6 +286,7 @@ fn waiting_reasons_name_the_missing_machine_or_label() {
     let state = state_with_machines(&["m1"]);
     let missing_machine = ServiceSpec {
         files: Vec::new(),
+        devices: Vec::new(),
         cap_add: Vec::new(),
         mounts: Vec::new(),
         on: Some("m9".into()),
@@ -257,6 +297,7 @@ fn waiting_reasons_name_the_missing_machine_or_label() {
     let mut m1 = machine("m1", &[]);
     let lacks_label = ServiceSpec {
         files: Vec::new(),
+        devices: Vec::new(),
         cap_add: Vec::new(),
         mounts: Vec::new(),
         on: Some("m1".into()),
@@ -278,6 +319,7 @@ fn machine_satisfies_checks_every_constraint() {
     let m = machine("m1", &[("gpu", "true"), ("tier", "fast")]);
     let both = ServiceSpec {
         files: Vec::new(),
+        devices: Vec::new(),
         cap_add: Vec::new(),
         mounts: Vec::new(),
         on: Some("m1".into()),
@@ -296,6 +338,7 @@ fn machine_satisfies_checks_every_constraint() {
     assert!(!machine_satisfies(&m, &declared(&both), &BTreeMap::new())); // tier mismatch
     let ok = ServiceSpec {
         files: Vec::new(),
+        devices: Vec::new(),
         cap_add: Vec::new(),
         mounts: Vec::new(),
         on: Some("m1".into()),
@@ -369,6 +412,7 @@ fn create_rejects_duplicates_and_update_clears_bad_assignment() {
     // An update whose constraints no longer fit clears the assignment.
     let gpu_only = ServiceSpec {
         files: Vec::new(),
+        devices: Vec::new(),
         cap_add: Vec::new(),
         mounts: Vec::new(),
         constraints: vec![LabelConstraint {
@@ -700,6 +744,7 @@ fn a_machine_port_keeps_a_service_off_the_machine_that_claims_it() {
         with_ports(
             ServiceSpec {
                 files: Vec::new(),
+                devices: Vec::new(),
                 cap_add: Vec::new(),
                 mounts: Vec::new(),
                 on: Some("m1".into()),
@@ -765,6 +810,7 @@ fn a_pinned_machine_port_conflict_is_rejected_at_submission() {
     let pinned = with_ports(
         ServiceSpec {
             files: Vec::new(),
+            devices: Vec::new(),
             cap_add: Vec::new(),
             mounts: Vec::new(),
             on: Some("m1".into()),
@@ -793,6 +839,7 @@ fn updating_a_service_into_a_claimed_port_moves_it_off_that_machine() {
         with_ports(
             ServiceSpec {
                 files: Vec::new(),
+                devices: Vec::new(),
                 cap_add: Vec::new(),
                 mounts: Vec::new(),
                 on: Some("m1".into()),
@@ -1030,6 +1077,7 @@ fn a_service_cannot_reach_two_machines_data_or_contradict_its_volume() {
     // A declaration pinned elsewhere can never be placed: refused now.
     let contradicting = ServiceSpec {
         files: Vec::new(),
+        devices: Vec::new(),
         cap_add: Vec::new(),
         on: Some("m2".into()),
         ..with_mount(spec("b"), "data", "/config")
@@ -1104,6 +1152,7 @@ fn coordinator_is_a_reserved_service_name() {
     let mut state = DesiredState::default();
     let spec = ServiceSpec {
         files: Vec::new(),
+        devices: Vec::new(),
         cap_add: Vec::new(),
         name: "coordinator".into(),
         image: "alpine".into(),

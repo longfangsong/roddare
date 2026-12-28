@@ -62,7 +62,8 @@ pub fn validate_spec(spec: &ServiceSpec) -> Result<(), Refusal> {
     validate_env(&spec.env)?;
     validate_ports(&spec.ports)?;
     validate_mounts(&spec.mounts)?;
-    validate_files(&spec.files, &spec.mounts)
+    validate_files(&spec.files, &spec.mounts)?;
+    validate_devices(&spec.devices)
 }
 
 fn validate_service_name(name: &str) -> Result<(), Refusal> {
@@ -76,6 +77,21 @@ fn validate_service_name(name: &str) -> Result<(), Refusal> {
         return invalid(format!(
             "service name {name:?} is reserved for the Coordinator"
         ));
+    }
+    Ok(())
+}
+
+fn validate_devices(devices: &[String]) -> Result<(), Refusal> {
+    for (i, device) in devices.iter().enumerate() {
+        if !device.starts_with("/dev/") {
+            return invalid(format!(
+                "device path {device:?} must be an absolute path under /dev/"
+            ));
+        }
+        validate_path("device path", device)?;
+        if devices[..i].iter().any(|declared| declared == device) {
+            return invalid(format!("device path {device:?} is declared twice"));
+        }
     }
     Ok(())
 }

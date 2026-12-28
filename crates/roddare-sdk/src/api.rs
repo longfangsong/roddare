@@ -27,6 +27,9 @@ pub struct ServiceView {
     /// Instance (PRD 0006).
     #[serde(default)]
     pub files: Vec<DeclaredFile>,
+    /// Host device nodes under `/dev` exposed at the same path in the Instance.
+    #[serde(default)]
+    pub devices: Vec<String>,
     /// Extra Linux capabilities granted to the container beyond roddare's
     /// defaults.
     #[serde(default)]
@@ -231,6 +234,7 @@ mod tests {
             ports: Vec::new(),
             mounts: Vec::new(),
             files: Vec::new(),
+            devices: Vec::new(),
             cap_add: Vec::new(),
             machine: Some("m1".to_string()),
             state: ServiceStateView::Restarting {

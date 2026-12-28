@@ -335,6 +335,7 @@ async fn exec_requests_use_the_keeper_stream_and_stream_their_output() {
         ports: Vec::new(),
         mounts: Vec::new(),
         files: Vec::new(),
+        devices: Vec::new(),
         cap_add: Vec::new(),
     };
     app.create_service(spec).await.unwrap();
@@ -412,6 +413,7 @@ async fn log_requests_use_the_keeper_stream_and_tail_lines() {
         ports: Vec::new(),
         mounts: Vec::new(),
         files: Vec::new(),
+        devices: Vec::new(),
         cap_add: Vec::new(),
     };
     app.create_service(spec).await.unwrap();
@@ -477,6 +479,7 @@ async fn exec_stream_round_trips_stdin_output_tty_and_exit_code() {
         ports: Vec::new(),
         mounts: Vec::new(),
         files: Vec::new(),
+        devices: Vec::new(),
         cap_add: Vec::new(),
     };
     app.create_service(spec).await.unwrap();

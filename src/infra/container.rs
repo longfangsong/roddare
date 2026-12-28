@@ -64,6 +64,63 @@ pub struct BindMount {
     pub read_only: bool,
 }
 
+/// A host device node exposed in an Instance at the path its Service declares.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostDevice {
+    /// Where it appears inside the Instance: the path the Service declared.
+    pub path: String,
+    /// The resolved host device node to bind-mount from.
+    pub source: PathBuf,
+    /// `c` for a character device, `b` for a block device.
+    pub kind: &'static str,
+    pub major: u64,
+    pub minor: u64,
+    pub file_mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+}
+
+/// Resolve the host device nodes a Service declares. Each path must exist,
+/// resolve through symlinks to a character or block device, and carries the
+/// major/minor numbers and ownership its OCI entry needs.
+pub fn resolve_devices(paths: &[String]) -> Result<Vec<HostDevice>> {
+    paths.iter().map(|path| resolve_device(path)).collect()
+}
+
+/// Resolve one declared device path on this Machine.
+#[cfg(unix)]
+pub fn resolve_device(path: &str) -> Result<HostDevice> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    let source = std::fs::canonicalize(path)
+        .with_context(|| format!("device {path} does not exist or cannot be resolved"))?;
+    let metadata = std::fs::metadata(&source).with_context(|| format!("reading device {path}"))?;
+    let file_type = metadata.file_type();
+    let kind = if file_type.is_char_device() {
+        "c"
+    } else if file_type.is_block_device() {
+        "b"
+    } else {
+        bail!("device {path} is not a character or block device");
+    };
+    let rdev = metadata.rdev();
+    Ok(HostDevice {
+        path: path.to_string(),
+        source,
+        kind,
+        major: libc::major(rdev as libc::dev_t) as u64,
+        minor: libc::minor(rdev as libc::dev_t) as u64,
+        file_mode: metadata.mode() & 0o7777,
+        uid: metadata.uid(),
+        gid: metadata.gid(),
+    })
+}
+
+#[cfg(not(unix))]
+pub fn resolve_device(path: &str) -> Result<HostDevice> {
+    bail!("device {path}: host devices are only supported on Unix")
+}
+
 /// Everything needed to start one Instance, assembled by the caller.
 pub struct ContainerSpec<'a> {
     /// Service name; doubles as the runc container id and bundle directory name.
@@ -104,6 +161,8 @@ pub struct ContainerSpec<'a> {
     pub overlay_dir: &'a Path,
     /// The Volumes mounted into this Instance, each already prepared on disk.
     pub mounts: &'a [BindMount],
+    /// Host devices declared by the Service, already resolved on this Machine.
+    pub devices: &'a [HostDevice],
     /// Extra Linux capabilities to add to the container beyond the defaults.
     pub cap_add: &'a [String],
     /// The signal that asks the program to end, if the image names one.
@@ -674,6 +733,32 @@ const DEVICES: [(&str, u64, u64); 7] = [
     ("/dev/tty", 5, 0),
 ];
 
+/// The intermediate directories under `/dev` that device paths need, shallowest
+/// first and without duplicates.
+fn device_parent_dirs<'a>(paths: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut parents = Vec::new();
+    for path in paths {
+        let mut current = Path::new(path).parent();
+        while let Some(parent) = current {
+            let text = parent.to_string_lossy();
+            if text == "/dev" || !text.starts_with("/dev/") {
+                break;
+            }
+            if !parents.iter().any(|p| p == &text) {
+                parents.push(text.to_string());
+            }
+            current = parent.parent();
+        }
+    }
+    parents.sort_by(|a, b| {
+        a.matches('/')
+            .count()
+            .cmp(&b.matches('/').count())
+            .then_with(|| a.cmp(b))
+    });
+    parents
+}
+
 /// Generate a minimal OCI runtime spec. Compliance bar: runc 1.x accepts it
 /// (verified on the target Machines), not full spec conformance.
 fn generate_spec(spec: &ContainerSpec<'_>, resolv_conf: &Path, hosts: &Path) -> serde_json::Value {
@@ -689,19 +774,39 @@ fn generate_spec(spec: &ContainerSpec<'_>, resolv_conf: &Path, hosts: &Path) -> 
         ],
     };
     let env: Vec<String> = spec.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
-    let devices: Vec<serde_json::Value> = DEVICES
+    let mut all_devices: Vec<HostDevice> = DEVICES
         .iter()
-        .map(|(path, major, minor)| {
+        .map(|(path, major, minor)| HostDevice {
+            path: (*path).to_string(),
+            source: PathBuf::from(path),
+            kind: "c",
+            major: *major,
+            minor: *minor,
+            file_mode: 0o666,
+            uid: 0,
+            gid: 0,
+        })
+        .collect();
+    for device in spec.devices {
+        if !all_devices.iter().any(|fixed| fixed.path == device.path) {
+            all_devices.push(device.clone());
+        }
+    }
+    let linux_devices: Vec<serde_json::Value> = all_devices
+        .iter()
+        .map(|device| {
             serde_json::json!({
-                "path": path, "type": "c", "major": major, "minor": minor,
-                "fileMode": 438, "uid": 0, "gid": 0
+                "path": device.path, "type": device.kind,
+                "major": device.major, "minor": device.minor,
+                "fileMode": device.file_mode, "uid": device.uid, "gid": device.gid
             })
         })
         .collect();
     let mut device_rules = vec![serde_json::json!({"allow": false, "access": "rwm"})];
-    for (_, major, minor) in DEVICES {
+    for device in &all_devices {
         device_rules.push(serde_json::json!({
-            "allow": true, "type": "c", "major": major, "minor": minor, "access": "rwm"
+            "allow": true, "type": device.kind,
+            "major": device.major, "minor": device.minor, "access": "rwm"
         }));
     }
     let mut capabilities: Vec<String> = CAPABILITIES.iter().map(|c| c.to_string()).collect();
@@ -730,12 +835,29 @@ fn generate_spec(spec: &ContainerSpec<'_>, resolv_conf: &Path, hosts: &Path) -> 
              "options": ["rbind", "rprivate"]}
     ]);
     let mounts = mounts.as_array_mut().expect("a JSON array");
+    // A nested device path such as /dev/snd/controlC0 needs its parent
+    // directory to exist inside the fresh /dev tmpfs before the bind mount.
+    let existing_destinations: Vec<String> = mounts
+        .iter()
+        .filter_map(|m| m["destination"].as_str().map(str::to_string))
+        .collect();
+    for parent in device_parent_dirs(all_devices.iter().map(|d| d.path.as_str())) {
+        if existing_destinations.iter().any(|dest| dest == &parent) {
+            continue;
+        }
+        mounts.push(serde_json::json!({
+            "destination": parent, "type": "tmpfs", "source": "tmpfs",
+            "options": ["nosuid", "strictatime", "mode=755", "size=65536k"]
+        }));
+    }
     // The standard device nodes the host already has: an empty /dev tmpfs
     // breaks every image that redirects to /dev/null or reads /dev/urandom, and
-    // a tun device needs /dev/net/tun to exist.
-    for (path, _, _) in DEVICES {
+    // a tun device needs /dev/net/tun to exist. Declared host devices are
+    // bind-mounted at the same path, read-write.
+    for device in &all_devices {
         mounts.push(serde_json::json!({
-            "destination": path, "type": "bind", "source": path,
+            "destination": device.path, "type": "bind",
+            "source": device.source.to_string_lossy(),
             "options": ["rbind", "rprivate", "rw", "nosuid", "noexec"]
         }));
     }
@@ -787,7 +909,7 @@ fn generate_spec(spec: &ContainerSpec<'_>, resolv_conf: &Path, hosts: &Path) -> 
                 {"type": "uts"},
                 {"type": "mount"}
             ],
-            "devices": devices,
+            "devices": linux_devices,
             // The device cgroup denies everything by default, and the nodes
             // above are not added to its allowlist automatically: each one
             // needs its own allow rule or opening it fails with EPERM.
@@ -879,6 +1001,7 @@ mod tests {
             ipv6: Some("fe00:1::5"),
             overlay_dir: Path::new("/var/lib/roddare/instances/web/overlay"),
             mounts: &[],
+            devices: &[],
             cap_add: &[],
             stop_signal: None,
         }
@@ -1132,6 +1255,115 @@ mod tests {
                 .iter()
                 .any(|o| o == "ro")
         );
+    }
+
+    #[test]
+    fn spec_mounts_declared_host_devices_with_their_oci_entries_and_cgroup_rules() {
+        let env: [(String, String); 0] = [];
+        let devices = [
+            HostDevice {
+                path: "/dev/video0".to_string(),
+                source: PathBuf::from("/dev/video0"),
+                kind: "c",
+                major: 81,
+                minor: 0,
+                file_mode: 0o660,
+                uid: 0,
+                gid: 44,
+            },
+            HostDevice {
+                path: "/dev/snd/controlC0".to_string(),
+                source: PathBuf::from("/dev/snd/controlC0"),
+                kind: "c",
+                major: 116,
+                minor: 0,
+                file_mode: 0o660,
+                uid: 0,
+                gid: 29,
+            },
+        ];
+        let s = ContainerSpec {
+            devices: &devices,
+            ..spec(None, &env)
+        };
+        let config = generate_spec(
+            &s,
+            Path::new("/run/roddare/bundles/web/resolv.conf"),
+            Path::new("/run/roddare/bundles/web/hosts"),
+        );
+
+        let mounts = config["mounts"].as_array().unwrap();
+        let mount = |destination: &str| {
+            mounts
+                .iter()
+                .find(|m| m["destination"] == destination)
+                .unwrap_or_else(|| panic!("no mount at {destination}"))
+        };
+        let video = mount("/dev/video0");
+        assert_eq!(video["type"], "bind");
+        assert_eq!(video["source"], "/dev/video0");
+        let options = video["options"].as_array().unwrap();
+        for required in ["rbind", "rprivate", "rw", "nosuid", "noexec"] {
+            assert!(options.iter().any(|o| o == required), "{required} missing");
+        }
+        // Nested device paths get their parent directory inside /dev.
+        assert_eq!(mount("/dev/snd")["type"], "tmpfs");
+        assert_eq!(mount("/dev/snd/controlC0")["type"], "bind");
+
+        let linux_devices = config["linux"]["devices"].as_array().unwrap();
+        let video_entry = linux_devices
+            .iter()
+            .find(|d| d["path"] == "/dev/video0")
+            .expect("linux.devices entry for /dev/video0");
+        assert_eq!(video_entry["type"], "c");
+        assert_eq!(video_entry["major"], 81);
+        assert_eq!(video_entry["minor"], 0);
+        assert_eq!(video_entry["fileMode"], 0o660);
+        assert_eq!(video_entry["uid"], 0);
+        assert_eq!(video_entry["gid"], 44);
+
+        let rules = config["linux"]["resources"]["devices"].as_array().unwrap();
+        assert_eq!(rules[0]["allow"], false);
+        assert!(rules.iter().any(|r| r["allow"] == true
+            && r["type"] == "c"
+            && r["major"] == 81
+            && r["minor"] == 0
+            && r["access"] == "rwm"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn host_devices_are_resolved_through_symlinks_and_must_be_device_nodes() {
+        use std::os::unix::fs::symlink;
+
+        let null = resolve_device("/dev/null").unwrap();
+        assert_eq!(null.path, "/dev/null");
+        assert_eq!(null.source, PathBuf::from("/dev/null"));
+        assert_eq!(null.kind, "c");
+        assert_eq!((null.major, null.minor), (1, 3));
+
+        let dir = std::env::temp_dir().join(format!("roddare-device-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let link = dir.join("null-link");
+        symlink("/dev/null", &link).unwrap();
+        let resolved = resolve_device(link.to_str().unwrap()).unwrap();
+        assert_eq!(resolved.path, link.to_str().unwrap());
+        assert_eq!(resolved.source, PathBuf::from("/dev/null"));
+        assert_eq!((resolved.major, resolved.minor), (1, 3));
+
+        let regular = dir.join("regular");
+        std::fs::write(&regular, "x").unwrap();
+        let err = resolve_device(regular.to_str().unwrap()).unwrap_err();
+        assert!(
+            err.to_string().contains("not a character or block device"),
+            "{err}"
+        );
+
+        let missing = dir.join("missing");
+        let err = resolve_device(missing.to_str().unwrap()).unwrap_err();
+        assert!(err.to_string().contains("does not exist"), "{err}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

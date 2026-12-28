@@ -39,6 +39,7 @@ pub(super) fn service_view(
         ports: spec.ports.clone(),
         mounts: spec.mounts.clone(),
         files: spec.files.clone(),
+        devices: spec.devices.clone(),
         cap_add: spec.cap_add.clone(),
         machine: service.machine().map(str::to_string),
         state,

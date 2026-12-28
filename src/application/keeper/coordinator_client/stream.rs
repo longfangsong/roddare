@@ -358,6 +358,7 @@ mod tests {
             ports: Vec::new(),
             mounts: Vec::new(),
             files: Vec::new(),
+            devices: Vec::new(),
             cap_add: Vec::new(),
         };
         app.handle_heartbeat("m1".into(), BTreeMap::new(), vec![], None, None, vec![])

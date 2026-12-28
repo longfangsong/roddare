@@ -56,6 +56,10 @@ _Avoid_: Disk, mount, storage
 A body of content declared inline in a **Service** or **Task** and mounted read-only at a path in its **Instance**, travelling with the **Desired state**.
 _Avoid_: ConfigMap, config file, embedded file, inline file
 
+**Device**:
+A device node on a **Machine**'s `/dev` that a **Container Service** declares, making it available read-write at the same path inside its **Instance**.
+_Avoid_: Volume, mount, hardware resource
+
 **Pinned Service**:
 A **Service** that uses a **Volume**, so it only ever runs on that **Volume**'s **Machine**.
 _Avoid_: StatefulSet, stateful service

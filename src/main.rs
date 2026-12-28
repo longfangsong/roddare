@@ -233,6 +233,10 @@ enum ServiceCmd {
         /// sent inline. Repeatable. The file is read-only in the Instance.
         #[arg(long = "file")]
         files: Vec<String>,
+        /// Host device node under /dev to expose at the same path in the
+        /// Instance, read-write. Repeatable.
+        #[arg(long = "device")]
+        devices: Vec<String>,
         /// Add a Linux capability to the container, e.g. SYS_ADMIN or
         /// CAP_NET_ADMIN. Repeatable.
         #[arg(long = "cap-add")]
@@ -456,6 +460,7 @@ async fn main() -> Result<()> {
                 ports,
                 volumes,
                 files,
+                devices,
                 cap_add,
                 command,
             } => {
@@ -478,6 +483,7 @@ async fn main() -> Result<()> {
                     ports: parse_machine_ports(&ports)?,
                     mounts: parse_mounts(&volumes)?,
                     files: parse_declared_files(&files)?,
+                    devices,
                     cap_add,
                 };
                 client::upsert_service(&api, &spec).await
@@ -1033,6 +1039,29 @@ mod tests {
                 assert_eq!(command, vec!["sh"]);
             }
             _ => panic!("expected service exec"),
+        }
+    }
+
+    #[test]
+    fn device_flags_parse_from_the_command_line() {
+        let cli = Cli::try_parse_from([
+            "roddare",
+            "service",
+            "run",
+            "web",
+            "--image",
+            "alpine",
+            "--device",
+            "/dev/video0",
+            "--device",
+            "/dev/video1",
+        ])
+        .unwrap();
+        match cli.cmd {
+            Cmd::Service {
+                cmd: ServiceCmd::Run { devices, .. },
+            } => assert_eq!(devices, vec!["/dev/video0", "/dev/video1"]),
+            _ => panic!("expected service run"),
         }
     }
 
