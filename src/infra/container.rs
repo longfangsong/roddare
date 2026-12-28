@@ -1415,13 +1415,21 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn host_devices_are_resolved_through_symlinks_and_must_be_device_nodes() {
-        use std::os::unix::fs::symlink;
+        use std::os::unix::fs::{MetadataExt, symlink};
+
+        // The numbers belong to the host: Linux and macOS number /dev/null
+        // differently, so read them here rather than naming them.
+        let rdev = std::fs::metadata("/dev/null").unwrap().rdev();
+        let numbers = (
+            libc::major(rdev as libc::dev_t) as u64,
+            libc::minor(rdev as libc::dev_t) as u64,
+        );
 
         let null = resolve_device("/dev/null").unwrap();
         assert_eq!(null.path, "/dev/null");
         assert_eq!(null.source, PathBuf::from("/dev/null"));
         assert_eq!(null.kind, "c");
-        assert_eq!((null.major, null.minor), (1, 3));
+        assert_eq!((null.major, null.minor), numbers);
 
         let dir = std::env::temp_dir().join(format!("roddare-device-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1431,7 +1439,7 @@ mod tests {
         let resolved = resolve_device(link.to_str().unwrap()).unwrap();
         assert_eq!(resolved.path, link.to_str().unwrap());
         assert_eq!(resolved.source, PathBuf::from("/dev/null"));
-        assert_eq!((resolved.major, resolved.minor), (1, 3));
+        assert_eq!((resolved.major, resolved.minor), numbers);
 
         let regular = dir.join("regular");
         std::fs::write(&regular, "x").unwrap();
