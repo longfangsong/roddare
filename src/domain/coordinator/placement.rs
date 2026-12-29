@@ -7,12 +7,24 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// The first Secret a Service references that does not exist yet, if any.
 fn missing_secret<'a>(service: &'a Service, secrets: &BTreeMap<String, Secret>) -> Option<&'a str> {
-    service.spec().env.values().find_map(|value| match value {
-        EnvValue::Secret(reference) if !secrets.contains_key(&reference.secret) => {
-            Some(reference.secret.as_str())
-        }
-        _ => None,
-    })
+    service
+        .spec()
+        .env
+        .values()
+        .find_map(|value| match value {
+            EnvValue::Secret(reference) if !secrets.contains_key(&reference.secret) => {
+                Some(reference.secret.as_str())
+            }
+            _ => None,
+        })
+        .or_else(|| {
+            service
+                .spec()
+                .files
+                .iter()
+                .filter_map(|file| file.secret.as_deref())
+                .find(|name| !secrets.contains_key(*name))
+        })
 }
 
 /// The Machine that holds the Volumes a Service mounts, if it mounts any: that of

@@ -127,7 +127,7 @@ impl Keeper {
         // Declared Files are written under the Instance's own directory and
         // mounted read-only at the path the declaration names (PRD 0006).
         for (index, file) in spec.files.iter().enumerate() {
-            mounts.push(self.prepare_declared_file(&spec.name, index, file)?);
+            mounts.push(self.prepare_declared_file(&spec.name, index, file, user)?);
         }
 
         eprintln!(
@@ -223,6 +223,7 @@ impl Keeper {
         svc_name: &str,
         index: usize,
         file: &DeclaredFile,
+        user: (u32, u32),
     ) -> Result<container::BindMount> {
         let dir = self
             .state_dir
@@ -232,8 +233,27 @@ impl Keeper {
         std::fs::create_dir_all(&dir)
             .with_context(|| format!("creating Declared File directory {}", dir.display()))?;
         let source = dir.join(index.to_string());
-        std::fs::write(&source, &file.content)
+        let content = file
+            .content
+            .as_deref()
+            .with_context(|| format!("Declared File {} has no content", file.path))?;
+        std::fs::write(&source, content)
             .with_context(|| format!("writing Declared File {}", source.display()))?;
+        // A file whose content came from a Secret is readable only by the user
+        // the Instance runs as, not by everyone who can see the usual mode.
+        if file.secret.is_some() {
+            use std::os::unix::fs::{PermissionsExt as _, chown};
+            chown(&source, Some(user.0), Some(user.1)).with_context(|| {
+                format!(
+                    "handing Declared File {} to {}:{}",
+                    source.display(),
+                    user.0,
+                    user.1
+                )
+            })?;
+            std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o600))
+                .with_context(|| format!("setting permissions on {}", source.display()))?;
+        }
         Ok(container::BindMount {
             source,
             destination: file.path.clone(),

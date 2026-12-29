@@ -91,20 +91,31 @@ impl Mount {
     }
 }
 
-/// A body of content declared inline in a Service and mounted read-only at a
-/// path in its Instance (PRD 0006). It travels with the Desired state.
+/// A body of content declared in a Service and mounted read-only at a path in
+/// its Instance (PRD 0006). Its content is either written inline or comes from a
+/// Secret; it travels with the Desired state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeclaredFile {
     /// Where it appears inside the Instance: an absolute path.
     pub path: String,
-    /// The file's content, written verbatim.
-    pub content: String,
+    /// The file's content, written verbatim. Absent when the content comes from
+    /// a Secret, and filled in on the resolved copy sent to the Keeper.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    /// The name of the Secret whose value is the file's content. Kept in the
+    /// resolved copy sent to the Keeper so it knows the content is private.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret: Option<String>,
 }
 
 impl DeclaredFile {
-    /// How the operator writes it: `/etc/app/config.yaml`.
+    /// How the operator writes it: `/etc/app/config.yaml`, or
+    /// `/certs/hy.pem (secret:hy-cert)` for a file from a Secret.
     pub fn label(&self) -> String {
-        self.path.clone()
+        match &self.secret {
+            Some(secret) => format!("{} (secret:{secret})", self.path),
+            None => self.path.clone(),
+        }
     }
 }
 
@@ -307,8 +318,9 @@ pub struct ServiceSpec {
     /// that Volume's Machine.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mounts: Vec<Mount>,
-    /// Declared Files: content declared inline and mounted read-only into the
-    /// Instance (PRD 0006). Unlike a Volume, it does not pin the Service.
+    /// Declared Files: content declared inline or from a Secret, mounted
+    /// read-only into the Instance (PRD 0006). Unlike a Volume, it does not pin
+    /// the Service.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<DeclaredFile>,
     /// Host device nodes under `/dev` exposed at the same path in the Instance.
@@ -564,6 +576,22 @@ mod tests {
     }
 
     #[test]
+    fn a_declared_file_can_reference_a_secret_and_unknown_fields_are_named() {
+        let file = b"kind: service\nname: hysteria\nimage: tobyxdd/hysteria\nfiles:\n  - path: /certs/hy.pem\n    secret: hy-cert\n";
+        let declarations = parse_declarations(file).unwrap();
+        let Declaration::Service(spec) = &declarations[0] else {
+            panic!("expected a Service");
+        };
+        assert_eq!(spec.files[0].path, "/certs/hy.pem");
+        assert_eq!(spec.files[0].content, None);
+        assert_eq!(spec.files[0].secret.as_deref(), Some("hy-cert"));
+
+        let misspelt = b"kind: service\nname: hysteria\nimage: tobyxdd/hysteria\nfiles:\n  - path: /certs/hy.pem\n    scret: hy-cert\n";
+        let err = parse_declarations(misspelt).unwrap_err();
+        assert!(err.contains("files.0.scret"), "{err}");
+    }
+
+    #[test]
     fn every_field_a_service_can_have_is_a_known_one() {
         let file = b"kind: service
 name: db
@@ -575,7 +603,7 @@ on: m1
 constraints: [{key: disk, value: ssd}]
 ports: [{port: 5432, protocol: tcp, bind: loopback}]
 mounts: [{volume: data, path: /data}]
-files: [{path: /etc/db.conf, content: x}]
+files: [{path: /etc/db.conf, content: x}, {path: /etc/db.pem, secret: db-cert}]
 devices: [/dev/video0, /dev/snd/controlC0]
 cap_add: [SYS_NICE]
 shm_size: 2g

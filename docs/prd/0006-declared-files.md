@@ -12,11 +12,11 @@ Today the only way to get a file into an **Instance** is a **Volume**. That work
 
 ## Solution
 
-A **Service** or **Task** may declare a **Declared File** in its own declaration: a path inside its **Instance** and the content of the file. The cluster writes the content and mounts it read-only at that path.
+A **Service** or **Task** may declare a **Declared File** in its own declaration: a path inside its **Instance** and either the content of the file inline or a **Secret** whose value is the content. The cluster writes the content and mounts it read-only at that path.
 
-A **Declared File** is part of the **Desired state**: it is written inline in the **Stack** file, submitted with its **Stack**, exported with it, and changing its content restarts the **Instance** like any other change. It does not bind the **Service** to a **Machine**, so a **Service** with **Declared Files** stays movable and fails over.
+A **Declared File** is part of the **Desired state**: it is written inline in the declaration file (or as a **Secret** reference), submitted with it, exported with it, and changing its content or the referenced **Secret** restarts the **Instance** like any other change. It does not bind the **Service** to a **Machine**, so a **Service** with **Declared Files** stays movable and fails over.
 
-**Secrets** stay the way to hold sensitive values: a **Declared File**'s content is visible in the exported **Desired state**.
+**Secrets** stay the way to hold sensitive values: a **Declared File** from a **Secret** is exported and shown only as the reference, never its value, and is readable only by the user its **Instance** runs as. A **Secret** referenced by a **Declared File** that does not exist yet leaves the **Service** waiting until it is created; replacing its value restarts the **Service** unless the value is unchanged. The 64 KiB limit applies to content from a **Secret** too, checked both when declaring the **Service** and when creating or replacing the **Secret**.
 
 ## User Stories
 
@@ -64,9 +64,9 @@ A **Declared File** is part of the **Desired state**: it is written inline in th
 - **Export round trip**: exported **Desired state** carries the content inline; resubmitting it to an empty cluster reproduces the file.
 - **Clashes**: a path shared with a **Volume**, shared with another **Declared File**, nested under another **Declared File**, or relative is rejected with a reason and leaves the previous state serving.
 - **Native Service**: the same content appears at the same path, read-only.
-- **Size**: a **Declared File** beyond the size limit is rejected with a reason.
+- **Size**: a **Declared File** beyond the size limit is rejected with a reason, whether its content is inline or comes from a **Secret**.
+- **Secret content**: a **Declared File** from a **Secret** is readable by the **Instance**'s user and no other user of the **Machine**, shows only the reference in `service show`, the API and export, waits for a missing **Secret**, and restarts with the new content when the **Secret** is replaced.
 - **Movability**: a **Service** with **Declared Files** and no **Volume** is not pinned and fails over to another **Machine** with its files.
-- **Not for secrets**: the content appears in the exported **Desired state**, as documented.
 
 ## Out of Scope
 
@@ -75,7 +75,6 @@ A **Declared File** is part of the **Desired state**: it is written inline in th
 - Binary content.
 - Template substitution, variable expansion or merging of several declarations into one file.
 - Hot reload without a restart: a change restarts the **Instance**.
-- **Secrets** stored in a **Declared File**.
 - A file shared by several **Services**: each declares its own.
 
 ## Further Notes
@@ -83,5 +82,5 @@ A **Declared File** is part of the **Desired state**: it is written inline in th
 - The gateway's `config.yaml` in a **Volume** (ADR 0009) and the continuous deployment **Service**'s `config.yaml` (PRD 0005) are the cases that motivated this.
 - **Volumes** keep their current behaviour: data that outlives the **Service** stays a **Volume**; a **Declared File** is part of the declaration, not data.
 - Because the content is part of the **Desired state** and is sent to every **Keeper** on every heartbeat, its size is limited; the exact limit is a design choice, and going over it is rejected with a reason.
-- The content is visible in the exported **Desired state** and to anyone holding an **Access key**, which is why **Secrets** remain the way to hold passwords.
+- Inline content is visible in the exported **Desired state** and to anyone holding an **Access key**; a file whose content comes from a **Secret** shows only the reference, which is how sensitive files are kept out of exports.
 - This is the prerequisite that PRD 0005 names; PRD 0001 story 63 requires **Tasks** to get the same **Secrets**, **Volumes** and **Stack** membership as **Services**, and **Declared Files** follow that rule.

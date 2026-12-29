@@ -1239,7 +1239,8 @@ fn coordinator_is_a_reserved_service_name() {
 fn with_file(mut spec: ServiceSpec, path: &str, content: &str) -> ServiceSpec {
     spec.files.push(crate::domain::DeclaredFile {
         path: path.into(),
-        content: content.into(),
+        content: Some(content.into()),
+        secret: None,
     });
     spec
 }
@@ -1253,7 +1254,10 @@ fn a_declared_file_needs_an_absolute_path_and_travels_with_the_service() {
             &elsewhere(),
         )
         .unwrap();
-    assert_eq!(state.services["web"].spec().files[0].content, "a: 1\n");
+    assert_eq!(
+        state.services["web"].spec().files[0].content.as_deref(),
+        Some("a: 1\n")
+    );
 
     for bad in ["etc/app.yaml", "/", "/etc/app/", "/etc/../x", "/etc/./x"] {
         let err = state
@@ -1362,6 +1366,175 @@ fn a_declared_file_beyond_the_size_limit_is_rejected() {
             )
             .is_ok()
     );
+}
+
+fn with_file_secret(mut spec: ServiceSpec, path: &str, secret: &str) -> ServiceSpec {
+    spec.files.push(crate::domain::DeclaredFile {
+        path: path.into(),
+        content: None,
+        secret: Some(secret.into()),
+    });
+    spec
+}
+
+#[test]
+fn a_declared_file_must_have_exactly_one_content_or_secret() {
+    let mut state = state_with_machines(&["m1"]);
+    for (file, reason) in [
+        (
+            crate::domain::DeclaredFile {
+                path: "/etc/app/a".into(),
+                content: None,
+                secret: None,
+            },
+            "either content or secret",
+        ),
+        (
+            crate::domain::DeclaredFile {
+                path: "/etc/app/a".into(),
+                content: Some("x".into()),
+                secret: Some("key".into()),
+            },
+            "not both",
+        ),
+    ] {
+        let mut s = spec("web");
+        s.files.push(file);
+        let err = state
+            .create_service(s, &elsewhere())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(reason), "{err}");
+    }
+    let invalid = with_file_secret(spec("web"), "/etc/app/a", "bad name");
+    let err = state
+        .create_service(invalid, &elsewhere())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("invalid secret name"), "{err}");
+}
+
+#[test]
+fn a_declared_file_from_a_secret_resolves_only_for_keepers() {
+    let mut state = state_with_machines(&["m1"]);
+    state
+        .create_secret("hy-cert".into(), "cert-one".into())
+        .unwrap();
+    state
+        .create_service(
+            with_file_secret(spec("hysteria"), "/certs/hy.pem", "hy-cert"),
+            &elsewhere(),
+        )
+        .unwrap();
+    place(&mut state);
+
+    // Desired state keeps the reference, never the value.
+    let file = &state.services["hysteria"].spec().files[0];
+    assert_eq!(file.content, None);
+    assert_eq!(file.secret.as_deref(), Some("hy-cert"));
+    assert_eq!(state.secret_users("hy-cert"), vec!["hysteria"]);
+
+    let assigned = &state.services_assigned_to("m1")[0];
+    assert_eq!(assigned.files[0].content.as_deref(), Some("cert-one"));
+    assert_eq!(assigned.files[0].secret.as_deref(), Some("hy-cert"));
+    let before = assigned.spec_json();
+
+    // Writing the same value leaves the resolved spec unchanged.
+    state.update_secret("hy-cert", "cert-one".into()).unwrap();
+    assert_eq!(state.services_assigned_to("m1")[0].spec_json(), before);
+
+    // Replacing the value changes the resolved spec, restarting the Instance.
+    state.update_secret("hy-cert", "cert-two".into()).unwrap();
+    let after = &state.services_assigned_to("m1")[0];
+    assert_ne!(after.spec_json(), before);
+    assert_eq!(after.files[0].content.as_deref(), Some("cert-two"));
+
+    // The API view and export show the reference, never the value.
+    let view = serde_json::to_string(&state.services["hysteria"].spec()).unwrap();
+    assert!(view.contains("\"secret\":\"hy-cert\""), "{view}");
+    assert!(!view.contains("cert-two"), "{view}");
+    let exported = roddare_sdk::render_declarations(&state.export_declarations()).unwrap();
+    assert!(exported.contains("secret: hy-cert"), "{exported}");
+    assert!(!exported.contains("cert-two"), "{exported}");
+}
+
+#[test]
+fn a_service_waiting_for_a_file_secret_starts_when_it_exists() {
+    let mut state = state_with_machines(&["m1"]);
+    state
+        .create_service(
+            with_file_secret(spec("hysteria"), "/certs/hy.pem", "hy-cert"),
+            &elsewhere(),
+        )
+        .unwrap();
+    place(&mut state);
+    assert_eq!(state.services["hysteria"].machine(), None);
+    assert_eq!(
+        reason(state.services["hysteria"].spec(), &state),
+        "no Secret named 'hy-cert'"
+    );
+
+    state
+        .create_secret("hy-cert".into(), "cert".into())
+        .unwrap();
+    place(&mut state);
+    assert_eq!(state.services["hysteria"].machine(), Some("m1"));
+
+    state.delete_secret("hy-cert").unwrap();
+    assert_eq!(state.services["hysteria"].machine(), None);
+    assert_eq!(
+        reason(state.services["hysteria"].spec(), &state),
+        "no Secret named 'hy-cert'"
+    );
+}
+
+#[test]
+fn a_file_secret_beyond_the_size_limit_is_rejected_at_both_entry_points() {
+    let limit = super::validation::MAX_DECLARED_FILE_BYTES;
+    let big = "x".repeat(limit + 1);
+
+    // The Secret is written after the Service declaration.
+    let mut state = state_with_machines(&["m1"]);
+    state
+        .create_service(
+            with_file_secret(spec("hysteria"), "/certs/hy.pem", "hy-cert"),
+            &elsewhere(),
+        )
+        .unwrap();
+    let err = state
+        .create_secret("hy-cert".into(), big.clone())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("too large"), "{err}");
+    state
+        .create_secret("hy-cert".into(), "x".repeat(limit))
+        .unwrap();
+    assert!(
+        state
+            .update_secret("hy-cert", big.clone())
+            .unwrap_err()
+            .to_string()
+            .contains("too large")
+    );
+
+    // A Secret already too large (for example from an older state) is refused
+    // when the Service is declared.
+    let mut state = state_with_machines(&["m1"]);
+    state.secrets.insert(
+        "hy-cert".into(),
+        crate::domain::coordinator::Secret {
+            name: "hy-cert".into(),
+            value: big,
+        },
+    );
+    let err = state
+        .create_service(
+            with_file_secret(spec("hysteria"), "/certs/hy.pem", "hy-cert"),
+            &elsewhere(),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("too large"), "{err}");
 }
 
 #[test]

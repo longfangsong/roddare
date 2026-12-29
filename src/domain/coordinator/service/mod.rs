@@ -70,6 +70,11 @@ impl Service {
             .env
             .values()
             .any(|value| matches!(value, EnvValue::Secret(reference) if reference.secret == name))
+            || self
+                .spec
+                .files
+                .iter()
+                .any(|file| file.secret.as_deref() == Some(name))
     }
 
     pub fn mounts(&self, volume: &str) -> bool {
