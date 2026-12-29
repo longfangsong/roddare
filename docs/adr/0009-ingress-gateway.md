@@ -1,6 +1,6 @@
 # ADR 0009: The ingress gateway is an ordinary, pinned Service with DNS-based forwarding
 
-Status: Accepted, 2026-12-17
+Status: Accepted, 2026-12-17. Decisions 2, 4, 5 and 6 are amended by ADR 0015: certificates come from a separate Service.
 
 Terms in **bold** are defined in `CONTEXT.md`.
 
