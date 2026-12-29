@@ -28,13 +28,6 @@ pub struct Http01Challenges {
     tokens: Arc<RwLock<HashMap<String, String>>>,
 }
 
-/// What the HTTP listener should answer for a request path.
-pub enum ChallengeLookup {
-    NotAChallenge,
-    UnknownToken,
-    KeyAuthorization(String),
-}
-
 impl Http01Challenges {
     pub fn new() -> Self {
         Self::default()
@@ -51,17 +44,12 @@ impl Http01Challenges {
         self.tokens.write().unwrap().remove(token);
     }
 
-    /// Whether `path` is an ACME HTTP-01 challenge and, if so, the
-    /// key authorization to serve.
-    pub fn lookup(&self, path: &str) -> ChallengeLookup {
-        let Some(rest) = path.strip_prefix("/.well-known/acme-challenge/") else {
-            return ChallengeLookup::NotAChallenge;
-        };
-        let token = rest.split('?').next().unwrap_or(rest);
-        match self.tokens.read().unwrap().get(token) {
-            Some(value) => ChallengeLookup::KeyAuthorization(value.clone()),
-            None => ChallengeLookup::UnknownToken,
-        }
+    /// The key authorization to serve for `path`, when it is a challenge this
+    /// gateway is answering. A token it does not know is no answer at all: the
+    /// request is left to the routes.
+    pub fn lookup(&self, path: &str) -> Option<String> {
+        let token = path.strip_prefix("/.well-known/acme-challenge/")?;
+        self.tokens.read().unwrap().get(token).cloned()
     }
 }
 
@@ -288,23 +276,14 @@ mod tests {
     #[test]
     fn challenge_lookup_owns_the_http01_path_convention() {
         let challenges = Http01Challenges::new();
-        assert!(matches!(
-            challenges.lookup("/other/path"),
-            ChallengeLookup::NotAChallenge
-        ));
-        assert!(matches!(
-            challenges.lookup("/.well-known/acme-challenge/abc"),
-            ChallengeLookup::UnknownToken
-        ));
+        assert_eq!(challenges.lookup("/other/path"), None);
+        assert_eq!(challenges.lookup("/.well-known/acme-challenge/abc"), None);
         challenges.set("abc".to_string(), "abc.thumbprint".to_string());
-        match challenges.lookup("/.well-known/acme-challenge/abc?x=1") {
-            ChallengeLookup::KeyAuthorization(value) => assert_eq!(value, "abc.thumbprint"),
-            _ => panic!("expected key authorization"),
-        }
-        challenges.clear("abc");
-        assert!(matches!(
+        assert_eq!(
             challenges.lookup("/.well-known/acme-challenge/abc"),
-            ChallengeLookup::UnknownToken
-        ));
+            Some("abc.thumbprint".to_string())
+        );
+        challenges.clear("abc");
+        assert_eq!(challenges.lookup("/.well-known/acme-challenge/abc"), None);
     }
 }

@@ -58,6 +58,26 @@ http:
       port: 8080
       tls: off
 
+    # One domain, two Services, by path prefix: /api and /api/x go to api,
+    # the rest of the domain to the site above. The path is forwarded unchanged.
+    - host: example.com
+      path: /api
+      service: api
+      port: 8000
+      tls:
+        mode: manual
+        cert: /etc/roddare-gateway/certs/example.com.crt
+        key: /etc/roddare-gateway/certs/example.com.key
+
+    # Any domain: the longest path wins, so this answers the verification path
+    # for every domain that has no longer path of its own. `host: "*"` needs
+    # `tls: off` and is never redirected to HTTPS.
+    - host: "*"
+      path: /.well-known/acme-challenge/
+      service: certs
+      port: 80
+      tls: off
+
 tcp:
   routes:
     # Raw TCP: forward by listening port without terminating TLS.

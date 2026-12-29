@@ -125,6 +125,8 @@ pub struct HttpRoute {
     pub host: Option<String>,
     #[serde(default)]
     pub subdomain: Option<bool>,
+    #[serde(default)]
+    pub path: Option<String>,
     pub service: String,
     pub port: u16,
     #[serde(default)]
@@ -227,10 +229,31 @@ pub enum ResolvedDnsProvider {
 #[derive(Debug, Clone)]
 pub struct ResolvedHttpRoute {
     pub host: String,
+    /// A path prefix without its trailing `/`; `None` matches every path.
+    pub path: Option<String>,
     pub service: String,
     pub port: u16,
     pub tls: ResolvedTls,
     pub redirect_https: bool,
+}
+
+impl ResolvedHttpRoute {
+    /// Whether this route serves a request to `host` and `path`, the query
+    /// string left out.
+    pub fn matches(&self, host: &str, path: &str) -> bool {
+        hostname::matches(&self.host, host)
+            && self
+                .path
+                .as_deref()
+                .is_none_or(|prefix| is_under(path, prefix))
+    }
+}
+
+/// Whether `path` is `prefix` itself or a path below it, on segment boundaries:
+/// `/api` covers `/api` and `/api/x`, not `/apix`.
+fn is_under(path: &str, prefix: &str) -> bool {
+    path.strip_prefix(prefix)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 #[derive(Debug, Clone)]
@@ -250,7 +273,7 @@ pub struct ResolvedUdpRoute {
     pub port: u16,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolvedTls {
     Auto,
     Off,
@@ -350,13 +373,19 @@ impl ResolvedConfig {
         }
     }
 
-    /// The route for a request to `host`. An exact name wins over a wildcard,
-    /// wherever the two are in the file.
-    pub fn http_route_for(&self, host: &str) -> Option<&ResolvedHttpRoute> {
-        let routes = || self.http_routes.iter();
-        routes()
-            .find(|route| route.host == host)
-            .or_else(|| routes().find(|route| hostname::matches(&route.host, host)))
+    /// The route for a request to `host` and `path`: the longest path prefix
+    /// wins, then the most specific host (exact name, then `*.suffix`, then
+    /// `*`), wherever they are in the file.
+    pub fn http_route_for(&self, host: &str, path: &str) -> Option<&ResolvedHttpRoute> {
+        self.http_routes
+            .iter()
+            .filter(|route| route.matches(host, path))
+            .max_by_key(|route| {
+                (
+                    route.path.as_deref().map_or(0, str::len),
+                    host_specificity(&route.host),
+                )
+            })
     }
 
     /// The route for a connection to `port`. An exact name wins over a wildcard,
@@ -428,19 +457,38 @@ fn resolve_http_routes(
 ) -> Result<Vec<ResolvedHttpRoute>> {
     let http_redirect = http.redirect_https.unwrap_or(true);
     let mut http_routes = Vec::new();
-    let mut hosts = BTreeSet::new();
+    let mut seen = BTreeSet::new();
+    // All routes of a host agree on TLS; a `tls: off` route may be mixed in.
+    let mut tls_per_host: BTreeMap<String, ResolvedTls> = BTreeMap::new();
     for route in http.routes {
         let subdomain = route.subdomain.unwrap_or(false);
         let host = resolve_host(route.host, subdomain, &route.service, base_domain)?;
-        if !hosts.insert(host.clone()) {
-            bail!("duplicate HTTP host '{host}'");
+        let path = resolve_path(route.path)?;
+        let name = route_name(&host, path.as_deref());
+        if !seen.insert((host.clone(), path.clone())) {
+            bail!("duplicate HTTP route for {name}");
         }
         if route.port == 0 {
-            bail!("HTTP route for '{host}' needs a port between 1 and 65535");
+            bail!("HTTP route for {name} needs a port between 1 and 65535");
         }
         let tls = resolve_tls(route.tls, base_dir)?;
+        if host == hostname::ANY_HOST && !tls.is_off() {
+            bail!("HTTP route for {name} matches any host, so it must set tls: off");
+        }
+        if !tls.is_off() {
+            match tls_per_host.get(&host) {
+                Some(previous) if *previous != tls => bail!(
+                    "HTTP routes for '{host}' disagree about tls; only tls: off can be mixed in"
+                ),
+                Some(_) => {}
+                None => {
+                    tls_per_host.insert(host.clone(), tls.clone());
+                }
+            }
+        }
         http_routes.push(ResolvedHttpRoute {
             host,
+            path,
             service: validate_service(&route.service)?,
             port: route.port,
             tls,
@@ -448,6 +496,45 @@ fn resolve_http_routes(
         });
     }
     Ok(http_routes)
+}
+
+/// An exact name beats a `*.suffix` wildcard, which beats `*`.
+fn host_specificity(host: &str) -> u8 {
+    if host == hostname::ANY_HOST {
+        0
+    } else if host.starts_with("*.") {
+        1
+    } else {
+        2
+    }
+}
+
+/// A route as it is named in errors and logs.
+fn route_name(host: &str, path: Option<&str>) -> String {
+    match path {
+        Some(path) => format!("{host}{path}"),
+        None => host.to_string(),
+    }
+}
+
+/// Normalise a route path: it must start with `/`, and a trailing `/` is
+/// dropped. `/` alone, like no path at all, matches every path.
+fn resolve_path(path: Option<String>) -> Result<Option<String>> {
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    let path = path.trim();
+    if !path.starts_with('/') {
+        bail!("path {path:?} must start with '/'");
+    }
+    if path.contains(['?', '#']) {
+        bail!("path {path:?} must not have a query or fragment");
+    }
+    let path = path.trim_end_matches('/');
+    if path.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(path.to_string()))
 }
 
 fn resolve_tcp_routes(
@@ -640,6 +727,9 @@ fn resolve_host(
 ) -> Result<String> {
     match (host, subdomain) {
         (Some(_), true) => bail!("a route cannot set both 'host' and 'subdomain: true'"),
+        (Some(host), false) if host.trim() == hostname::ANY_HOST => {
+            Ok(hostname::ANY_HOST.to_string())
+        }
         (Some(host), false) => hostname::normalize_domain(&host),
         (None, true) => subdomain_host(service, base_domain),
         (None, false) => bail!("a route needs 'host' or 'subdomain: true'"),
@@ -777,8 +867,8 @@ udp:
         assert_eq!(resolved.tcp_role(5432), Some(TcpRole::Raw));
         assert_eq!(resolved.tcp_role(9443), Some(TcpRole::HostSni));
         assert_eq!(resolved.tcp_role(9999), None);
-        assert!(resolved.http_route_for("a.example.com").is_some());
-        assert!(resolved.http_route_for("b.example.com").is_none());
+        assert!(resolved.http_route_for("a.example.com", "/").is_some());
+        assert!(resolved.http_route_for("b.example.com", "/").is_none());
         assert_eq!(
             resolved
                 .tcp_route_for(9443, Some("admin.example.com"))
@@ -804,12 +894,183 @@ http:
         let resolved = parse(yaml).unwrap();
         let service = |host| {
             resolved
-                .http_route_for(host)
+                .http_route_for(host, "/")
                 .map(|route| route.service.as_str())
         };
         assert_eq!(service("www.example.com"), Some("web"));
         assert_eq!(service("other.example.com"), Some("any"));
         assert_eq!(service("example.com"), None);
+    }
+
+    #[test]
+    fn the_longest_path_wins_over_any_host() {
+        let yaml = "\
+http:
+  routes:
+    - host: web.example.com
+      service: web
+      port: 1
+      tls: off
+    - host: web.example.com
+      path: /api
+      service: api
+      port: 1
+      tls: off
+    - host: '*'
+      path: /api/v2
+      service: v2
+      port: 1
+      tls: off
+    - host: web.example.com
+      path: /api/v2/
+      service: exact
+      port: 1
+      tls: off
+";
+        let resolved = parse(yaml).unwrap();
+        let service = |host, path| {
+            resolved
+                .http_route_for(host, path)
+                .map(|route| route.service.as_str())
+        };
+        assert_eq!(service("web.example.com", "/"), Some("web"));
+        assert_eq!(service("web.example.com", "/api"), Some("api"));
+        assert_eq!(service("web.example.com", "/api/x"), Some("api"));
+        assert_eq!(service("web.example.com", "/apix"), Some("web"));
+        assert_eq!(service("web.example.com", "/api/v2"), Some("exact"));
+        assert_eq!(service("other.example.com", "/api/v2/x"), Some("v2"));
+        assert_eq!(service("other.example.com", "/api"), None);
+    }
+
+    #[test]
+    fn a_route_path_matches_on_segment_boundaries() {
+        let yaml = "\
+http:
+  routes:
+    - host: a.example.com
+      path: /.well-known/acme-challenge/
+      service: certs
+      port: 1
+      tls: off
+";
+        let resolved = parse(yaml).unwrap();
+        assert!(
+            resolved
+                .http_route_for("a.example.com", "/.well-known/acme-challenge/t")
+                .is_some()
+        );
+        assert!(
+            resolved
+                .http_route_for("a.example.com", "/.well-known/acme-challenge")
+                .is_some()
+        );
+        assert!(
+            resolved
+                .http_route_for("a.example.com", "/.well-known/acme-challenges")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_route_path_must_be_a_path() {
+        let route = |path: &str| {
+            parse(&format!(
+                "http:\n  routes:\n    - host: a.example.com\n      path: {path:?}\n      service: web\n      port: 1\n"
+            ))
+        };
+        assert!(route("/api").is_ok());
+        assert!(route("api").is_err());
+        assert!(route("/api?x=1").is_err());
+        assert!(route("#frag").is_err());
+        // `/` matches every path, so it is the same route as one without a path.
+        assert!(route("/").is_ok());
+    }
+
+    #[test]
+    fn only_tls_off_can_share_a_host_with_other_tls() {
+        let yaml = "\
+http:
+  routes:
+    - host: a.example.com
+      path: /x
+      service: web
+      port: 1
+      tls: off
+    - host: a.example.com
+      path: /y
+      service: web
+      port: 1
+      tls: auto
+";
+        let resolved = parse(yaml).unwrap();
+        assert_eq!(resolved.auto_hosts().len(), 1);
+        assert_eq!(resolved.http_routes.len(), 2);
+
+        let manual = |host: &str, path: &str, cert: &str| {
+            format!(
+                "\n    - host: {host}\n      path: {path}\n      service: web\n      port: 1\n      tls: {{mode: manual, cert: {cert}.crt, key: {cert}.key}}"
+            )
+        };
+        let base = "http:\n  routes:".to_string();
+        // Two different certificates for one host disagree.
+        let disagree = format!(
+            "{base}{}{}",
+            manual("a.example.com", "/x", "one"),
+            manual("a.example.com", "/y", "two")
+        );
+        assert!(parse(&disagree).is_err());
+        // The same certificate twice is one TLS choice.
+        let agree = format!(
+            "{base}{}{}",
+            manual("a.example.com", "/x", "one"),
+            manual("a.example.com", "/y", "one")
+        );
+        assert!(parse(&agree).is_ok());
+    }
+
+    #[test]
+    fn a_route_may_match_any_host_but_only_without_tls() {
+        let route = |tls: &str| {
+            parse(&format!(
+                "http:\n  routes:\n    - host: '*'\n      path: /x\n      service: certs\n      port: 1\n      tls: {tls}\n"
+            ))
+        };
+        assert!(route("off").is_ok());
+        assert!(route("auto").is_err());
+        assert!(route("{mode: manual, cert: c.crt, key: c.key}").is_err());
+    }
+
+    #[test]
+    fn a_route_is_unique_by_host_and_path() {
+        let yaml = "\
+http:
+  routes:
+    - host: a.example.com
+      path: /x
+      service: web
+      port: 1
+      tls: off
+    - host: a.example.com
+      path: /x/
+      service: web
+      port: 1
+      tls: off
+";
+        assert!(parse(yaml).is_err());
+        let yaml = "\
+http:
+  routes:
+    - host: a.example.com
+      service: web
+      port: 1
+      tls: off
+    - host: a.example.com
+      path: /
+      service: web
+      port: 1
+      tls: off
+";
+        assert!(parse(yaml).is_err());
     }
 
     #[test]
