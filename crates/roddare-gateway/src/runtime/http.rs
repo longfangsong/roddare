@@ -1,6 +1,5 @@
 //! HTTP reverse proxying, routing and ACME HTTP-01 challenge responses.
 
-use crate::acme::ChallengeLookup;
 use crate::address::ServiceAddr;
 use crate::config::ResolvedHttpRoute;
 use crate::runtime::{GatewayBody, GatewayState};
@@ -90,21 +89,16 @@ async fn handle_request(
     state: Arc<GatewayState>,
     origin: Origin,
 ) -> Response<GatewayBody> {
-    let path = req
+    let path = req.uri().path().to_string();
+    let path_and_query = req
         .uri()
         .path_and_query()
         .map(|p| p.as_str().to_string())
         .unwrap_or_else(|| "/".to_string());
 
-    // ACME HTTP-01 challenges take precedence over all routes.
-    match state.challenges().lookup(&path) {
-        ChallengeLookup::NotAChallenge => {}
-        ChallengeLookup::UnknownToken => {
-            return text_response(StatusCode::NOT_FOUND, "unknown ACME challenge".to_string());
-        }
-        ChallengeLookup::KeyAuthorization(value) => {
-            return text_response(StatusCode::OK, value);
-        }
+    // A challenge this gateway is answering takes precedence over all routes.
+    if let Some(value) = state.challenges().lookup(&path) {
+        return text_response(StatusCode::OK, value);
     }
 
     let host = match request_host(&req) {
@@ -113,8 +107,8 @@ async fn handle_request(
     };
 
     let config = state.config();
-    let Some(route) = config.http_route_for(&host) else {
-        return text_response(StatusCode::NOT_FOUND, format!("no route for {host}"));
+    let Some(route) = config.http_route_for(&host, &path) else {
+        return text_response(StatusCode::NOT_FOUND, format!("no route for {host}{path}"));
     };
 
     if !origin.is_https
@@ -122,7 +116,7 @@ async fn handle_request(
         && route.redirect_https
         && state.cert_for(&host).is_some()
     {
-        let location = https_redirect_location(&host, &path, config.ports.https);
+        let location = https_redirect_location(&host, &path_and_query, config.ports.https);
         return Response::builder()
             .status(StatusCode::MOVED_PERMANENTLY)
             .header(header::LOCATION, location)
@@ -132,13 +126,13 @@ async fn handle_request(
             });
     }
 
-    proxy_http(req, route, &path, origin, &state).await
+    proxy_http(req, route, &path_and_query, origin, &state).await
 }
 
 async fn proxy_http(
     mut req: Request<Incoming>,
     route: &ResolvedHttpRoute,
-    path: &str,
+    path_and_query: &str,
     origin: Origin,
     state: &GatewayState,
 ) -> Response<GatewayBody> {
@@ -146,7 +140,7 @@ async fn proxy_http(
     let client_upgrade = wants_upgrade.then(|| hyper::upgrade::on(&mut req));
     let (parts, body) = req.into_parts();
     let target = ServiceAddr::new(&route.service, route.port);
-    let upstream_uri = match target.http_url(path).parse::<Uri>() {
+    let upstream_uri = match target.http_url(path_and_query).parse::<Uri>() {
         Ok(uri) => uri,
         Err(e) => {
             return text_response(

@@ -60,6 +60,9 @@ roddare service run gateway \
 - `http.routes`: 每条路由写 `host` 或 `subdomain: true`，以及 `service`、`port`、`tls`。
   - `tls` 默认 `auto`（ACME 自动签发/续期），`off` 关闭，或 `{ mode: manual, cert, key }` 使用手动证书。
   - 有证书的域名默认 HTTP 301 到 HTTPS；可用 `http.redirect_https: false` 或单条路由的 `redirect_https: false` 关闭。
+  - `path` 是可选的路径前缀，必须以 `/` 开头；省略或写 `/` 时匹配所有路径。按路径段匹配：`/api` 匹配 `/api` 和 `/api/x`，不匹配 `/apix`；只比较路径，不含查询字符串。转发时保留原路径，不去掉前缀。
+  - `host: "*"` 匹配任意域名，只能配 `tls: off`。和 `path` 一起用，就能让一个路径（例如 `/.well-known/acme-challenge/`）对所有域名都由同一个 Service 应答，而各域名自己的路由照常处理其余路径。
+  - 重复的路由按 `host` + `path` 判断。同一域名的多条路由 `tls` 必须一致，唯一的例外是可以混入 `tls: off` 的路由，它们在 HTTP 端口上不跳转 HTTPS。
 - `tcp.routes`: 没有 `sni` 是裸 TCP（按 `listen` 端口转发）；有 `sni`（或 `subdomain: true`）是 HostSNI 路由，TLS 在网关终止后把明文 TCP 转发给后端。
 - `udp.routes`: 按 `listen` 端口转发 UDP。
 - `acme`:
@@ -88,6 +91,8 @@ HTTP 路由流式转发请求和响应体（SSE 等不会被缓冲），并支�
 客户端自己带来的 `X-Forwarded-*`、`X-Real-IP` 和 `Forwarded` 都会被丢弃，因此后端可以信任上表的值。网关前面还有 CDN 或其他代理时，`X-Forwarded-For` 是那个代理的地址。
 
 精确的 `host` 总是优先于通配符，与它们在文件里的先后无关。
+
+路由的选择先看 `path`，再看 `host`：最长的 `path` 胜出；`path` 一样长时，精确域名 > `*.example.com` > `*`，同样与文件里的先后无关。网关自己签发的 ACME HTTP-01 token 仍然优先于所有路由；不认识的 token 按普通路由处理。
 
 ## 裸 TCP / UDP 的内核转发
 

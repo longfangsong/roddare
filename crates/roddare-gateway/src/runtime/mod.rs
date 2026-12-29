@@ -223,9 +223,10 @@ async fn apply_config(
 fn log_routes(config: &ResolvedConfig) {
     for route in &config.http_routes {
         log!(
-            "  http {}://{} -> {}",
+            "  http {}://{}{} -> {}",
             route.tls.scheme(),
             route.host,
+            route.path.as_deref().unwrap_or_default(),
             ServiceAddr::new(&route.service, route.port)
         );
     }

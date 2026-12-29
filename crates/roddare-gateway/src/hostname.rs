@@ -5,6 +5,9 @@
 
 use anyhow::{Result, bail};
 
+/// A route host that covers every name.
+pub const ANY_HOST: &str = "*";
+
 /// Normalise a route host or base domain: trim, drop a trailing dot, lower-case
 /// and validate labels. A leading `*.` is allowed for route hosts.
 pub fn normalize_domain(domain: &str) -> Result<String> {
@@ -45,10 +48,10 @@ pub fn service_label(service: &str) -> Result<String> {
     Ok(label)
 }
 
-/// Whether a route pattern (exact host or `*.suffix`) covers `host`. A
-/// wildcard covers exactly one label.
+/// Whether a route pattern (an exact host, `*.suffix`, or `*` for any name)
+/// covers `host`. A `*.suffix` wildcard covers exactly one label.
 pub fn matches(pattern: &str, host: &str) -> bool {
-    if pattern == host {
+    if pattern == host || pattern == ANY_HOST {
         return true;
     }
     let Some(rest) = pattern.strip_prefix("*.") else {
@@ -92,6 +95,8 @@ mod tests {
         assert!(!matches("*.example.com", "a.b.example.com"));
         assert!(!matches("*.example.com", "example.com"));
         assert!(!matches("example.com", "www.example.com"));
+        assert!(matches(ANY_HOST, "www.example.com"));
+        assert!(matches(ANY_HOST, "example.com"));
     }
 
     #[test]

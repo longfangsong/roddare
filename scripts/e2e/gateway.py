@@ -31,11 +31,14 @@ LOG = harness.WORK / "gateway.log"
 
 
 class Echo(http.server.BaseHTTPRequestHandler):
-    """A backend that returns the headers it was sent."""
+    """A backend that returns the path and headers it was sent, and says which backend it is."""
+
+    name = "echo"
 
     def do_GET(self) -> None:
-        body = str(self.headers).encode()
+        body = f"X-Request-Path: {self.path}\n{self.headers}".encode()
         self.send_response(200)
+        self.send_header("X-Backend", self.name)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -44,11 +47,12 @@ class Echo(http.server.BaseHTTPRequestHandler):
         pass
 
 
-def start_echo() -> None:
-    """Start Echo as the backend `echo`."""
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", ECHO_PORT), Echo)
+def start_echo(name: str = "echo", port: int = ECHO_PORT) -> None:
+    """Start an Echo backend, reachable in the cluster as `name`."""
+    handler = type(f"Echo_{name}", (Echo,), {"name": name})
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", port), handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    localhost.add_hosts({"echo.roddare": "127.0.0.1"})
+    localhost.add_hosts({f"{name}.roddare": "127.0.0.1"})
 
 
 def boot_with_backends() -> None:
@@ -67,8 +71,13 @@ def manual_tls(cert: Path = CERT, key: Path = KEY) -> dict:
     return {"mode": "manual", "cert": str(cert), "key": str(key)}
 
 
-def http_route(host: str, service: str, port: int = 80, tls="off") -> dict:
-    return {"host": host, "service": service, "port": port, "tls": tls}
+def http_route(
+    host: str, service: str, port: int = 80, tls="off", path: Optional[str] = None
+) -> dict:
+    route = {"host": host, "service": service, "port": port, "tls": tls}
+    if path is not None:
+        route["path"] = path
+    return route
 
 
 def write_config(**routes: List[dict]) -> None:
@@ -100,13 +109,14 @@ def request(
     method: str = "GET",
     headers: Optional[Dict[str, str]] = None,
     address: str = "127.0.0.1",
+    path: str = "/",
 ) -> Tuple[int, Dict[str, str], bytes]:
     """The status, headers (names in lower case) and body the gateway answers with."""
     connection = http.client.HTTPConnection(address, HTTP_PORT, timeout=10)
     if https:
         connection.sock = connect_tls(host, HTTPS_PORT)
     try:
-        connection.request(method, "/", headers={"Host": host, **(headers or {})})
+        connection.request(method, path, headers={"Host": host, **(headers or {})})
         response = connection.getresponse()
         body = response.read()
         return response.status, {k.lower(): v for k, v in response.getheaders()}, body
