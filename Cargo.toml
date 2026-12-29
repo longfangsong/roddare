@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/roddare-sdk", "crates/roddare-gateway"]
+members = ["crates/roddare-sdk", "crates/roddare-gateway", "crates/roddare-certs"]
 resolver = "3"
 
 [package]
