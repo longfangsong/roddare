@@ -20,9 +20,9 @@ pub use api::{
 };
 pub use client::{Client, Error};
 pub use declarations::{
-    Declaration, DeclarationDiff, DeclaredFile, EnvValue, LabelConstraint, MachinePort, Mount,
-    PortBind, PortProtocol, SecretRef, ServiceSpec, VolumeRequest, canonical_capability,
-    canonical_rlimit, parse_declarations, parse_size, render_declarations,
+    Declaration, DeclarationDiff, DeclaredFile, EnvValue, FileContent, LabelConstraint,
+    MachinePort, Mount, PortBind, PortProtocol, SecretRef, ServiceSpec, VolumeRequest,
+    canonical_capability, canonical_rlimit, parse_declarations, parse_size, render_declarations,
 };
 
 /// The reserved cluster-internal name of the Coordinator (PRD 0003).

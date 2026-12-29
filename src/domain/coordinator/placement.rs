@@ -2,7 +2,7 @@
 //! Machine can take is waiting.
 
 use super::{DesiredState, MachineRecord, ReservedPort, Secret, Service, Volume};
-use crate::domain::{EnvValue, LabelConstraint};
+use crate::domain::{EnvValue, FileContent, LabelConstraint};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The first Secret a Service references that does not exist yet, if any.
@@ -22,8 +22,12 @@ fn missing_secret<'a>(service: &'a Service, secrets: &BTreeMap<String, Secret>) 
                 .spec()
                 .files
                 .iter()
-                .filter_map(|file| file.secret.as_deref())
-                .find(|name| !secrets.contains_key(*name))
+                .find_map(|file| match &file.content {
+                    FileContent::Secret(reference) if !secrets.contains_key(&reference.secret) => {
+                        Some(reference.secret.as_str())
+                    }
+                    _ => None,
+                })
         })
 }
 

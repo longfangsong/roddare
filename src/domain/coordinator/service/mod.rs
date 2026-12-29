@@ -10,7 +10,7 @@ pub(super) use status::exit_reason;
 
 use super::Refusal;
 use super::validation::validate_spec;
-use crate::domain::{EnvValue, PortProtocol, ServiceSpec};
+use crate::domain::{EnvValue, FileContent, PortProtocol, ServiceSpec};
 use serde::{Deserialize, Serialize};
 
 /// A Service is waiting until a Machine is found for it, and is waiting again when
@@ -70,11 +70,9 @@ impl Service {
             .env
             .values()
             .any(|value| matches!(value, EnvValue::Secret(reference) if reference.secret == name))
-            || self
-                .spec
-                .files
-                .iter()
-                .any(|file| file.secret.as_deref() == Some(name))
+            || self.spec.files.iter().any(|file| {
+                matches!(&file.content, FileContent::Secret(reference) if reference.secret == name)
+            })
     }
 
     pub fn mounts(&self, volume: &str) -> bool {

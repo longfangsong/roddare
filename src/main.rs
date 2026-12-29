@@ -12,8 +12,8 @@ mod infra;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use domain::{
-    DeclaredFile, EnvValue, LabelConstraint, MachinePort, Mount, PortBind, PortProtocol, SecretRef,
-    ServiceSpec,
+    DeclaredFile, EnvValue, FileContent, LabelConstraint, MachinePort, Mount, PortBind,
+    PortProtocol, SecretRef, ServiceSpec,
 };
 use roddare_sdk::Client as ApiClient;
 use std::collections::BTreeMap;
@@ -870,8 +870,7 @@ fn parse_declared_files(items: &[String]) -> Result<Vec<DeclaredFile>> {
                 .with_context(|| format!("reading {local} for Declared File {path}"))?;
             Ok(DeclaredFile {
                 path: path.to_string(),
-                content: Some(content),
-                secret: None,
+                content: FileContent::Inline(content),
             })
         })
         .collect()
@@ -891,8 +890,9 @@ fn parse_file_secrets(items: &[String]) -> Result<Vec<DeclaredFile>> {
             }
             Ok(DeclaredFile {
                 path: path.to_string(),
-                content: None,
-                secret: Some(secret.to_string()),
+                content: FileContent::Secret(SecretRef {
+                    secret: secret.to_string(),
+                }),
             })
         })
         .collect()
@@ -1067,8 +1067,7 @@ mod tests {
             parsed,
             vec![DeclaredFile {
                 path: "/etc/app/config.yaml".into(),
-                content: Some("listen: 8080\n".into()),
-                secret: None,
+                content: FileContent::Inline("listen: 8080\n".into()),
             }]
         );
         assert_eq!(parsed[0].label(), "/etc/app/config.yaml");
@@ -1088,8 +1087,9 @@ mod tests {
             secrets,
             vec![DeclaredFile {
                 path: "/certs/hy.pem".into(),
-                content: None,
-                secret: Some("hy-cert".into()),
+                content: FileContent::Secret(SecretRef {
+                    secret: "hy-cert".into(),
+                }),
             }]
         );
         assert_eq!(secrets[0].label(), "/certs/hy.pem (secret:hy-cert)");

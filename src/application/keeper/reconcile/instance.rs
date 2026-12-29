@@ -3,7 +3,7 @@
 //! the Instances that outlived it (ADR 0003).
 
 use crate::application::keeper::Keeper;
-use crate::domain::{DeclaredFile, InstancePhase, ServiceSpec};
+use crate::domain::{DeclaredFile, FileContent, InstancePhase, ServiceSpec};
 use crate::infra::image::{self, Image};
 use crate::infra::{container, network};
 use anyhow::{Context, Result};
@@ -233,15 +233,16 @@ impl Keeper {
         std::fs::create_dir_all(&dir)
             .with_context(|| format!("creating Declared File directory {}", dir.display()))?;
         let source = dir.join(index.to_string());
-        let content = file
-            .content
-            .as_deref()
-            .with_context(|| format!("Declared File {} has no content", file.path))?;
+        let (content, private) = match &file.content {
+            FileContent::Inline(content) => (content.as_str(), false),
+            FileContent::Resolved { content, .. } => (content.as_str(), true),
+            FileContent::Secret(_) => anyhow::bail!("Declared File {} was not resolved", file.path),
+        };
         std::fs::write(&source, content)
             .with_context(|| format!("writing Declared File {}", source.display()))?;
         // A file whose content came from a Secret is readable only by the user
         // the Instance runs as, not by everyone who can see the usual mode.
-        if file.secret.is_some() {
+        if private {
             use std::os::unix::fs::{PermissionsExt as _, chown};
             chown(&source, Some(user.0), Some(user.1)).with_context(|| {
                 format!(

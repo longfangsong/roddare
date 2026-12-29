@@ -1239,8 +1239,7 @@ fn coordinator_is_a_reserved_service_name() {
 fn with_file(mut spec: ServiceSpec, path: &str, content: &str) -> ServiceSpec {
     spec.files.push(crate::domain::DeclaredFile {
         path: path.into(),
-        content: Some(content.into()),
-        secret: None,
+        content: crate::domain::FileContent::Inline(content.into()),
     });
     spec
 }
@@ -1255,8 +1254,8 @@ fn a_declared_file_needs_an_absolute_path_and_travels_with_the_service() {
         )
         .unwrap();
     assert_eq!(
-        state.services["web"].spec().files[0].content.as_deref(),
-        Some("a: 1\n")
+        state.services["web"].spec().files[0].content,
+        crate::domain::FileContent::Inline("a: 1\n".into())
     );
 
     for bad in ["etc/app.yaml", "/", "/etc/app/", "/etc/../x", "/etc/./x"] {
@@ -1371,41 +1370,28 @@ fn a_declared_file_beyond_the_size_limit_is_rejected() {
 fn with_file_secret(mut spec: ServiceSpec, path: &str, secret: &str) -> ServiceSpec {
     spec.files.push(crate::domain::DeclaredFile {
         path: path.into(),
-        content: None,
-        secret: Some(secret.into()),
+        content: crate::domain::FileContent::Secret(crate::domain::SecretRef {
+            secret: secret.into(),
+        }),
     });
     spec
 }
 
 #[test]
 fn a_declared_file_must_have_exactly_one_content_or_secret() {
+    let missing = b"kind: service\nname: web\nimage: alpine\nfiles:\n  - path: /etc/app/a\n";
+    let err = roddare_sdk::parse_declarations(missing)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("either content or secret"), "{err}");
+
+    let both = b"kind: service\nname: web\nimage: alpine\nfiles:\n  - path: /etc/app/a\n    content: x\n    secret: key\n";
+    let err = roddare_sdk::parse_declarations(both)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("not both"), "{err}");
+
     let mut state = state_with_machines(&["m1"]);
-    for (file, reason) in [
-        (
-            crate::domain::DeclaredFile {
-                path: "/etc/app/a".into(),
-                content: None,
-                secret: None,
-            },
-            "either content or secret",
-        ),
-        (
-            crate::domain::DeclaredFile {
-                path: "/etc/app/a".into(),
-                content: Some("x".into()),
-                secret: Some("key".into()),
-            },
-            "not both",
-        ),
-    ] {
-        let mut s = spec("web");
-        s.files.push(file);
-        let err = state
-            .create_service(s, &elsewhere())
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains(reason), "{err}");
-    }
     let invalid = with_file_secret(spec("web"), "/etc/app/a", "bad name");
     let err = state
         .create_service(invalid, &elsewhere())
@@ -1430,13 +1416,30 @@ fn a_declared_file_from_a_secret_resolves_only_for_keepers() {
 
     // Desired state keeps the reference, never the value.
     let file = &state.services["hysteria"].spec().files[0];
-    assert_eq!(file.content, None);
-    assert_eq!(file.secret.as_deref(), Some("hy-cert"));
+    assert_eq!(
+        file.content,
+        crate::domain::FileContent::Secret(crate::domain::SecretRef {
+            secret: "hy-cert".into(),
+        })
+    );
     assert_eq!(state.secret_users("hy-cert"), vec!["hysteria"]);
 
     let assigned = &state.services_assigned_to("m1")[0];
-    assert_eq!(assigned.files[0].content.as_deref(), Some("cert-one"));
-    assert_eq!(assigned.files[0].secret.as_deref(), Some("hy-cert"));
+    assert_eq!(
+        assigned.files[0].content,
+        crate::domain::FileContent::Resolved {
+            secret: crate::domain::SecretRef {
+                secret: "hy-cert".into(),
+            },
+            content: "cert-one".into(),
+        }
+    );
+    // The resolved spec crosses the wire to the Keeper and back.
+    let wire = serde_json::to_string(assigned).unwrap();
+    assert_eq!(
+        serde_json::from_str::<ServiceSpec>(&wire).unwrap(),
+        *assigned
+    );
     let before = assigned.spec_json();
 
     // Writing the same value leaves the resolved spec unchanged.
@@ -1447,7 +1450,15 @@ fn a_declared_file_from_a_secret_resolves_only_for_keepers() {
     state.update_secret("hy-cert", "cert-two".into()).unwrap();
     let after = &state.services_assigned_to("m1")[0];
     assert_ne!(after.spec_json(), before);
-    assert_eq!(after.files[0].content.as_deref(), Some("cert-two"));
+    assert_eq!(
+        after.files[0].content,
+        crate::domain::FileContent::Resolved {
+            secret: crate::domain::SecretRef {
+                secret: "hy-cert".into(),
+            },
+            content: "cert-two".into(),
+        }
+    );
 
     // The API view and export show the reference, never the value.
     let view = serde_json::to_string(&state.services["hysteria"].spec()).unwrap();

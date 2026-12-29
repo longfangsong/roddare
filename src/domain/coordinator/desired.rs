@@ -10,7 +10,7 @@ use super::validation::{
 use super::{
     AccessKeyHash, AccessKeyRecord, MachineRecord, Refusal, ReservedPort, Secret, Service, Volume,
 };
-use crate::domain::{EnvValue, ServiceSpec};
+use crate::domain::{EnvValue, FileContent, ServiceSpec};
 use roddare_sdk::{Declaration, DeclarationDiff, VolumeRequest, VolumeState};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -338,10 +338,10 @@ impl DesiredState {
     /// size limit too, including when the Secret already exists.
     fn check_file_secret_sizes(&self, service: &Service) -> Result<(), Refusal> {
         for file in &service.spec().files {
-            let Some(name) = &file.secret else {
+            let FileContent::Secret(reference) = &file.content else {
                 continue;
             };
-            if let Some(secret) = self.secrets.get(name) {
+            if let Some(secret) = self.secrets.get(&reference.secret) {
                 validate_declared_file_size(&file.path, secret.value.len())?;
             }
         }
@@ -354,7 +354,9 @@ impl DesiredState {
         let mut referenced = false;
         for service in self.services.values() {
             for file in &service.spec().files {
-                if file.secret.as_deref() == Some(name) {
+                if let FileContent::Secret(reference) = &file.content
+                    && reference.secret == name
+                {
                     referenced = true;
                     validate_declared_file_size(&file.path, value.len())?;
                 }
@@ -458,9 +460,14 @@ impl DesiredState {
             }
         }
         for file in &mut resolved.files {
-            if let Some(name) = &file.secret {
-                file.content = Some(self.secrets.get(name)?.value.clone());
-            }
+            let FileContent::Secret(reference) = &file.content else {
+                continue;
+            };
+            let content = self.secrets.get(&reference.secret)?.value.clone();
+            file.content = FileContent::Resolved {
+                secret: reference.clone(),
+                content,
+            };
         }
         Some(resolved)
     }
