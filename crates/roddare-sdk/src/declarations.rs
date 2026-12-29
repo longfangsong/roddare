@@ -108,7 +108,9 @@ pub enum FileContent {
 
 /// A body of content declared in a Service and mounted read-only at a path in
 /// its Instance (PRD 0006). Its content is either written inline or comes from a
-/// Secret; it travels with the Desired state.
+/// Secret; it travels with the Desired state. In declarations and exports the
+/// source is written flat (`content` or `secret`); the resolved copy sent to a
+/// Keeper carries `Resolved` under `content`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeclaredFile {
     /// Where it appears inside the Instance: an absolute path.
