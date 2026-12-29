@@ -768,6 +768,36 @@ mod tests {
     }
 
     #[test]
+    fn declared_file_content_serializes_flat_and_resolved_round_trips() {
+        let secret = DeclaredFile {
+            path: "/certs/hy.pem".into(),
+            content: FileContent::Secret(SecretRef {
+                secret: "hy-cert".into(),
+            }),
+        };
+        let json = serde_json::to_value(&secret).unwrap();
+        assert_eq!(json["secret"], "hy-cert", "{json}");
+        assert!(json.get("content").is_none(), "{json}");
+
+        let resolved = DeclaredFile {
+            path: "/certs/hy.pem".into(),
+            content: FileContent::Resolved {
+                secret: SecretRef {
+                    secret: "hy-cert".into(),
+                },
+                content: "pem".into(),
+            },
+        };
+        let json = serde_json::to_value(&resolved).unwrap();
+        assert_eq!(json["content"]["secret"]["secret"], "hy-cert", "{json}");
+        assert_eq!(json["content"]["content"], "pem", "{json}");
+        assert_eq!(
+            serde_json::from_value::<DeclaredFile>(json).unwrap(),
+            resolved
+        );
+    }
+
+    #[test]
     fn a_declared_file_can_reference_a_secret_and_unknown_fields_are_named() {
         let file = b"kind: service\nname: hysteria\nimage: tobyxdd/hysteria\nfiles:\n  - path: /certs/hy.pem\n    secret: hy-cert\n";
         let declarations = parse_declarations(file).unwrap();
