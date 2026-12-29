@@ -95,7 +95,7 @@ impl Mount {
 /// Where a Declared File's content comes from (PRD 0006): written inline, a
 /// reference to a Secret, or the same reference resolved to its value on the
 /// copy sent to the Keeper.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum FileContent {
     /// Written verbatim in the declaration.
@@ -794,6 +794,13 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<DeclaredFile>(json).unwrap(),
             resolved
+        );
+        assert_eq!(
+            serde_json::from_value::<FileContent>(serde_json::json!({"secret": "hy-cert"}))
+                .unwrap(),
+            FileContent::Secret(SecretRef {
+                secret: "hy-cert".into(),
+            })
         );
     }
 
