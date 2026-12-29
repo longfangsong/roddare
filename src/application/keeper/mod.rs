@@ -204,8 +204,8 @@ pub async fn run(cfg: Config) -> Result<()> {
     let (mut inbox, assignments) = Inbox::new(dns_entries.clone());
 
     // Holds each Instance's stamp, with the Secrets in its environment, and its
-    // Declared Files. Those keep the usual mode, because the user a container runs
-    // as must be able to read them.
+    // Declared Files. Inline files keep the usual mode so the user a container
+    // runs as can read them; files from a Secret are private to that user.
     create_private_dir(&cfg.state_dir.join("instances"))?;
 
     let last_assignment = load_assignment(&cfg.state_dir).unwrap_or_else(|e| {

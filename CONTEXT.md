@@ -53,7 +53,7 @@ A named body of data on one **Machine**'s local disk, existing independently of 
 _Avoid_: Disk, mount, storage
 
 **Declared File**:
-A body of content declared inline in a **Service** or **Task** and mounted read-only at a path in its **Instance**, travelling with the **Desired state**.
+A body of content declared in a **Service** or **Task**, either inline or from a **Secret**, and mounted read-only at a path in its **Instance**, travelling with the **Desired state**.
 _Avoid_: ConfigMap, config file, embedded file, inline file
 
 **Device**:
@@ -130,13 +130,14 @@ _Avoid_: Token, account, user, role
 - A **Volume** outlives the **Services** and **Tasks** that use it; removing it is a separate, explicit act, which takes its data with it and is refused while something outside the file still mounts it
 - A **Volume** being removed keeps its name, and nothing can mount it, until its **Machine** has deleted the data
 - Several **Services** and **Tasks** may use the same **Volume**; each is thereby bound to its **Machine**
-- A **Declared File** is exported inline with the **Service** that declares it, and changing it restarts the **Instance** that mounts it
+- A **Declared File** is exported inline with the **Service** that declares it, or as a **Secret** reference when its content comes from one; changing the file or the referenced **Secret** restarts the **Instance** that mounts it
+- A **Declared File** whose content comes from a **Secret** is readable only by the user its **Instance** runs as
 - A **Declared File** and a **Volume** never share a path inside an **Instance**
 - A **Machine** that still holds **Volumes** is not removed from the cluster unless the operator forces it
 - A **Task** follows the same rules as a **Service** (container or native, **Placement constraints**, **Secrets**) except that it is not kept alive
 - A **Task** produces one **Run** per start; a scheduled start is skipped while the previous **Run** is still going or the cluster cannot start it, and is never made up later
 - A failed **Run** is not retried unless the **Task** declares a retry count
-- Changing a **Secret** restarts the **Services** that reference it
+- Changing a **Secret** restarts the **Services** that reference it, through an environment variable or a **Declared File**
 - Automatic actions such as restarts and moves leave **Events**; nothing is pushed to the operator
 - Every **Access key** grants the same full power; an **Event** caused by an operator names the **Access key** used
 - A **Service** inside the cluster reaches the **Coordinator** by a reserved cluster-internal name, wherever the **Coordinator** runs, without an **Access key** and without a **Machine port**; an **Access key** is for operating the cluster from outside

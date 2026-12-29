@@ -25,8 +25,8 @@ pub struct ServiceView {
     /// that Volume's Machine.
     #[serde(default)]
     pub mounts: Vec<Mount>,
-    /// Declared Files: content declared inline and mounted read-only into the
-    /// Instance (PRD 0006).
+    /// Declared Files: content declared inline or from a Secret, mounted
+    /// read-only into the Instance (PRD 0006).
     #[serde(default)]
     pub files: Vec<DeclaredFile>,
     /// Host device nodes under `/dev` exposed at the same path in the Instance.

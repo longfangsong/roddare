@@ -4,11 +4,13 @@
 //! the observed state too live in [`super::service`] and
 //! [`super::addressing`].
 
-use super::validation::{validate_dotted_name, validate_env_value, validate_name};
+use super::validation::{
+    validate_declared_file_size, validate_dotted_name, validate_env_value, validate_name,
+};
 use super::{
     AccessKeyHash, AccessKeyRecord, MachineRecord, Refusal, ReservedPort, Secret, Service, Volume,
 };
-use crate::domain::{EnvValue, ServiceSpec};
+use crate::domain::{EnvValue, FileContent, ServiceSpec};
 use roddare_sdk::{Declaration, DeclarationDiff, VolumeRequest, VolumeState};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -140,6 +142,7 @@ impl DesiredState {
     ) -> Result<(), Refusal> {
         let service = Service::declare(spec)?;
         self.check_mounted_volumes(&service)?;
+        self.check_file_secret_sizes(&service)?;
         // Services find each other by DNS name, which has no case: two names
         // that differ only in case would be one name.
         if let Some(existing) = self
@@ -170,6 +173,7 @@ impl DesiredState {
     ) -> Result<(), Refusal> {
         let mut service = Service::declare(spec)?;
         self.check_mounted_volumes(&service)?;
+        self.check_file_secret_sizes(&service)?;
         let Some(current) = self.services.get(service.name()) else {
             return Err(Refusal::not_found("service", service.name()));
         };
@@ -314,6 +318,7 @@ impl DesiredState {
         if self.secrets.contains_key(&name) {
             return Err(Refusal::Conflict(format!("secret '{name}' already exists")));
         }
+        self.check_secret_file_size(&name, &value)?;
         self.secrets.insert(name.clone(), Secret { name, value });
         Ok(())
     }
@@ -321,10 +326,49 @@ impl DesiredState {
     /// Replace a Secret's value.
     pub fn update_secret(&mut self, name: &str, value: String) -> Result<(), Refusal> {
         validate_env_value(&format!("secret '{name}'"), &value)?;
-        let Some(secret) = self.secrets.get_mut(name) else {
+        if !self.secrets.contains_key(name) {
             return Err(Refusal::not_found("secret", name));
-        };
-        secret.value = value;
+        }
+        self.check_secret_file_size(name, &value)?;
+        self.secrets.get_mut(name).expect("checked above").value = value;
+        Ok(())
+    }
+
+    /// A Service's files that come from a Secret must fit the Declared File
+    /// size limit too, including when the Secret already exists.
+    fn check_file_secret_sizes(&self, service: &Service) -> Result<(), Refusal> {
+        for file in &service.spec().files {
+            let FileContent::Secret(reference) = &file.content else {
+                continue;
+            };
+            if let Some(secret) = self.secrets.get(&reference.secret) {
+                validate_declared_file_size(&file.path, secret.value.len())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A Secret written or replaced after the Service declaration must still fit
+    /// every Declared File that references it.
+    fn check_secret_file_size(&self, name: &str, value: &str) -> Result<(), Refusal> {
+        let mut referenced = false;
+        for service in self.services.values() {
+            for file in &service.spec().files {
+                if let FileContent::Secret(reference) = &file.content
+                    && reference.secret == name
+                {
+                    referenced = true;
+                    validate_declared_file_size(&file.path, value.len())?;
+                }
+            }
+        }
+        if !referenced && value.len() > super::validation::MAX_DECLARED_FILE_BYTES {
+            return Err(Refusal::Invalid(format!(
+                "Secret '{name}' is too large for a Declared File ({} bytes; the limit is {})",
+                value.len(),
+                super::validation::MAX_DECLARED_FILE_BYTES
+            )));
+        }
         Ok(())
     }
 
@@ -414,6 +458,16 @@ impl DesiredState {
             if let EnvValue::Secret(reference) = value {
                 *value = EnvValue::Literal(self.secrets.get(&reference.secret)?.value.clone());
             }
+        }
+        for file in &mut resolved.files {
+            let FileContent::Secret(reference) = &file.content else {
+                continue;
+            };
+            let content = self.secrets.get(&reference.secret)?.value.clone();
+            file.content = FileContent::Resolved {
+                secret: reference.clone(),
+                content,
+            };
         }
         Some(resolved)
     }

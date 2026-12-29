@@ -3,7 +3,7 @@
 //! Whether what it refers to exists is asked by the Desired state.
 
 use super::Refusal;
-use crate::domain::{DeclaredFile, EnvValue, MachinePort, Mount, ServiceSpec};
+use crate::domain::{DeclaredFile, EnvValue, FileContent, MachinePort, Mount, ServiceSpec};
 use std::collections::BTreeMap;
 
 /// The paths roddare mounts itself, so a Volume or a Declared File must not be
@@ -218,6 +218,20 @@ fn validate_files(files: &[DeclaredFile], mounts: &[Mount]) -> Result<(), Refusa
     for (i, file) in files.iter().enumerate() {
         let path = file.path.as_str();
         validate_path("Declared File path", path)?;
+        match &file.content {
+            FileContent::Inline(content) => validate_declared_file_size(path, content.len())?,
+            FileContent::Secret(reference) => {
+                validate_name("secret", &reference.secret).map_err(|e| {
+                    Refusal::Invalid(format!("Declared File {path:?} references an {e}"))
+                })?;
+            }
+            FileContent::Resolved { secret, content } => {
+                validate_name("secret", &secret.secret).map_err(|e| {
+                    Refusal::Invalid(format!("Declared File {path:?} references an {e}"))
+                })?;
+                validate_declared_file_size(path, content.len())?;
+            }
+        }
         if RESERVED_PATHS.iter().any(|r| paths_overlap(r, path)) {
             return invalid(format!(
                 "Declared File path {path:?} is mounted by roddare itself"
@@ -237,12 +251,17 @@ fn validate_files(files: &[DeclaredFile], mounts: &[Mount]) -> Result<(), Refusa
                 mount.volume, mount.path
             ));
         }
-        if file.content.len() > MAX_DECLARED_FILE_BYTES {
-            return invalid(format!(
-                "Declared File {path:?} is too large ({} bytes; the limit is {MAX_DECLARED_FILE_BYTES})",
-                file.content.len()
-            ));
-        }
+    }
+    Ok(())
+}
+
+/// Refuse a Declared File's content (inline or from a Secret) beyond the size
+/// limit.
+pub fn validate_declared_file_size(path: &str, bytes: usize) -> Result<(), Refusal> {
+    if bytes > MAX_DECLARED_FILE_BYTES {
+        return invalid(format!(
+            "Declared File {path:?} is too large ({bytes} bytes; the limit is {MAX_DECLARED_FILE_BYTES})"
+        ));
     }
     Ok(())
 }

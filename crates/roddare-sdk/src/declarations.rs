@@ -2,7 +2,8 @@
 //! hold them (PRD 0007).
 
 use serde::de::value::MapAccessDeserializer;
-use serde::de::{Error, MapAccess, Visitor};
+use serde::de::{Error, IgnoredAny, MapAccess, Visitor};
+use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -91,20 +92,195 @@ impl Mount {
     }
 }
 
-/// A body of content declared inline in a Service and mounted read-only at a
-/// path in its Instance (PRD 0006). It travels with the Desired state.
+/// Where a Declared File's content comes from (PRD 0006): written inline, a
+/// reference to a Secret, or the same reference resolved to its value on the
+/// copy sent to the Keeper.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum FileContent {
+    /// Written verbatim in the declaration.
+    Inline(String),
+    /// The Secret whose value is the content; kept in Desired state, API and export.
+    Secret(SecretRef),
+    /// The same reference with its value filled in, on the copy sent to the Keeper.
+    Resolved { secret: SecretRef, content: String },
+}
+
+/// A body of content declared in a Service and mounted read-only at a path in
+/// its Instance (PRD 0006). Its content is either written inline or comes from a
+/// Secret; it travels with the Desired state. In declarations and exports the
+/// source is written flat (`content` or `secret`); the resolved copy sent to a
+/// Keeper carries `Resolved` under `content`.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeclaredFile {
     /// Where it appears inside the Instance: an absolute path.
     pub path: String,
-    /// The file's content, written verbatim.
-    pub content: String,
+    pub content: FileContent,
+}
+
+/// The value of a `content` field: either the declaration's inline text or the
+/// nested resolved copy sent to a Keeper.
+enum ContentField {
+    Inline(String),
+    Resolved { secret: SecretRef, content: String },
+}
+
+impl<'de> Deserialize<'de> for ContentField {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ContentVisitor;
+
+        impl<'de> Visitor<'de> for ContentVisitor {
+            type Value = ContentField;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a string or a resolved Secret reference")
+            }
+
+            fn visit_str<E: Error>(self, value: &str) -> Result<ContentField, E> {
+                Ok(ContentField::Inline(value.to_string()))
+            }
+
+            fn visit_string<E: Error>(self, value: String) -> Result<ContentField, E> {
+                Ok(ContentField::Inline(value))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<ContentField, A::Error> {
+                let mut secret: Option<SecretRef> = None;
+                let mut content: Option<String> = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "secret" => {
+                            if secret.is_some() {
+                                return Err(A::Error::duplicate_field("secret"));
+                            }
+                            secret = Some(map.next_value()?);
+                        }
+                        "content" => {
+                            if content.is_some() {
+                                return Err(A::Error::duplicate_field("content"));
+                            }
+                            content = Some(map.next_value()?);
+                        }
+                        _ => {
+                            let _: IgnoredAny = map.next_value()?;
+                        }
+                    }
+                }
+                let secret = secret.ok_or_else(|| A::Error::missing_field("secret"))?;
+                let content = content.ok_or_else(|| A::Error::missing_field("content"))?;
+                Ok(ContentField::Resolved { secret, content })
+            }
+        }
+
+        deserializer.deserialize_any(ContentVisitor)
+    }
+}
+
+impl Serialize for DeclaredFile {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match &self.content {
+            FileContent::Inline(_) | FileContent::Resolved { .. } => {
+                let mut map = serializer.serialize_map(Some(2))?;
+                map.serialize_entry("path", &self.path)?;
+                map.serialize_entry("content", &self.content)?;
+                map.end()
+            }
+            FileContent::Secret(reference) => {
+                let mut map = serializer.serialize_map(Some(2))?;
+                map.serialize_entry("path", &self.path)?;
+                map.serialize_entry("secret", &reference.secret)?;
+                map.end()
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for DeclaredFile {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct FileVisitor;
+
+        impl<'de> Visitor<'de> for FileVisitor {
+            type Value = DeclaredFile;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a Declared File with a path and either content or secret")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<DeclaredFile, A::Error> {
+                let mut path: Option<String> = None;
+                let mut content: Option<ContentField> = None;
+                let mut secret: Option<String> = None;
+                let mut unknown = Vec::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "path" => {
+                            if path.is_some() {
+                                return Err(A::Error::duplicate_field("path"));
+                            }
+                            path = Some(map.next_value()?);
+                        }
+                        "content" => {
+                            if content.is_some() {
+                                return Err(A::Error::duplicate_field("content"));
+                            }
+                            content = Some(map.next_value()?);
+                        }
+                        "secret" => {
+                            if secret.is_some() {
+                                return Err(A::Error::duplicate_field("secret"));
+                            }
+                            secret = Some(map.next_value()?);
+                        }
+                        _ => {
+                            unknown.push(key);
+                            let _: IgnoredAny = map.next_value()?;
+                        }
+                    }
+                }
+                let path = path.ok_or_else(|| A::Error::missing_field("path"))?;
+                let content = match (content, secret) {
+                    (Some(ContentField::Inline(text)), None) => FileContent::Inline(text),
+                    (Some(ContentField::Resolved { secret, content }), None) => {
+                        FileContent::Resolved { secret, content }
+                    }
+                    (None, Some(secret)) => FileContent::Secret(SecretRef { secret }),
+                    (Some(_), Some(_)) => {
+                        return Err(A::Error::custom(
+                            "Declared File must have either content or secret, not both",
+                        ));
+                    }
+                    (None, None) => {
+                        let unknown = if unknown.is_empty() {
+                            String::new()
+                        } else {
+                            format!("; unknown fields: {}", unknown.join(", "))
+                        };
+                        return Err(A::Error::custom(format!(
+                            "Declared File must have either content or secret{unknown}"
+                        )));
+                    }
+                };
+                Ok(DeclaredFile { path, content })
+            }
+        }
+
+        deserializer.deserialize_map(FileVisitor)
+    }
 }
 
 impl DeclaredFile {
-    /// How the operator writes it: `/etc/app/config.yaml`.
+    /// How the operator writes it: `/etc/app/config.yaml`, or
+    /// `/certs/hy.pem (secret:hy-cert)` for a file from a Secret.
     pub fn label(&self) -> String {
-        self.path.clone()
+        match &self.content {
+            FileContent::Inline(_) => self.path.clone(),
+            FileContent::Secret(reference)
+            | FileContent::Resolved {
+                secret: reference, ..
+            } => {
+                format!("{} (secret:{})", self.path, reference.secret)
+            }
+        }
     }
 }
 
@@ -307,8 +483,9 @@ pub struct ServiceSpec {
     /// that Volume's Machine.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mounts: Vec<Mount>,
-    /// Declared Files: content declared inline and mounted read-only into the
-    /// Instance (PRD 0006). Unlike a Volume, it does not pin the Service.
+    /// Declared Files: content declared inline or from a Secret, mounted
+    /// read-only into the Instance (PRD 0006). Unlike a Volume, it does not pin
+    /// the Service.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<DeclaredFile>,
     /// Host device nodes under `/dev` exposed at the same path in the Instance.
@@ -392,8 +569,17 @@ pub fn parse_declarations(body: &[u8]) -> Result<Vec<Declaration>, String> {
         if value.is_null() {
             continue;
         }
-        let declaration =
-            Declaration::deserialize(&value).map_err(|e| format!("invalid declaration: {e}"))?;
+        let declaration = Declaration::deserialize(&value).map_err(|e| {
+            let unknown = unknown_file_fields(&value);
+            if unknown.is_empty() {
+                format!("invalid declaration: {e}")
+            } else {
+                format!(
+                    "invalid declaration: {e}; unknown fields: {}",
+                    unknown.join(", ")
+                )
+            }
+        })?;
         let unknown = unknown_fields(&declaration, value);
         if !unknown.is_empty() {
             return Err(format!(
@@ -405,6 +591,26 @@ pub fn parse_declarations(body: &[u8]) -> Result<Vec<Declaration>, String> {
         declarations.push(declaration);
     }
     Ok(declarations)
+}
+
+/// Unknown fields inside a Service's `files` when the declaration could not be
+/// read, so a misspelt `secret` is still named in the error.
+fn unknown_file_fields(value: &serde_yaml::Value) -> Vec<String> {
+    let Some(files) = value.get("files").and_then(|files| files.as_sequence()) else {
+        return Vec::new();
+    };
+    let mut unknown = Vec::new();
+    for (index, file) in files.iter().enumerate() {
+        let Some(fields) = file.as_mapping() else {
+            continue;
+        };
+        for key in fields.keys().filter_map(|key| key.as_str()) {
+            if !matches!(key, "path" | "content" | "secret") {
+                unknown.push(format!("files.{index}.{key}"));
+            }
+        }
+    }
+    unknown
 }
 
 /// The paths of the fields in `value` that `declaration`, which was read from it,
@@ -564,6 +770,67 @@ mod tests {
     }
 
     #[test]
+    fn declared_file_content_serializes_flat_and_resolved_round_trips() {
+        let secret = DeclaredFile {
+            path: "/certs/hy.pem".into(),
+            content: FileContent::Secret(SecretRef {
+                secret: "hy-cert".into(),
+            }),
+        };
+        let json = serde_json::to_value(&secret).unwrap();
+        assert_eq!(json["secret"], "hy-cert", "{json}");
+        assert!(json.get("content").is_none(), "{json}");
+
+        let resolved = DeclaredFile {
+            path: "/certs/hy.pem".into(),
+            content: FileContent::Resolved {
+                secret: SecretRef {
+                    secret: "hy-cert".into(),
+                },
+                content: "pem".into(),
+            },
+        };
+        let json = serde_json::to_value(&resolved).unwrap();
+        assert_eq!(json["content"]["secret"]["secret"], "hy-cert", "{json}");
+        assert_eq!(json["content"]["content"], "pem", "{json}");
+        assert_eq!(
+            serde_json::from_value::<DeclaredFile>(json).unwrap(),
+            resolved
+        );
+        assert_eq!(
+            serde_json::from_value::<FileContent>(serde_json::json!({"secret": "hy-cert"}))
+                .unwrap(),
+            FileContent::Secret(SecretRef {
+                secret: "hy-cert".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn a_declared_file_can_reference_a_secret_and_unknown_fields_are_named() {
+        let file = b"kind: service\nname: hysteria\nimage: tobyxdd/hysteria\nfiles:\n  - path: /certs/hy.pem\n    secret: hy-cert\n";
+        let declarations = parse_declarations(file).unwrap();
+        let Declaration::Service(spec) = &declarations[0] else {
+            panic!("expected a Service");
+        };
+        assert_eq!(spec.files[0].path, "/certs/hy.pem");
+        assert_eq!(
+            spec.files[0].content,
+            FileContent::Secret(SecretRef {
+                secret: "hy-cert".into(),
+            })
+        );
+
+        let misspelt = b"kind: service\nname: hysteria\nimage: tobyxdd/hysteria\nfiles:\n  - path: /certs/hy.pem\n    content: x\n    scret: hy-cert\n";
+        let err = parse_declarations(misspelt).unwrap_err();
+        assert!(err.contains("files.0.scret"), "{err}");
+
+        let only_misspelt = b"kind: service\nname: hysteria\nimage: tobyxdd/hysteria\nfiles:\n  - path: /certs/hy.pem\n    scret: hy-cert\n";
+        let err = parse_declarations(only_misspelt).unwrap_err();
+        assert!(err.contains("files.0.scret"), "{err}");
+    }
+
+    #[test]
     fn every_field_a_service_can_have_is_a_known_one() {
         let file = b"kind: service
 name: db
@@ -575,7 +842,7 @@ on: m1
 constraints: [{key: disk, value: ssd}]
 ports: [{port: 5432, protocol: tcp, bind: loopback}]
 mounts: [{volume: data, path: /data}]
-files: [{path: /etc/db.conf, content: x}]
+files: [{path: /etc/db.conf, content: x}, {path: /etc/db.pem, secret: db-cert}]
 devices: [/dev/video0, /dev/snd/controlC0]
 cap_add: [SYS_NICE]
 shm_size: 2g

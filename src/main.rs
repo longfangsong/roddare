@@ -12,8 +12,8 @@ mod infra;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use domain::{
-    DeclaredFile, EnvValue, LabelConstraint, MachinePort, Mount, PortBind, PortProtocol, SecretRef,
-    ServiceSpec,
+    DeclaredFile, EnvValue, FileContent, LabelConstraint, MachinePort, Mount, PortBind,
+    PortProtocol, SecretRef, ServiceSpec,
 };
 use roddare_sdk::Client as ApiClient;
 use std::collections::BTreeMap;
@@ -236,6 +236,11 @@ enum ServiceCmd {
         /// sent inline. Repeatable. The file is read-only in the Instance.
         #[arg(long = "file")]
         files: Vec<String>,
+        /// Declared File whose content comes from a Secret, as PATH=SECRET:
+        /// PATH is absolute inside the Instance and SECRET's value is mounted
+        /// read-only. Repeatable.
+        #[arg(long = "file-secret")]
+        file_secrets: Vec<String>,
         /// Host device node under /dev to expose at the same path in the
         /// Instance, read-write. Repeatable.
         #[arg(long = "device")]
@@ -471,6 +476,7 @@ async fn main() -> Result<()> {
                 ports,
                 volumes,
                 files,
+                file_secrets,
                 devices,
                 cap_add,
                 shm_size,
@@ -481,6 +487,8 @@ async fn main() -> Result<()> {
                 for (key, secret) in parse_secret_env(&env_secrets)? {
                     parsed_env.insert(key, secret);
                 }
+                let mut declared_files = parse_declared_files(&files)?;
+                declared_files.extend(parse_file_secrets(&file_secrets)?);
                 let spec = ServiceSpec {
                     name,
                     image,
@@ -495,7 +503,7 @@ async fn main() -> Result<()> {
                     constraints: parse_constraints(&constraints)?,
                     ports: parse_machine_ports(&ports)?,
                     mounts: parse_mounts(&volumes)?,
-                    files: parse_declared_files(&files)?,
+                    files: declared_files,
                     devices,
                     cap_add,
                     shm_size,
@@ -862,7 +870,29 @@ fn parse_declared_files(items: &[String]) -> Result<Vec<DeclaredFile>> {
                 .with_context(|| format!("reading {local} for Declared File {path}"))?;
             Ok(DeclaredFile {
                 path: path.to_string(),
-                content,
+                content: FileContent::Inline(content),
+            })
+        })
+        .collect()
+}
+
+/// Parse `--file-secret` items: `PATH=SECRET`, where PATH is absolute inside the
+/// Instance and SECRET names the Secret whose value becomes the file's content.
+fn parse_file_secrets(items: &[String]) -> Result<Vec<DeclaredFile>> {
+    items
+        .iter()
+        .map(|item| {
+            let Some((path, secret)) = item.split_once('=') else {
+                bail!("invalid Declared File {item:?}: expected PATH=SECRET");
+            };
+            if path.is_empty() || secret.is_empty() {
+                bail!("invalid Declared File {item:?}: expected PATH=SECRET");
+            }
+            Ok(DeclaredFile {
+                path: path.to_string(),
+                content: FileContent::Secret(SecretRef {
+                    secret: secret.to_string(),
+                }),
             })
         })
         .collect()
@@ -1037,7 +1067,7 @@ mod tests {
             parsed,
             vec![DeclaredFile {
                 path: "/etc/app/config.yaml".into(),
-                content: "listen: 8080\n".into(),
+                content: FileContent::Inline("listen: 8080\n".into()),
             }]
         );
         assert_eq!(parsed[0].label(), "/etc/app/config.yaml");
@@ -1051,6 +1081,24 @@ mod tests {
         }
         // A missing local file is an error, not an empty Declared File.
         assert!(parse_declared_files(&["/etc/x=/no/such/file".to_string()]).is_err());
+
+        let secrets = parse_file_secrets(&["/certs/hy.pem=hy-cert".to_string()]).unwrap();
+        assert_eq!(
+            secrets,
+            vec![DeclaredFile {
+                path: "/certs/hy.pem".into(),
+                content: FileContent::Secret(SecretRef {
+                    secret: "hy-cert".into(),
+                }),
+            }]
+        );
+        assert_eq!(secrets[0].label(), "/certs/hy.pem (secret:hy-cert)");
+        for bad in ["certs/hy.pem", "=/etc/x", "/etc/x="] {
+            assert!(
+                parse_file_secrets(&[bad.to_string()]).is_err(),
+                "{bad} should be rejected"
+            );
+        }
     }
 
     #[test]
