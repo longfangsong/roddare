@@ -98,9 +98,12 @@ mod tests {
 
     #[test]
     fn only_raw_tcp_and_udp_routes_are_handed_to_the_cluster() {
+        // SAFETY: this test is the only one touching this variable.
+        unsafe { std::env::set_var("RODDARE_GATEWAY_TEST_TOKEN", "test-token") };
         let resolved = config(
             "\
 base_domain: example.com
+certificates_from: {service: certs, token_env: RODDARE_GATEWAY_TEST_TOKEN}
 http:
   routes:
     - host: a.test

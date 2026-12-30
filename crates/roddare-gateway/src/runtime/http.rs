@@ -1,4 +1,4 @@
-//! HTTP reverse proxying, routing and ACME HTTP-01 challenge responses.
+//! HTTP reverse proxying and routing.
 
 use crate::address::ServiceAddr;
 use crate::config::ResolvedHttpRoute;
@@ -95,11 +95,6 @@ async fn handle_request(
         .path_and_query()
         .map(|p| p.as_str().to_string())
         .unwrap_or_else(|| "/".to_string());
-
-    // A challenge this gateway is answering takes precedence over all routes.
-    if let Some(value) = state.challenges().lookup(&path) {
-        return text_response(StatusCode::OK, value);
-    }
 
     let host = match request_host(&req) {
         Some(host) => host,
@@ -352,7 +347,7 @@ fn is_upgrade_request(headers: &HeaderMap) -> bool {
     headers.contains_key(header::UPGRADE)
 }
 
-fn full_body(bytes: Bytes) -> GatewayBody {
+pub(super) fn full_body(bytes: Bytes) -> GatewayBody {
     Full::new(bytes)
         .map_err(|e| -> Box<dyn Error + Send + Sync> { match e {} })
         .boxed_unsync()
