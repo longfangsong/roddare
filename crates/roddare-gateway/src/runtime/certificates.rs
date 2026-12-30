@@ -63,11 +63,11 @@ pub(super) fn build_cert_map(
 pub(super) fn log_status(state: &GatewayState) {
     let config = state.config();
     for host in config.auto_hosts() {
-        if let Some(cert_host) = state.cert_host_for(&host) {
-            if state.has_cert(&cert_host) {
-                log!("certificate for {host}: served by {cert_host}");
-                continue;
-            }
+        if let Some(cert_host) = state.cert_host_for(&host)
+            && state.has_cert(&cert_host)
+        {
+            log!("certificate for {host}: served by {cert_host}");
+            continue;
         }
         if state.cert_for(&host).is_some() {
             log!("certificate for {host}: served");

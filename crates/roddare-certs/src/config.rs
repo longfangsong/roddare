@@ -3,7 +3,6 @@
 use crate::hostname;
 use anyhow::{Context, Result, bail};
 
-pub use crate::acme::certificate_host;
 use serde::Deserialize;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
