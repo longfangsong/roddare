@@ -10,6 +10,7 @@
 //! - [`logs`]: per-Instance log capture and rotation.
 //! - [`dns`]: the in-Machine responder for `*.roddare` names.
 //! - [`private_file`]: files only their owner may read.
+//! - [`access_key_file`]: the Access key file a local command line reads.
 //! - [`random`]: tokens nobody can guess.
 //!
 //! This layer holds *mechanism*, not *policy*. It answers "how do I get this
@@ -25,6 +26,7 @@
 //! so its callers use it directly, with no port/adapter traits; one can be
 //! extracted when a second implementation appears.
 
+pub mod access_key_file;
 pub mod container;
 pub mod dns;
 pub mod image;

@@ -445,7 +445,10 @@ async fn main() -> Result<()> {
                 coordinator: normalize_url(&coordinator_addr),
                 labels: parse_key_values(&labels)?,
                 state_dir: default_state_dir(),
-                access_key: cli.access_key.clone(),
+                access_key: cli
+                    .access_key
+                    .clone()
+                    .or_else(|| local_access_key(&coordinator_addr)),
                 coordinator_cert: cli.coordinator_cert.clone(),
             };
             // SIGTERM/SIGINT shut the Keeper down cleanly; its Instances keep
@@ -674,7 +677,10 @@ fn build_api_client(
     cert_path: Option<&Path>,
 ) -> Result<ApiClient> {
     let mut client = ApiClient::at(&normalize_url(coordinator));
-    if let Some(key) = access_key {
+    let key = access_key
+        .map(str::to_string)
+        .or_else(|| local_access_key(coordinator));
+    if let Some(key) = key {
         client = client.access_key(key);
     }
     if let Some(path) = cert_path {
@@ -685,6 +691,33 @@ fn build_api_client(
             .map_err(|e| anyhow::anyhow!(e))?;
     }
     Ok(client)
+}
+
+/// The Access key for a command that was not given one: when the Coordinator is
+/// on this Machine, the key it created and saved in the standard local key file
+/// (ADR 0008).
+fn local_access_key(coordinator: &str) -> Option<String> {
+    if !is_local_coordinator(coordinator) {
+        return None;
+    }
+    infra::access_key_file::read()
+}
+
+/// Whether the Coordinator address points at this Machine itself.
+fn is_local_coordinator(coordinator: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(&normalize_url(coordinator)) else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let host = host.strip_suffix('.').unwrap_or(host);
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified())
 }
 
 /// Resolves when the process is asked to stop: Ctrl-C, or SIGTERM on Unix.
@@ -961,6 +994,27 @@ fn parse_label_changes(items: &[String]) -> Result<(BTreeMap<String, String>, Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_loopback_coordinator_addresses_are_local() {
+        for local in [
+            "127.0.0.1:7777",
+            "http://127.0.0.1:7777",
+            "http://localhost:7777",
+            "http://localhost.:7777",
+            "http://[::1]:7777",
+            "http://0.0.0.0:7777",
+        ] {
+            assert!(is_local_coordinator(local), "{local}");
+        }
+        for remote in [
+            "192.168.1.10:7777",
+            "http://example.com:7777",
+            "http://[::2]:7777",
+        ] {
+            assert!(!is_local_coordinator(remote), "{remote}");
+        }
+    }
 
     #[test]
     fn an_env_reference_with_more_beside_the_secret_is_refused() {
