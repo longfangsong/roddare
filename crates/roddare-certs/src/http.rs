@@ -59,6 +59,7 @@ mod tests {
                 directory_url: String::new(),
                 root_cert: None,
                 dns_provider: None,
+                wildcard: crate::config::WildcardMode::Auto,
             },
             token: token.map(str::to_string),
             certificates: Vec::new(),

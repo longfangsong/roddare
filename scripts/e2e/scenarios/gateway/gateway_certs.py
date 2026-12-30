@@ -21,11 +21,13 @@ import harness
 import services
 
 TOKEN = "gateway-certs-token"
-HOST = "web.apps.test"
+HOST = "web1.apps.test"
 GATEWAY_IMAGE = "roddare-gateway:e2e"
 # The gateway's configuration: the challenge path of every domain goes to the
 # certificate Service, and the one domain of the scenario to a backend.
 GATEWAY_CONFIG = f"""\
+base_domain: apps.test
+
 certificates_from:
   service: certs
   token_env: CERTS_TOKEN
@@ -37,7 +39,7 @@ http:
       service: certs
       port: 80
       tls: off
-    - host: {HOST}
+    - subdomain: true
       service: web1
       port: 80
 """

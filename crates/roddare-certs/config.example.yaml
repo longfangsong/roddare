@@ -17,6 +17,11 @@ acme:
   # auto: DNS-01 when a dns_provider is configured, otherwise HTTP-01.
   # http-01 and dns-01 force one.
   challenge: auto
+  # auto: when DNS-01 can issue a wildcard, a host under a parent domain of at
+  # least two labels (a.example.com) gets *.example.com; otherwise its own host.
+  # off: always the host itself. A Secret may then hold a wildcard certificate,
+  # covering every name under that parent domain.
+  wildcard: auto
   # The Volume: ACME account, certificates, and the record of the Secrets this
   # Service created.
   storage_dir: /var/lib/roddare-certs

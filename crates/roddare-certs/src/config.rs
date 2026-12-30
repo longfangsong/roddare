@@ -2,6 +2,8 @@
 
 use crate::hostname;
 use anyhow::{Context, Result, bail};
+
+pub use crate::acme::certificate_host;
 use serde::Deserialize;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -38,6 +40,9 @@ pub struct AcmeConfig {
     pub root_cert: Option<PathBuf>,
     #[serde(default)]
     pub dns_provider: Option<DnsProviderConfig>,
+    /// Whether a certificate for a host may be a wildcard of its parent domain.
+    #[serde(default)]
+    pub wildcard: WildcardMode,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -48,6 +53,17 @@ pub enum ChallengeMode {
     Http01,
     #[serde(rename = "dns-01")]
     Dns01,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+pub enum WildcardMode {
+    /// Use `*.parent` when DNS-01 can issue a wildcard.
+    #[serde(rename = "auto")]
+    #[default]
+    Auto,
+    /// Always issue the host itself.
+    #[serde(rename = "off")]
+    Off,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -108,6 +124,7 @@ pub struct ResolvedAcme {
     pub directory_url: String,
     pub root_cert: Option<PathBuf>,
     pub dns_provider: Option<ResolvedDnsProvider>,
+    pub wildcard: WildcardMode,
 }
 
 #[derive(Debug, Clone)]
@@ -135,7 +152,7 @@ pub fn load(path: &Path) -> Result<ResolvedConfig> {
 pub fn resolve(config: Config, base_dir: &Path) -> Result<ResolvedConfig> {
     let acme = resolve_acme(config.acme, base_dir)?;
     let token = resolve_token(config.api)?;
-    let certificates = resolve_certificates(config.certificates)?;
+    let certificates = resolve_certificates(config.certificates, &acme)?;
     Ok(ResolvedConfig {
         acme,
         token,
@@ -201,6 +218,7 @@ fn resolve_acme(acme: AcmeConfig, base_dir: &Path) -> Result<ResolvedAcme> {
         directory_url,
         root_cert,
         dns_provider,
+        wildcard: acme.wildcard,
     })
 }
 
@@ -216,12 +234,18 @@ fn resolve_token(api: ApiConfig) -> Result<Option<String>> {
     Ok(Some(token))
 }
 
-fn resolve_certificates(certificates: Vec<CertificateConfig>) -> Result<Vec<Certificate>> {
+fn resolve_certificates(
+    certificates: Vec<CertificateConfig>,
+    acme: &ResolvedAcme,
+) -> Result<Vec<Certificate>> {
     let mut hosts = BTreeSet::new();
     let mut secrets = BTreeSet::new();
     let mut resolved = Vec::new();
     for certificate in certificates {
         let host = hostname::normalize_domain(&certificate.host)?;
+        if host.starts_with("*.") {
+            crate::acme::challenge_for(acme, &host)?;
+        }
         let secret = certificate.secret;
         if !is_valid_name(&secret) {
             bail!("invalid Secret name {secret:?}: must match [a-zA-Z0-9][a-zA-Z0-9_-]*");
@@ -315,6 +339,32 @@ mod tests {
         ] {
             assert!(resolve_yaml(yaml).is_err(), "{yaml} should be refused");
         }
+    }
+
+    #[test]
+    fn wildcard_defaults_to_auto_and_can_be_off() {
+        assert_eq!(
+            resolve_yaml("acme: {}").unwrap().acme.wildcard,
+            WildcardMode::Auto
+        );
+        assert_eq!(
+            resolve_yaml("acme: {wildcard: off}").unwrap().acme.wildcard,
+            WildcardMode::Off
+        );
+    }
+
+    #[test]
+    fn an_explicit_wildcard_without_a_dns_provider_is_refused_at_config_time() {
+        let refused =
+            resolve_yaml("certificates: [{host: '*.example.com', secret: hy-cert}]").unwrap_err();
+        assert!(refused.to_string().contains("dns_provider"), "{refused:#}");
+        assert!(
+            resolve_yaml(
+                "acme: {dns_provider: {type: exec, present: [/bin/true], cleanup: [/bin/true]}}\n\
+                 certificates: [{host: '*.example.com', secret: hy-cert}]"
+            )
+            .is_ok()
+        );
     }
 
     #[test]

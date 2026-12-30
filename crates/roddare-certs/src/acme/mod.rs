@@ -10,7 +10,7 @@ use self::dns::DnsHooks;
 use self::propagation::TxtPropagation;
 use crate::certs::PemPair;
 use crate::challenges::Http01Challenges;
-use crate::config::{ChallengeMode, ResolvedAcme};
+use crate::config::{ChallengeMode, ResolvedAcme, WildcardMode};
 use crate::private_file::{make_private, write_private};
 use anyhow::{Context, Result, bail};
 use instant_acme::{
@@ -41,12 +41,12 @@ fn acme_retry_policy() -> RetryPolicy {
         .timeout(Duration::from_secs(180))
 }
 
-/// Which challenge `cfg` uses for `host`: `auto` takes DNS-01 when a provider
-/// is configured, since it needs no route to port 80.
-pub fn challenge_for(cfg: &ResolvedAcme, host: &str) -> Result<ChallengeType> {
-    let challenge_type = match cfg.challenge {
+/// The challenge `cfg` resolves to, without looking at any host: `auto` takes
+/// DNS-01 when a provider is configured, since it needs no route to port 80.
+pub fn resolved_challenge(cfg: &ResolvedAcme) -> ChallengeType {
+    match cfg.challenge {
         ChallengeMode::Auto => {
-            if cfg.dns_provider.is_some() || host.starts_with("*.") {
+            if cfg.dns_provider.is_some() {
                 ChallengeType::Dns01
             } else {
                 ChallengeType::Http01
@@ -54,12 +54,41 @@ pub fn challenge_for(cfg: &ResolvedAcme, host: &str) -> Result<ChallengeType> {
         }
         ChallengeMode::Http01 => ChallengeType::Http01,
         ChallengeMode::Dns01 => ChallengeType::Dns01,
-    };
+    }
+}
+
+/// Whether a challenge can issue a wildcard certificate.
+pub fn supports_wildcard(challenge: &ChallengeType) -> bool {
+    matches!(challenge, ChallengeType::Dns01)
+}
+
+/// The host whose certificate is issued for `host`: with DNS-01 and
+/// `wildcard: auto` a host under a parent domain of at least two labels uses
+/// `*.parent`; otherwise the host itself.
+pub fn certificate_host(host: &str, cfg: &ResolvedAcme) -> String {
+    if cfg.wildcard == WildcardMode::Off || !supports_wildcard(&resolved_challenge(cfg)) {
+        return host.to_string();
+    }
+    if host.starts_with("*.") {
+        return host.to_string();
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() >= 3 {
+        format!("*.{}", labels[1..].join("."))
+    } else {
+        host.to_string()
+    }
+}
+
+/// Which challenge `cfg` uses for `host`: `auto` takes DNS-01 when a provider
+/// is configured, since it needs no route to port 80.
+pub fn challenge_for(cfg: &ResolvedAcme, host: &str) -> Result<ChallengeType> {
+    let challenge_type = resolved_challenge(cfg);
     if challenge_type == ChallengeType::Dns01 && cfg.dns_provider.is_none() {
         bail!("DNS-01 challenge for {host} requires a configured dns_provider");
     }
     if challenge_type == ChallengeType::Http01 && host.starts_with("*.") {
-        bail!("wildcard certificate for {host} requires DNS-01");
+        bail!("wildcard certificate for {host} requires DNS-01 (configure a dns_provider)");
     }
     Ok(challenge_type)
 }
@@ -258,4 +287,70 @@ async fn load_or_create_account(cfg: &ResolvedAcme) -> Result<Account> {
     let json = serde_json::to_string_pretty(&stored)?;
     write_private(&path, json.as_bytes()).with_context(|| format!("writing {}", path.display()))?;
     Ok(account)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{ExecHooks, ResolvedDnsProvider};
+
+    fn acme(challenge: ChallengeMode, dns: bool, wildcard: WildcardMode) -> ResolvedAcme {
+        ResolvedAcme {
+            email: None,
+            challenge,
+            storage_dir: ".".into(),
+            directory_url: String::new(),
+            root_cert: None,
+            dns_provider: dns.then(|| {
+                ResolvedDnsProvider::Exec(ExecHooks {
+                    present: vec!["true".to_string()],
+                    cleanup: vec!["true".to_string()],
+                })
+            }),
+            wildcard,
+        }
+    }
+
+    #[test]
+    fn a_host_maps_to_a_wildcard_only_when_dns_01_can_issue_one() {
+        let auto = acme(ChallengeMode::Auto, true, WildcardMode::Auto);
+        assert_eq!(certificate_host("a.example.com", &auto), "*.example.com");
+        assert_eq!(
+            certificate_host("a.b.example.com", &auto),
+            "*.b.example.com"
+        );
+        assert_eq!(certificate_host("*.example.com", &auto), "*.example.com");
+        assert_eq!(certificate_host("example.com", &auto), "example.com");
+        assert_eq!(certificate_host("localhost", &auto), "localhost");
+
+        let off = acme(ChallengeMode::Auto, true, WildcardMode::Off);
+        assert_eq!(certificate_host("a.example.com", &off), "a.example.com");
+
+        let http = acme(ChallengeMode::Auto, false, WildcardMode::Auto);
+        assert_eq!(certificate_host("a.example.com", &http), "a.example.com");
+
+        let forced_dns = acme(ChallengeMode::Dns01, true, WildcardMode::Auto);
+        assert_eq!(
+            certificate_host("a.example.com", &forced_dns),
+            "*.example.com"
+        );
+
+        let forced_http = acme(ChallengeMode::Http01, true, WildcardMode::Auto);
+        assert_eq!(
+            certificate_host("a.example.com", &forced_http),
+            "a.example.com"
+        );
+    }
+
+    #[test]
+    fn a_wildcard_host_needs_dns_01() {
+        let http = acme(ChallengeMode::Auto, false, WildcardMode::Auto);
+        let error = challenge_for(&http, "*.example.com").unwrap_err();
+        assert!(error.to_string().contains("DNS-01"), "{error}");
+        let dns = acme(ChallengeMode::Auto, true, WildcardMode::Auto);
+        assert_eq!(
+            challenge_for(&dns, "*.example.com").unwrap(),
+            ChallengeType::Dns01
+        );
+    }
 }

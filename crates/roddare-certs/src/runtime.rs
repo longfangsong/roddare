@@ -66,13 +66,19 @@ pub enum Waited {
 
 impl CertsState {
     pub(crate) fn new(config: ResolvedConfig, volume: Arc<Volume>, client: Client) -> Self {
-        let requested = volume.requested_hosts();
+        let mut requested = BTreeMap::new();
+        for (host, at) in volume.requested_hosts() {
+            let cert_host = acme::certificate_host(&host, &config.acme);
+            let entry = requested.entry(cert_host).or_insert(0);
+            *entry = (*entry).max(at);
+        }
         let mut certs = HashMap::new();
-        let hosts = config
+        let hosts: BTreeSet<String> = config
             .certificates
             .iter()
-            .map(|certificate| certificate.host.clone())
-            .chain(requested.keys().cloned());
+            .map(|certificate| acme::certificate_host(&certificate.host, &config.acme))
+            .chain(requested.keys().cloned())
+            .collect();
         for host in hosts {
             if let Some(pair) = volume.load_cert(&host) {
                 certs.insert(host, pair);
@@ -89,6 +95,11 @@ impl CertsState {
             changed: watch::channel(0u64).0,
             notify: Notify::new(),
         }
+    }
+
+    /// The certificate host for a host a caller wants served.
+    pub fn certificate_host(&self, host: &str) -> String {
+        acme::certificate_host(host, &self.config.acme)
     }
 
     /// The certificate of `host`, if there is one now.
@@ -153,14 +164,16 @@ impl CertsState {
     }
 
     /// A caller asked for `host`'s certificate: it is issued if it is missing,
-    /// and kept renewed while it is asked for.
+    /// and kept renewed while it is asked for. Requests are recorded by the
+    /// certificate host, so hosts sharing one wildcard share its renewal.
     pub fn request(&self, host: &str) -> Result<()> {
+        let host = self.certificate_host(host);
         let now = unix_now();
-        self.requested.lock().unwrap().insert(host.to_string(), now);
-        self.volume.record_request(host, now)?;
+        self.requested.lock().unwrap().insert(host.clone(), now);
+        self.volume.record_request(&host, now)?;
         // Another attempt is about to be made: the last failure no longer
         // speaks for this host.
-        self.failures.lock().unwrap().remove(host);
+        self.failures.lock().unwrap().remove(&host);
         self.notify.notify_one();
         Ok(())
     }
@@ -171,7 +184,7 @@ impl CertsState {
             .config
             .certificates
             .iter()
-            .map(|certificate| certificate.host.clone())
+            .map(|certificate| self.certificate_host(&certificate.host))
             .collect();
         let kept_since = unix_secs(now).saturating_sub(REQUEST_KEEPS.as_secs());
         for (host, asked_at) in self.requested.lock().unwrap().iter() {
@@ -186,8 +199,8 @@ impl CertsState {
     fn log_status(&self) {
         let now = SystemTime::now();
         for certificate in &self.config.certificates {
-            let host = &certificate.host;
-            match self.cert(host) {
+            let host = self.certificate_host(&certificate.host);
+            match self.cert(&host) {
                 Some(pair) if pair.needs_renewal(now) => {
                     log!("certificate for {host}: stored, renewal due");
                 }
@@ -247,7 +260,8 @@ async fn reconcile(state: &CertsState) -> bool {
         }
     }
     for certificate in &state.config.certificates {
-        let Some(pair) = state.cert(&certificate.host) else {
+        let cert_host = state.certificate_host(&certificate.host);
+        let Some(pair) = state.cert(&cert_host) else {
             continue;
         };
         if let Err(e) = state.secrets.write(&certificate.secret, &pair.pem()).await {
@@ -312,6 +326,7 @@ mod tests {
                 directory_url: String::new(),
                 root_cert: None,
                 dns_provider: None,
+                wildcard: crate::config::WildcardMode::Auto,
             },
             token: None,
             certificates,

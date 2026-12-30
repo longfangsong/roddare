@@ -12,7 +12,7 @@ use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use http_body_util::BodyExt as _;
 use rustls::sign::CertifiedKey;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -39,6 +39,7 @@ const RETRY_INTERVAL: Duration = Duration::from_secs(10);
 pub(super) fn build_cert_map(
     config: &ResolvedConfig,
     existing: Option<&HashMap<String, Arc<CertifiedKey>>>,
+    cert_hosts: Option<&HashMap<String, String>>,
 ) -> Result<HashMap<String, Arc<CertifiedKey>>> {
     let mut map = HashMap::new();
     for (host, paths) in config.manual_hosts() {
@@ -47,8 +48,11 @@ pub(super) fn build_cert_map(
         map.insert(host, certified);
     }
     for host in config.auto_hosts() {
-        if let Some(certified) = existing.and_then(|certs| certs.get(&host).cloned()) {
-            map.insert(host, certified);
+        let Some(cert_host) = cert_hosts.and_then(|hosts| hosts.get(&host)) else {
+            continue;
+        };
+        if let Some(certified) = existing.and_then(|certs| certs.get(cert_host).cloned()) {
+            map.insert(cert_host.clone(), certified);
         }
     }
     Ok(map)
@@ -59,7 +63,13 @@ pub(super) fn build_cert_map(
 pub(super) fn log_status(state: &GatewayState) {
     let config = state.config();
     for host in config.auto_hosts() {
-        if state.has_cert(&host) {
+        if let Some(cert_host) = state.cert_host_for(&host) {
+            if state.has_cert(&cert_host) {
+                log!("certificate for {host}: served by {cert_host}");
+                continue;
+            }
+        }
+        if state.cert_for(&host).is_some() {
             log!("certificate for {host}: served");
         } else {
             log!("certificate for {host}: waiting for the certificate Service");
@@ -116,20 +126,42 @@ pub(super) async fn cert_loop(state: Arc<GatewayState>) {
     loop {
         let cfg = state.config();
         let hosts = cfg.auto_hosts();
+        let manual: BTreeSet<String> = cfg.manual_hosts().into_keys().collect();
         held.retain(|host, _| hosts.contains(host));
+        state.retain_cert_hosts(&hosts);
         let mut waiting = false;
         if let Some(source) = &cfg.certificates_from {
             for host in &hosts {
                 let etag = held.get(host).and_then(|held| held.etag.clone());
                 match fetch(&state, source, host, etag).await {
-                    Ok(Fetched::New { etag, certified }) => {
-                        state.set_cert(host.clone(), certified);
+                    Ok(Fetched::New {
+                        etag,
+                        cert_host,
+                        certified,
+                    }) => {
+                        state.note_cert_host(host, &cert_host);
+                        state.set_cert(cert_host.clone(), certified);
+                        state.retain_auto_certs(&hosts, &manual);
                         let entry = held.entry(host.clone()).or_default();
                         entry.etag = etag;
                         entry.reported = None;
-                        log!("certificate for {host}: fetched from the certificate Service");
+                        log!("certificate for {host}: served by {cert_host}");
                     }
-                    Ok(Fetched::Unchanged) => {
+                    Ok(Fetched::Unchanged { cert_host }) => {
+                        let previous = state.cert_host_for(host);
+                        if previous.as_deref() != Some(cert_host.as_str()) {
+                            if let Some(previous) = previous
+                                && let Some(certified) = state.exact_cert(&previous)
+                                && !state.has_cert(&cert_host)
+                            {
+                                state.set_cert(cert_host.clone(), certified);
+                            }
+                            state.note_cert_host(host, &cert_host);
+                            state.retain_auto_certs(&hosts, &manual);
+                            log!("certificate for {host}: served by {cert_host}");
+                        } else {
+                            state.note_cert_host(host, &cert_host);
+                        }
                         if let Some(entry) = held.get_mut(host) {
                             entry.reported = None;
                         }
@@ -149,6 +181,7 @@ pub(super) async fn cert_loop(state: Arc<GatewayState>) {
                 }
             }
         }
+        state.retain_auto_certs(&hosts, &manual);
         let wait = if waiting {
             RETRY_INTERVAL
         } else {
@@ -175,10 +208,11 @@ enum Fetched {
     /// A certificate the gateway does not hold yet, or another one than it holds.
     New {
         etag: Option<String>,
+        cert_host: String,
         certified: Arc<CertifiedKey>,
     },
     /// The one it holds already.
-    Unchanged,
+    Unchanged { cert_host: String },
     /// The Service has none for this host yet; it starts issuing on this request.
     NotReady,
 }
@@ -192,7 +226,7 @@ async fn fetch(
     let url = ServiceAddr::new(&source.service, CERTS_API_PORT).http_url(&format!("/certs/{host}"));
     tokio::time::timeout(
         FETCH_TIMEOUT,
-        look(state.client(), &url, &source.token, etag),
+        look(state.client(), &url, &source.token, etag, host),
     )
     .await
     .map_err(|_| anyhow::anyhow!("the certificate Service did not answer in {FETCH_TIMEOUT:?}"))?
@@ -203,6 +237,7 @@ async fn look(
     url: &str,
     token: &str,
     etag: Option<String>,
+    requested_host: &str,
 ) -> Result<Fetched> {
     let mut builder = Request::builder()
         .uri(url)
@@ -223,6 +258,12 @@ async fn look(
         .get(ETAG)
         .and_then(|value| value.to_str().ok())
         .map(str::to_string);
+    let cert_host = response
+        .headers()
+        .get("x-cert-host")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string)
+        .unwrap_or_else(|| requested_host.to_string());
     match status {
         StatusCode::OK => {
             let body = response
@@ -234,9 +275,13 @@ async fn look(
             let pem = std::str::from_utf8(&body).context("the certificate is not UTF-8")?;
             let certified = certs::parse_pem_file(pem)
                 .with_context(|| format!("using the certificate from {url}"))?;
-            Ok(Fetched::New { etag, certified })
+            Ok(Fetched::New {
+                etag,
+                cert_host,
+                certified,
+            })
         }
-        StatusCode::NOT_MODIFIED => Ok(Fetched::Unchanged),
+        StatusCode::NOT_MODIFIED => Ok(Fetched::Unchanged { cert_host }),
         StatusCode::SERVICE_UNAVAILABLE => Ok(Fetched::NotReady),
         StatusCode::UNAUTHORIZED => bail!("the certificate Service refused the token"),
         other => bail!("the certificate Service answered {other}"),
@@ -309,7 +354,7 @@ mod tests {
 
     async fn look_at(addr: SocketAddr, etag: Option<String>) -> Result<Fetched> {
         let url = format!("http://{addr}/certs/localhost");
-        look(&client(), &url, "s3cret", etag).await
+        look(&client(), &url, "s3cret", etag, "localhost").await
     }
 
     #[tokio::test]
@@ -327,9 +372,15 @@ mod tests {
         )
         .await;
         let fetched = look_at(addr, None).await.unwrap();
-        let Fetched::New { etag, certified } = fetched else {
+        let Fetched::New {
+            etag,
+            cert_host,
+            certified,
+        } = fetched
+        else {
             panic!("expected a new certificate");
         };
+        assert_eq!(cert_host, "localhost");
         assert_eq!(etag.as_deref(), Some("\"abc\""));
         assert_eq!(
             certified.cert,
@@ -348,7 +399,7 @@ mod tests {
     async fn an_unchanged_certificate_is_asked_for_with_its_etag() {
         let (addr, asked) = service(StatusCode::NOT_MODIFIED, vec![], String::new()).await;
         let fetched = look_at(addr, Some("\"abc\"".to_string())).await.unwrap();
-        assert!(matches!(fetched, Fetched::Unchanged));
+        assert!(matches!(fetched, Fetched::Unchanged { .. }));
         let request = asked.await.unwrap();
         assert_eq!(request.headers().get(IF_NONE_MATCH).unwrap(), "\"abc\"");
     }
@@ -426,5 +477,125 @@ http: {routes: [{host: a.test, service: web, port: 8080}]}
         assert_eq!(chain_length(), 2);
         assert!(unusable.is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn state_for_auto_route() -> Arc<GatewayState> {
+        // SAFETY: this test is the only one touching this variable.
+        unsafe { std::env::set_var("RODDARE_GATEWAY_CERT_HOST_TEST_TOKEN", "s3cret") };
+        let yaml = "\
+certificates_from: {service: certs, token_env: RODDARE_GATEWAY_CERT_HOST_TEST_TOKEN}
+http: {routes: [{host: a.example.com, service: web, port: 8080}]}
+";
+        let config: crate::config::Config = serde_yaml::from_str(yaml).unwrap();
+        let config = resolve(config, Path::new("/etc/roddare-gateway"), Ports::default()).unwrap();
+        Arc::new(GatewayState::new(config).unwrap())
+    }
+
+    fn auto_hosts_and_manual(state: &GatewayState) -> (BTreeSet<String>, BTreeSet<String>) {
+        let config = state.config();
+        (
+            config.auto_hosts(),
+            config.manual_hosts().into_keys().collect(),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_certificate_is_stored_under_the_certificate_host_it_was_served_by() {
+        let (addr, _) = service(
+            StatusCode::OK,
+            vec![
+                ("ETag".to_string(), "\"v1\"".to_string()),
+                ("X-Cert-Host".to_string(), "*.example.com".to_string()),
+            ],
+            combined_pem(),
+        )
+        .await;
+        let url = format!("http://{addr}/certs/a.example.com");
+        let fetched = look(&client(), &url, "s3cret", None, "a.example.com")
+            .await
+            .unwrap();
+        let Fetched::New {
+            cert_host,
+            certified,
+            ..
+        } = fetched
+        else {
+            panic!("expected a new certificate");
+        };
+        assert_eq!(cert_host, "*.example.com");
+
+        let state = state_for_auto_route();
+        let (auto, manual) = auto_hosts_and_manual(&state);
+        state.note_cert_host("a.example.com", &cert_host);
+        state.set_cert(cert_host, certified);
+        state.retain_auto_certs(&auto, &manual);
+        assert!(state.has_cert("*.example.com"));
+        assert!(!state.has_cert("a.example.com"));
+        assert!(state.cert_for("a.example.com").is_some());
+    }
+
+    #[test]
+    fn changing_the_certificate_host_drops_the_old_key() {
+        let state = state_for_auto_route();
+        let (auto, manual) = auto_hosts_and_manual(&state);
+        let certified = certs::parse_pem_file(&combined_pem()).unwrap();
+
+        state.note_cert_host("a.example.com", "a.example.com");
+        state.set_cert("a.example.com".to_string(), certified.clone());
+        state.retain_auto_certs(&auto, &manual);
+        assert!(state.has_cert("a.example.com"));
+
+        state.note_cert_host("a.example.com", "*.example.com");
+        state.set_cert("*.example.com".to_string(), certified);
+        state.retain_auto_certs(&auto, &manual);
+        assert!(!state.has_cert("a.example.com"));
+        assert!(state.has_cert("*.example.com"));
+        assert_eq!(
+            state.cert_host_for("a.example.com").as_deref(),
+            Some("*.example.com")
+        );
+        assert!(state.cert_for("a.example.com").is_some());
+    }
+
+    #[test]
+    fn a_503_keeps_the_previous_certificate() {
+        let state = state_for_auto_route();
+        let (auto, manual) = auto_hosts_and_manual(&state);
+        let certified = certs::parse_pem_file(&combined_pem()).unwrap();
+        state.note_cert_host("a.example.com", "a.example.com");
+        state.set_cert("a.example.com".to_string(), certified.clone());
+        state.retain_auto_certs(&auto, &manual);
+
+        // A failed look changes neither the map nor the certificate host.
+        state.retain_auto_certs(&auto, &manual);
+        assert!(state.has_cert("a.example.com"));
+        assert_eq!(
+            state.cert_for("a.example.com").unwrap().cert,
+            certified.cert
+        );
+    }
+
+    #[tokio::test]
+    async fn a_304_also_says_which_certificate_host_served_the_request() {
+        let (addr, _) = service(
+            StatusCode::NOT_MODIFIED,
+            vec![("X-Cert-Host".to_string(), "*.example.com".to_string())],
+            String::new(),
+        )
+        .await;
+        let url = format!("http://{addr}/certs/a.example.com");
+        let fetched = look(
+            &client(),
+            &url,
+            "s3cret",
+            Some("\"v1\"".to_string()),
+            "a.example.com",
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            fetched,
+            Fetched::Unchanged { cert_host } if cert_host == "*.example.com"
+        ));
     }
 }

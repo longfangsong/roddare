@@ -1,6 +1,7 @@
 """How a scenario runs the certificate Service: the image it runs from, the
 configuration it is given, and waiting for what it writes."""
 
+import json
 import os
 from pathlib import Path
 from typing import List, Optional
@@ -31,6 +32,9 @@ def run(
     ca_cert: Path,
     certificates: List[dict],
     token_secret: Optional[str] = None,
+    challenge: str = "http-01",
+    dns_present: Optional[List[str]] = None,
+    dns_cleanup: Optional[List[str]] = None,
     extra: Optional[List[str]] = None,
 ) -> None:
     """Declare the certificate Service with a Volume of its own at
@@ -39,11 +43,18 @@ def run(
     lines = [
         "acme:",
         "  email: ops@example.com",
-        "  challenge: http-01",
+        f"  challenge: {challenge}",
         "  storage_dir: /var/lib/roddare-certs",
         f"  directory_url: {directory_url}",
         "  root_cert: /etc/roddare-certs/ca.pem",
     ]
+    if dns_present and dns_cleanup:
+        lines += [
+            "  dns_provider:",
+            "    type: exec",
+            f"    present: {json.dumps(dns_present)}",
+            f"    cleanup: {json.dumps(dns_cleanup)}",
+        ]
     if token_secret:
         lines += ["api:", "  token_env: CERTS_TOKEN"]
     if certificates:
