@@ -3,6 +3,7 @@
 //! reach the Coordinator on this Machine's bridge gateways (ADR 0008).
 
 use super::{CoordinatorAppService, CoordinatorAppServiceRef, router, state_file};
+use crate::infra::access_key_file;
 use crate::infra::network;
 use crate::infra::random::random_token;
 use crate::infra::tls::TlsListener;
@@ -49,6 +50,7 @@ pub async fn start(cfg: Config) -> Result<LocalAccess> {
         let key = random_token()?;
         desired.create_access_key("default".to_string(), &key)?;
         state_file::save(&state_path, &desired).await?;
+        access_key_file::save_initial(&state_path, &key)?;
         println!("Access key 'default': {key}");
     }
 

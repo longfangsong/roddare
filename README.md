@@ -101,7 +101,7 @@ itself). See `docs/prd/0002-machine-ports.md`.
 For the official ingress gateway (HTTP/HTTPS by domain, TLS/ACME, raw TCP/UDP),
 see `docs/gateway.md` and `crates/roddare-gateway/config.example.yaml`.
 
-The command line is only a client of the Coordinator's HTTP/JSON API, so everything it does is available programmatically from day one. Point clients at a remote cluster with `--coordinator <addr>` or `RODDARE_COORDINATOR`.
+The command line is only a client of the Coordinator's HTTP/JSON API, so everything it does is available programmatically from day one. Point clients at a remote cluster with `--coordinator <addr>` or `RODDARE_COORDINATOR`; on the Coordinator's own Machine, the CLI reads the Access key the Coordinator saved automatically.
 
 ## Testing
 
