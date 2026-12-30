@@ -50,16 +50,11 @@ pub async fn start(cfg: Config) -> Result<LocalAccess> {
         let key = random_token()?;
         desired.create_access_key("default".to_string(), &key)?;
         state_file::save(&state_path, &desired).await?;
-        println!("Access key 'default': {key}");
         // The standard local key file is what the install script's service and a
         // local command line read; a Machine that will not let the Coordinator
-        // write it still runs, its commands just have to be told the key.
-        if let Err(e) = access_key_file::save(&key) {
-            eprintln!(
-                "roddare: could not save the Access key to {}: {e:#}; pass --access-key or set RODDARE_ACCESS_KEY_FILE",
-                access_key_file::path().display()
-            );
-        }
+        // write it is not a Machine whose Access key anyone can find.
+        access_key_file::save(&key)?;
+        println!("Access key 'default': {key}");
     }
 
     let port = listen.port();

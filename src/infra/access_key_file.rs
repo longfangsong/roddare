@@ -35,6 +35,15 @@ fn read_from(path: &Path) -> Option<String> {
 }
 
 fn write_to(path: &Path, key: &str) -> Result<()> {
+    write_key(path, key).with_context(|| {
+        format!(
+            "writing Access key file {} (set RODDARE_ACCESS_KEY_FILE to write it elsewhere)",
+            path.display()
+        )
+    })
+}
+
+fn write_key(path: &Path, key: &str) -> Result<()> {
     if let Some(parent) = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -43,8 +52,8 @@ fn write_to(path: &Path, key: &str) -> Result<()> {
             .with_context(|| format!("creating directory {}", parent.display()))?;
     }
     // The install script's service reads this file as a systemd EnvironmentFile.
-    write_private(path, format!("RODDARE_ACCESS_KEY={key}\n").as_bytes())
-        .with_context(|| format!("writing Access key file {}", path.display()))
+    write_private(path, format!("RODDARE_ACCESS_KEY={key}\n").as_bytes())?;
+    Ok(())
 }
 
 /// Parse `RODDARE_ACCESS_KEY=...`, ignoring blank lines and comments.
