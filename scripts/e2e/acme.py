@@ -96,6 +96,8 @@ class AcmeServer:
         # Where the HTTP-01 challenge is fetched from: the Instance's address.
         self.challenge: Optional[Tuple[str, int]] = None
         self.challenge_ready = threading.Event()
+        # Where an exec DNS provider records the TXT values it published.
+        self.dns_records: Optional[Path] = None
         self.server = None
         self.thread = None
 
@@ -122,6 +124,10 @@ class AcmeServer:
         """Where the CA fetches `/.well-known/acme-challenge/`."""
         self.challenge = (address, port)
         self.challenge_ready.set()
+
+    def serve_dns_records_at(self, path: Path) -> None:
+        """The file the exec DNS provider writes TXT records to."""
+        self.dns_records = path
 
     # ---- the orders, authorizations and challenges --------------------------
 
@@ -156,24 +162,29 @@ class AcmeServer:
         return {
             "identifier": {"type": "dns", "value": order["host"]},
             "status": "valid" if order["status"] != "pending" else "pending",
-            "challenges": [self.challenge_of(id)],
+            "challenges": [
+                self.challenge_of(id, "http-01"),
+                self.challenge_of(id, "dns-01"),
+            ],
             "expires": "2030-01-01T00:00:00Z",
         }
 
-    def challenge_of(self, id: int) -> dict:
+    def challenge_of(self, id: int, kind: str = "http-01") -> dict:
         order = self.orders[id]
         valid = order["status"] != "pending"
         return {
-            "type": "http-01",
-            "url": f"{self.base}/challenge/{id}",
+            "type": kind,
+            "url": f"{self.base}/challenge/{id}/{kind}",
             "token": order["token"],
             "status": "valid" if valid else "pending",
         }
 
-    def validate(self, id: int) -> None:
-        """Check the HTTP-01 challenge the way a CA does, and answer whether it
-        was met."""
+    def validate(self, id: int, kind: str = "http-01") -> None:
+        """Check the challenge the way a CA does, and answer whether it was met."""
         order = self.orders[id]
+        if kind == "dns-01":
+            self._validate_dns(order)
+            return
         if not self.challenge_ready.wait(timeout=60):
             harness.fail("the scenario never said where the challenge is served")
         address, port = self.challenge
@@ -197,6 +208,30 @@ class AcmeServer:
         if response is None or response.status != 200 or not body.startswith(f"{token}."):
             order["status"] = "invalid"
             order["error"] = f"http-01 for {order['host']} was answered with {body!r}"
+            return
+        order["status"] = "ready"
+
+    def _validate_dns(self, order: dict) -> None:
+        """Check that the DNS provider published a TXT record for the host."""
+        host = order["host"]
+        domain = host[2:] if host.startswith("*.") else host
+        record_name = f"_acme-challenge.{domain}"
+        if self.dns_records is None:
+            order["status"] = "invalid"
+            order["error"] = f"dns-01 for {host}: no DNS records file was configured"
+            return
+        try:
+            lines = self.dns_records.read_text().splitlines()
+        except OSError:
+            lines = []
+        published = []
+        for line in lines:
+            fields = line.split(None, 1)
+            if len(fields) == 2 and fields[0] == record_name and fields[1].strip():
+                published.append(fields[1].strip())
+        if not published:
+            order["status"] = "invalid"
+            order["error"] = f"dns-01 for {host}: no TXT record at {record_name}"
             return
         order["status"] = "ready"
 
@@ -254,9 +289,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif path.startswith("/authz/"):
             self.reply(200, self.acme.authorization(int(path.rsplit("/", 1)[1])))
         elif path.startswith("/challenge/"):
-            id = int(path.rsplit("/", 1)[1])
-            self.acme.validate(id)
-            self.reply(200, self.acme.challenge_of(id))
+            parts = path.split("/")
+            id = int(parts[2])
+            kind = parts[3] if len(parts) > 3 else "http-01"
+            self.acme.validate(id, kind)
+            self.reply(200, self.acme.challenge_of(id, kind))
         elif path.startswith("/finalize/"):
             id = int(path.rsplit("/", 1)[1])
             self.acme.finalize(id, data["csr"])

@@ -18,7 +18,7 @@ use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
 use rustls::server::ResolvesServerCert;
 use rustls::sign::CertifiedKey;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::error::Error;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -42,6 +42,8 @@ struct Rejected {
 pub struct GatewayState {
     config: RwLock<Arc<ResolvedConfig>>,
     certs: CertMap,
+    /// The certificate host each requested route host is served by.
+    cert_hosts: RwLock<HashMap<String, String>>,
     client: HttpClient,
     tls: TlsAcceptor,
     cert_notify: Notify,
@@ -50,7 +52,9 @@ pub struct GatewayState {
 
 impl GatewayState {
     pub fn new(config: ResolvedConfig) -> Result<Self> {
-        let certs: CertMap = Arc::new(RwLock::new(certificates::build_cert_map(&config, None)?));
+        let certs: CertMap = Arc::new(RwLock::new(certificates::build_cert_map(
+            &config, None, None,
+        )?));
         let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let resolver = Arc::new(SniResolver {
             certs: certs.clone(),
@@ -64,6 +68,7 @@ impl GatewayState {
         Ok(GatewayState {
             config: RwLock::new(Arc::new(config)),
             certs,
+            cert_hosts: RwLock::new(HashMap::new()),
             client,
             tls: TlsAcceptor::from(Arc::new(tls_config)),
             cert_notify: Notify::new(),
@@ -76,6 +81,11 @@ impl GatewayState {
     }
 
     pub fn set_config(&self, config: ResolvedConfig, certs: HashMap<String, Arc<CertifiedKey>>) {
+        let auto_hosts = config.auto_hosts();
+        self.cert_hosts
+            .write()
+            .unwrap()
+            .retain(|host, _| auto_hosts.contains(host));
         *self.config.write().unwrap() = Arc::new(config);
         *self.certs.write().unwrap() = certs;
     }
@@ -84,13 +94,65 @@ impl GatewayState {
         self.certs.read().unwrap().clone()
     }
 
+    pub fn cert_hosts_snapshot(&self) -> HashMap<String, String> {
+        self.cert_hosts.read().unwrap().clone()
+    }
+
+    pub fn cert_host_for(&self, host: &str) -> Option<String> {
+        self.cert_hosts.read().unwrap().get(host).cloned()
+    }
+
+    pub fn note_cert_host(&self, request_host: &str, cert_host: &str) {
+        self.cert_hosts
+            .write()
+            .unwrap()
+            .insert(request_host.to_string(), cert_host.to_string());
+    }
+
+    pub fn retain_cert_hosts(&self, auto_hosts: &BTreeSet<String>) {
+        self.cert_hosts
+            .write()
+            .unwrap()
+            .retain(|host, _| auto_hosts.contains(host));
+    }
+
+    /// Keep the certificates of the current automatic hosts and the manual
+    /// hosts, dropping any key no request points to any more.
+    pub fn retain_auto_certs(
+        &self,
+        auto_hosts: &BTreeSet<String>,
+        manual_hosts: &BTreeSet<String>,
+    ) {
+        let desired: std::collections::HashSet<String> = {
+            let cert_hosts = self.cert_hosts.read().unwrap();
+            auto_hosts
+                .iter()
+                .map(|host| {
+                    cert_hosts
+                        .get(host)
+                        .cloned()
+                        .unwrap_or_else(|| host.clone())
+                })
+                .collect()
+        };
+        self.certs
+            .write()
+            .unwrap()
+            .retain(|key, _| desired.contains(key) || manual_hosts.contains(key));
+    }
+
     /// The certificate a client asking for `host` is served, a wildcard's
     /// included.
     pub fn cert_for(&self, host: &str) -> Option<Arc<CertifiedKey>> {
         lookup_cert(&self.certs.read().unwrap(), host)
     }
 
-    /// Whether there is a certificate for exactly this route host.
+    /// The certificate stored under exactly this key.
+    pub fn exact_cert(&self, host: &str) -> Option<Arc<CertifiedKey>> {
+        self.certs.read().unwrap().get(host).cloned()
+    }
+
+    /// Whether there is a certificate for exactly this key.
     pub fn has_cert(&self, host: &str) -> bool {
         self.certs.read().unwrap().contains_key(host)
     }
@@ -204,7 +266,8 @@ async fn apply_config(
     new_config: ResolvedConfig,
 ) -> Result<()> {
     let existing = state.certs_snapshot();
-    let new_certs = certificates::build_cert_map(&new_config, Some(&existing))?;
+    let cert_hosts = state.cert_hosts_snapshot();
+    let new_certs = certificates::build_cert_map(&new_config, Some(&existing), Some(&cert_hosts))?;
     let prepared = listeners.prepare(&new_config).await?;
     state.set_config(new_config.clone(), new_certs);
     listeners.commit(prepared, state);

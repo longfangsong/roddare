@@ -17,7 +17,7 @@ use axum::extract::{Path, State as AxumState};
 use axum::http::header::{
     AUTHORIZATION, CONTENT_TYPE, ETAG, IF_NONE_MATCH, RETRY_AFTER, WWW_AUTHENTICATE,
 };
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, HeaderName, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -26,6 +26,10 @@ use std::time::Duration;
 
 /// Where a host's certificate is fetched: `GET /certs/<host>`.
 pub const PATH: &str = "/certs/{host}";
+
+/// The certificate host the answer is for: the requested host itself, or a
+/// wildcard the certificate Service chose for it.
+const X_CERT_HOST: HeaderName = HeaderName::from_static("x-cert-host");
 
 /// How long a request for a host without a certificate waits for the issuance to
 /// finish before it is answered "not ready". HTTP-01 takes seconds; DNS-01 can
@@ -55,12 +59,13 @@ pub async fn get_cert(
                 .into_response();
         }
     };
-    if let Err(e) = state.request(&host) {
+    let cert_host = state.certificate_host(&host);
+    if let Err(e) = state.request(&cert_host) {
         log!("cannot record the request for {host}: {e:#}");
     }
-    let pair = match state.cert(&host) {
+    let pair = match state.cert(&cert_host) {
         Some(pair) => pair,
-        None => match state.wait_for_cert(&host, ISSUANCE_WAIT).await {
+        None => match state.wait_for_cert(&cert_host, ISSUANCE_WAIT).await {
             Waited::Ready(pair) => pair,
             Waited::Failed(reason) => {
                 return (
@@ -91,13 +96,18 @@ pub async fn get_cert(
                 .any(|tag| tag.trim() == etag || tag.trim() == "*")
         });
     if held {
-        return (StatusCode::NOT_MODIFIED, [(ETAG, etag)]).into_response();
+        return (
+            StatusCode::NOT_MODIFIED,
+            [(ETAG, etag), (X_CERT_HOST, cert_host)],
+        )
+            .into_response();
     }
     (
         StatusCode::OK,
         [
             (CONTENT_TYPE, "application/x-pem-file".to_string()),
             (ETAG, etag),
+            (X_CERT_HOST, cert_host),
         ],
         pem,
     )
@@ -142,17 +152,32 @@ mod tests {
     /// A state whose Volume is a fresh directory, returned so the test can
     /// remove it.
     fn state(name: &str, token: Option<&str>) -> (Arc<CertsState>, PathBuf) {
+        state_with(name, token, ChallengeMode::Auto, false)
+    }
+
+    fn state_with(
+        name: &str,
+        token: Option<&str>,
+        challenge: ChallengeMode,
+        dns: bool,
+    ) -> (Arc<CertsState>, PathBuf) {
         let dir =
             std::env::temp_dir().join(format!("roddare-certs-api-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let config = ResolvedConfig {
             acme: ResolvedAcme {
                 email: None,
-                challenge: ChallengeMode::Auto,
+                challenge,
                 storage_dir: dir.clone(),
                 directory_url: String::new(),
                 root_cert: None,
-                dns_provider: None,
+                dns_provider: dns.then(|| {
+                    crate::config::ResolvedDnsProvider::Exec(crate::config::ExecHooks {
+                        present: vec!["true".to_string()],
+                        cleanup: vec!["true".to_string()],
+                    })
+                }),
+                wildcard: crate::config::WildcardMode::Auto,
             },
             token: token.map(str::to_string),
             certificates: Vec::new(),
@@ -162,6 +187,16 @@ mod tests {
             Arc::new(CertsState::new(config, volume, Client::at("127.0.0.1:1"))),
             dir,
         )
+    }
+
+    fn cert_host_of(response: &Response) -> String {
+        response
+            .headers()
+            .get(&X_CERT_HOST)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string()
     }
 
     fn bearer(token: &str) -> HeaderMap {
@@ -298,6 +333,45 @@ mod tests {
         let renewed = get(&state, "hy.example.com", conditional).await;
         assert_eq!(status(&renewed), StatusCode::OK);
         assert_ne!(etag_of(&renewed), etag);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[tokio::test]
+    async fn a_host_is_answered_with_the_certificate_host_it_maps_to() {
+        let (state, dir) = state_with("wildcard", Some("s3cret"), ChallengeMode::Auto, true);
+        state.set_cert("*.example.com", pair(LOCALHOST, LOCALHOST_KEY));
+        let first = get(&state, "a.example.com", bearer("s3cret")).await;
+        assert_eq!(status(&first), StatusCode::OK);
+        assert_eq!(cert_host_of(&first), "*.example.com");
+
+        let mut conditional = bearer("s3cret");
+        conditional.insert(IF_NONE_MATCH, etag_of(&first).parse().unwrap());
+        let second = get(&state, "a.example.com", conditional).await;
+        assert_eq!(status(&second), StatusCode::NOT_MODIFIED);
+        assert_eq!(cert_host_of(&second), "*.example.com");
+
+        // Two hosts sharing the wildcard share its requested record.
+        let other = get(&state, "b.example.com", bearer("s3cret")).await;
+        assert_eq!(status(&other), StatusCode::OK);
+        assert_eq!(cert_host_of(&other), "*.example.com");
+        assert_eq!(
+            state.asked_hosts().into_keys().collect::<Vec<_>>(),
+            vec!["*.example.com".to_string()]
+        );
+
+        // An explicit wildcard is itself.
+        let explicit = get(&state, "*.example.com", bearer("s3cret")).await;
+        assert_eq!(status(&explicit), StatusCode::OK);
+        assert_eq!(cert_host_of(&explicit), "*.example.com");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_01_answers_with_the_requested_host() {
+        let (state, dir) = state_with("exact", Some("s3cret"), ChallengeMode::Auto, false);
+        state.set_cert("a.example.com", pair(LOCALHOST, LOCALHOST_KEY));
+        let response = get(&state, "a.example.com", bearer("s3cret")).await;
+        assert_eq!(status(&response), StatusCode::OK);
+        assert_eq!(cert_host_of(&response), "a.example.com");
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -10,7 +10,9 @@ base_domain: apps.example.com
 
 # Where the certificates of `tls: auto` routes come from: the certificate Service
 # (docs/certs.md) and the shared token to ask it with. Without this section only
-# `tls: off` and manual certificates are possible.
+# `tls: off` and manual certificates are possible. The certificate Service may
+# answer with a wildcard certificate (X-Cert-Host: *.example.com) covering
+# several route hosts; the gateway stores it under that certificate host.
 certificates_from:
   service: certs
   token_env: CERTS_TOKEN

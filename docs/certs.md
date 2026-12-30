@@ -42,12 +42,15 @@
 
 - `acme.email`：ACME 账户的联系地址，CA 会在证书快到期时写信到这里。
 - `acme.challenge`：`auto` 时配置了 `dns_provider` 就用 DNS-01，否则用 HTTP-01；也可以写 `http-01` / `dns-01` 强制指定。通配符域名只能用 DNS-01。
+- `acme.wildcard`：`auto`（默认）或 `off`。`auto` 时，若解析出的挑战是 DNS-01（配了 `dns_provider` 或 `challenge: dns-01`），`a.example.com` 这类父域至少两层的 host 会映射到证书 host `*.example.com`；只有 HTTP-01 时用 host 本身。`off` 总是用 host 本身。`*.example.com` 已显式写通配符时保持不变；`example.com`（父域只有一层）和 `localhost` 也保持原样。
 - `acme.storage_dir`：默认 `/var/lib/roddare-certs`，应当是 Volume 的挂载路径。
 - `acme.directory_url`：默认 Let's Encrypt 生产环境。
 - `acme.root_cert`：额外信任的 CA 证书（PEM），用于不在镜像根证书里的 ACME 服务器（如测试 CA）。
 - `acme.dns_provider`：`dynu`（`api_key_env` 或 `api_key_file`）或 `exec`（`present` / `cleanup` 命令，环境变量 `RODDARE_DNS_DOMAIN`、`RODDARE_DNS_RECORD_NAME`、`RODDARE_DNS_RECORD_VALUE`），与网关的写法相同。
 - `api.token_env`：取证书 API 的共享 token 所在的环境变量。没有 `api` 这一段时不启用这个 API。
-- `certificates`：`host` 和 `secret` 的列表。`host` 或 `secret` 重复时拒绝配置。
+- `certificates`：`host` 和 `secret` 的列表。`host` 或 `secret` 重复时拒绝配置。显式写通配符 `host`（如 `*.example.com`）而没有 DNS provider 时，配置期就拒绝。
+
+证书按**证书 host**（上面映射后的 host，可能是 `*.parent`）签发、保存和续期；多个 `certificates` 条目映射到同一个证书 host 时只签一次，并分别写入各自的 Secret。Secret 里因此可能放的是通配符证书，泄露范围覆盖该父域下的所有名字；不想要更大的范围就设 `acme.wildcard: off`。
 
 续期时机：证书剩余有效期不足 1/3 时续期（90 天证书约 60 天后），与网关一致。
 
@@ -101,11 +104,12 @@ GET /certs/<host>
 Authorization: Bearer <token>
 ```
 
-- 返回 `200`，`Content-Type: application/x-pem-file`，内容是证书链在前、私钥在后的 PEM，带 `ETag`。
-- 请求带 `If-None-Match: <ETag>` 而证书没变时返回 `304`，不带内容。
+- 请求路径里的 `<host>` 是**要服务的 host**。证书服务按自己的 `acme.wildcard` 和能力决定证书 host，并在 `200` 和 `304` 响应里带 `X-Cert-Host: <证书 host>`（没有通配符时就是请求的 host）。例如 DNS-01 + `wildcard: auto` 下，`GET /certs/a.example.com` 会返回 `X-Cert-Host: *.example.com`。`GET /certs/*.example.com` 仍然可用，等价于显式要通配符。
+- 返回 `200`，`Content-Type: application/x-pem-file`，内容是证书链在前、私钥在后的 PEM，带 `ETag` 和 `X-Cert-Host`。
+- 请求带 `If-None-Match: <ETag>` 而证书没变时返回 `304`，不带内容，仍带 `X-Cert-Host`。
 - 这个域名还没有证书时，请求会等到签发完成（最多 30 秒）再回答：签发好了就是 `200`；还没好或签发失败返回 `503`，带 `Retry-After`，响应体说明原因。签发在后台继续，之后再来即可拿到。
 - token 不对返回 `401`。
-- 第一次被请求的域名由 API 触发签发，并从此持续续期：最后一次请求之后 7 天内仍然续期，之后不再续期（证书仍会保存和返回）。
+- 第一次被请求的域名由 API 触发签发，并从此持续续期：最后一次请求之后 7 天内仍然续期，之后不再续期（证书仍会保存和返回）。请求、续期和 Volume 里的记录都按证书 host 记账，所以 `a.example.com` 和 `b.example.com` 映射到同一个 `*.example.com` 时共享同一份续期。
 - API 的域名不需要写在 `certificates` 里，也不会写入 Secret。
 
 集群内的地址是 `http://certs.roddare:80/certs/<host>`（把 Service 命名为 `certs` 时）。
