@@ -114,6 +114,13 @@ mod tests {
     #[tokio::test]
     async fn the_certificate_api_answers_when_a_token_is_configured() {
         let (state, dir) = state("api", Some("s3cret"));
+        state.set_cert(
+            "hy.example.com",
+            crate::certs::PemPair {
+                cert: include_str!("../tests/fixtures/localhost.crt").to_string(),
+                key: include_str!("../tests/fixtures/localhost.key").to_string(),
+            },
+        );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(serve(state, listener));
@@ -129,8 +136,8 @@ mod tests {
             .unwrap();
         let mut response = String::new();
         stream.read_to_string(&mut response).await.unwrap();
-        // The host was recorded and is not issued yet.
-        assert!(response.contains("503"), "{response}");
+        assert!(response.contains("200"), "{response}");
+        assert!(response.contains("BEGIN CERTIFICATE"), "{response}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

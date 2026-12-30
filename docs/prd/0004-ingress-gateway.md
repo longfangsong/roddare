@@ -25,9 +25,11 @@ The gateway takes outside traffic and routes it to **Services** by name:
 - Raw TCP and UDP traffic is routed by the port the gateway listens on.
 - TCP traffic carrying TLS is routed by HostSNI, and TLS is terminated at the gateway.
 
-Certificates are issued and renewed automatically; the operator may also supply certificates by hand. The operator declares the routes in a YAML configuration file kept in a **Volume**, which the gateway watches and applies as it changes. Because a **Service** mounting a **Volume** is a **Pinned Service**, the gateway is pinned to that **Volume**'s **Machine**; the operator chooses the **Machine** by creating the **Volume** there. The operator points the domains at the gateway's address and makes ports 80 and 443 reachable from outside.
+Certificates for automatic HTTPS come from the certificate **Service** (ADR 0015): the gateway names it in `certificates_from`, asks it for the certificate of every `tls: auto` route, and swaps in a renewed one without restarting. The operator may also supply certificates by hand. The operator declares the routes in a YAML configuration file, which the gateway watches and applies as it changes. The gateway needs no **Volume** of its own, so it is not a **Pinned Service** unless the operator keeps its configuration or manual certificates in one. The operator points the domains at the gateway's address and makes ports 80 and 443 reachable from outside.
 
-The gateway also supports a pre-set n-level `base_domain`: a route with `subdomain: true` generates `<service>.<base_domain>`. The operator owns every DNS record, and the gateway only writes `_acme-challenge` TXT records for DNS-01. Dynu is built in for DNS-01, and a generic `exec` hook lets operators add any other DNS service without recompiling. Routes forward to Services through the cluster's own DNS names, so a target Service's move is followed automatically.
+The gateway also supports a pre-set n-level `base_domain`: a route with `subdomain: true` generates `<service>.<base_domain>`. The operator owns every DNS record. Routes forward to Services through the cluster's own DNS names, so a target Service's move is followed automatically.
+
+The gateway holds no ACME code. HTTP-01 is ordinary routing: the operator routes `/.well-known/acme-challenge/` of every domain to the certificate **Service** (`host: "*"` with a `path`), which answers the challenge. Issuance, renewal, DNS providers and the CA account are the certificate **Service**'s (`docs/certs.md`).
 
 ## User Stories
 
@@ -52,12 +54,14 @@ The gateway also supports a pre-set n-level `base_domain`: a route with `subdoma
 
 ### TLS
 
-14. As an operator, I want the gateway to obtain certificates for my domains automatically, so that I do not issue and renew them by hand.
-15. As an operator, I want certificates renewed automatically before they expire, so that renewals need no attention.
-16. As an operator, I want HTTP-01 as the default way of proving I control a domain when no DNS provider is configured, so that a reachable port 80 is enough.
-17. As an operator, I want DNS-01 as an option, with DNS credentials read from an environment variable or a file in the gateway's **Volume**, so that domains behind a proxy or on port 80 can still get certificates (Secrets are not implemented yet).
+14. As an operator, I want the gateway to obtain certificates for my domains automatically from the certificate **Service**, so that I do not issue and renew them by hand.
+15. As an operator, I want a renewed certificate to be served without restarting the gateway, so that a renewal does not cut connections.
+16. As an operator, I want the HTTP-01 challenge path to reach the certificate **Service** through an ordinary route, so that the gateway needs no ACME of its own and a backend can prove a domain the same way.
+17. As an operator, I want DNS-01 handled by the certificate **Service**, so that domains behind a proxy or on port 80 can still get certificates.
 18. As an operator, I want to supply a certificate and key by hand, so that I can use certificates obtained elsewhere.
-19. As an operator, I want certificate acquisition failures to be visible to me, so that I notice a domain that never got its certificate.
+19. As an operator, I want certificate failures to be visible to me, so that I notice a domain that never got its certificate.
+20. As an operator, I want a `tls: auto` route without `certificates_from` to be refused with a reason, so that I notice the missing certificate **Service** at once.
+21. As an operator, I want the gateway to keep serving the certificates it holds while the certificate **Service** is down, so that an outage of one does not become an outage of every domain.
 
 ### Raw TCP and UDP
 
@@ -72,32 +76,32 @@ The gateway also supports a pre-set n-level `base_domain`: a route with `subdoma
 ### Declaring routes
 
 27. As an operator, I want to declare all routes in one declarative configuration file, so that they live in version control and are reviewed like any other declaration.
-28. As an operator, I want the file to live in a **Volume**, so that it survives restarts and is edited like other configuration.
+28. As an operator, I want the file to live in a **Declared File** or a **Volume**, so that it survives restarts and is edited like other configuration.
 29. As an operator, I want the gateway to apply changes to the file without being restarted, so that changing a route does not interrupt other traffic.
 30. As an operator, I want a route to name its target **Service** and port, so that the declaration is the same for every **Service** regardless of where it runs.
 31. As an operator, I want an invalid configuration to be reported with a reason and the previous routes to keep serving, so that a typo does not take the gateway down.
 32. As an operator, I want a web interface for routes in the future, so that I can change them without editing a file.
 33. As an operator, I want to pre-set an n-level base domain and turn on `subdomain: true` on a route to generate `<service>.<base_domain>`, so that I do not type each hostname by hand.
 34. As an operator, I want the generated subdomain's DNS records to remain mine, so that the gateway never edits my zone unasked.
-35. As an operator, I want Dynu built in for DNS-01, so that my Dynu DDNS domain works with Let's Encrypt out of the box.
-36. As an operator, I want a generic `exec` DNS provider hook (present/cleanup commands), so that I can use any other DNS service without recompiling the gateway.
-37. As an operator, I want a route's `tls` to default to automatic issuance, with `off` and manual certificate options, so that the common case needs no extra configuration.
+35. As an operator, I want to route one path of every domain to one **Service**, so that the certificate **Service**'s challenge path needs one route and not one per domain.
+36. As an operator, I want a route's `tls` to default to automatic issuance, with `off` and manual certificate options, so that the common case needs no extra configuration.
 
 ### Operating
 
-38. As an operator, I want the gateway's logs to show which routes are active and where certificates stand, so that I can debug without guessing.
-39. As an operator, I want to remove the gateway like any **Service**, so that nothing special is left behind.
+37. As an operator, I want the gateway's logs to show which routes are active and where certificates stand, so that I can debug without guessing.
+38. As an operator, I want to remove the gateway like any **Service**, so that nothing special is left behind.
 
 ## Testing Plans
 
 - **HTTP routing**: two domains on one gateway reach two **Services**; unknown domains are refused; a target that is not running returns an error.
 - **Moving target**: a route keeps working after its target **Service** moves to another **Machine**.
-- **TLS**: a certificate is obtained automatically for a domain, renewed before expiry, and HTTPS works; a manually supplied certificate also works; HTTP-01 and DNS-01 both work.
+- **TLS**: the certificate **Service** issues a certificate for a domain and the gateway serves it; a renewed certificate is served without restarting the gateway; a manually supplied certificate also works; the certificate **Service** keeps serving the gateway's certificates while it is down.
+- **HTTP-01 through the gateway**: a route for `/.well-known/acme-challenge/` of any host reaches the certificate **Service**, and the CA's validation passes.
 - **Subdomain switch**: a route with `subdomain: true` generates `<service>.<base_domain>`; the route and certificate work with operator-owned DNS records.
 - **Raw TCP and UDP**: TCP and UDP **Services** are reachable by the gateway's listening port.
 - **HostSNI**: two TLS TCP **Services** share one port and are routed by SNI, with TLS terminated at the gateway.
 - **Configuration**: editing the route file applies without restart; an invalid file keeps the previous routes serving and reports a reason.
-- **Placement**: the gateway runs on the **Machine** holding its configuration **Volume**, and can be pinned there with a **Placement constraint** as well.
+- **Placement**: the gateway runs as an ordinary **Service**, with no **Volume** of its own; when the operator keeps its configuration or manual certificates in one, it runs on that **Volume**'s **Machine** and can be pinned there with a **Placement constraint** as well.
 - **Reachability**: the gateway is reachable from outside the cluster through **Machine ports** only.
 - **Installation**: the gateway runs as an ordinary **Service** with no special core support.
 
@@ -107,7 +111,8 @@ The gateway also supports a pre-set n-level `base_domain`: a route with `subdoma
 - High availability, several gateways sharing traffic, or load spreading.
 - Route declarations in the core's **Desired state**; routes belong to the gateway's own configuration.
 - Building a web interface for routes in this version.
-- Automatic DNS management beyond the DNS provider's `_acme-challenge` TXT records; the operator owns every other record and points domains at the gateway's address.
+- Automatic DNS management beyond the certificate **Service**'s `_acme-challenge` TXT records for DNS-01; the operator owns every other record and points domains at the gateway's address.
+- Issuance, renewal and the CA account: the certificate **Service**'s (ADR 0015).
 - Certificates or routes for **Services** reached only inside the cluster.
 
 ## Further Notes
@@ -115,8 +120,8 @@ The gateway also supports a pre-set n-level `base_domain`: a route with `subdoma
 - The gateway is an ordinary **Service**; `CONTEXT.md` gains no new concept for it.
 - It uses PRD 0003's cluster DNS responder to forward to `<service>.roddare:<port>`; it does not call the Coordinator API.
 - It is delivered as a separate `roddare-gateway` binary and container image (`crates/roddare-gateway`).
-- Being backed by a **Volume**, it is a **Pinned Service**; failover requires creating the **Volume** and **Service** on another **Machine**.
-- **Secrets** are not implemented yet, so DNS provider credentials come from environment variables or a file in the gateway's **Volume**.
+- Being backed by a **Volume** only when the operator keeps its configuration or manual certificates in one, it is not a **Pinned Service** otherwise.
+- The certificates of `tls: auto` routes come from the certificate **Service**; the gateway holds no CA account and no DNS credentials.
 - TLS passthrough, high availability and a route web interface remain future work.
 - This is issue #25, under issue #24.
 - The operator is responsible for DNS and for making ports 80 and 443 reachable from outside.

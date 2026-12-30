@@ -1,30 +1,41 @@
-//! Certificate lifecycle: building the serving map, ACME renewal, and logging
-//! certificate status.
+//! Certificate lifecycle: building the serving map, fetching certificates from
+//! the certificate **Service** and swapping new ones in without a restart, and
+//! logging certificate status.
 
-use crate::acme::{
-    self,
-    dns::{self, DnsHooks},
-};
-use crate::certs::{
-    PemPair, StoredCert, load_manual, load_manual_if_changed, load_stored, save_cert,
-};
-use crate::config::{ResolvedAcme, ResolvedConfig};
-use crate::runtime::GatewayState;
-use anyhow::{Context, Result};
+use crate::address::ServiceAddr;
+use crate::certs::{self, load_manual, load_manual_if_changed};
+use crate::config::{ResolvedCertificatesFrom, ResolvedConfig};
+use crate::runtime::{GatewayState, HttpClient, http};
+use ::http::header::{AUTHORIZATION, ETAG, IF_NONE_MATCH};
+use ::http::{Request, StatusCode};
+use anyhow::{Context, Result, bail};
+use bytes::Bytes;
+use http_body_util::BodyExt as _;
 use rustls::sign::CertifiedKey;
 use std::collections::HashMap;
-use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
-/// How long getting one certificate may take. Every step that is expected to wait
-/// has its own, shorter limit; this one is for a CA that stops answering, which
-/// would keep every other certificate from being renewed.
-const ISSUE_TIMEOUT: Duration = Duration::from_secs(1800);
+/// The port the certificate Service's API is on (docs/certs.md).
+const CERTS_API_PORT: u16 = 80;
 
-/// Load every route's certificate into the serving map. Stored ACME
-/// certificates are always served (even when renewal is due) so traffic never
-/// stops during a renewal; whether one is due is left to the cert loop.
+/// How long one look at the certificate Service may take. It holds a request for a
+/// host it has none for yet while it issues (up to 30 seconds), so this is longer
+/// than that.
+const FETCH_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long until every automatic certificate is looked at again when all is
+/// well. A renewal is due weeks before it is needed, and a certificate that has
+/// not changed costs one `304`.
+const CHECK_INTERVAL: Duration = Duration::from_secs(60);
+
+/// How long until a certificate that is not there yet, or a certificate Service
+/// that was not reachable, is tried again.
+const RETRY_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Load every route's certificate into the serving map. Manual certificates come
+/// from their files; automatic ones are kept from the previous map, so a config
+/// reload never drops the certificate of a host that is still routed.
 pub(super) fn build_cert_map(
     config: &ResolvedConfig,
     existing: Option<&HashMap<String, Arc<CertifiedKey>>>,
@@ -36,10 +47,7 @@ pub(super) fn build_cert_map(
         map.insert(host, certified);
     }
     for host in config.auto_hosts() {
-        let certified = load_stored(&config.acme.storage_dir, &host)
-            .map(|stored| stored.certified)
-            .or_else(|| existing.and_then(|certs| certs.get(&host).cloned()));
-        if let Some(certified) = certified {
+        if let Some(certified) = existing.and_then(|certs| certs.get(&host).cloned()) {
             map.insert(host, certified);
         }
     }
@@ -50,24 +58,11 @@ pub(super) fn build_cert_map(
 /// which is repeated for a configuration that is refused.
 pub(super) fn log_status(state: &GatewayState) {
     let config = state.config();
-    let now = SystemTime::now();
     for host in config.auto_hosts() {
-        match load_stored(&config.acme.storage_dir, &host) {
-            Some(stored) => {
-                let status = if stored.needs_renewal(now) {
-                    "renewal due"
-                } else {
-                    "not due for renewal"
-                };
-                log!(
-                    "certificate for {host}: stored, expires at {} ({status})",
-                    stored.expires_at_unix()
-                );
-            }
-            None if state.has_cert(&host) => {
-                log!("certificate for {host}: in memory (no stored file)");
-            }
-            None => log!("certificate for {host}: none yet"),
+        if state.has_cert(&host) {
+            log!("certificate for {host}: served");
+        } else {
+            log!("certificate for {host}: waiting for the certificate Service");
         }
     }
 }
@@ -107,32 +102,57 @@ pub(super) fn reload_manual(state: &GatewayState, unusable: &mut Unusable) {
     }
 }
 
-/// Certificates that were issued but could not be stored, by host. They are served
-/// from memory and stored later: a CA issues only a few for the same name before it
-/// refuses, so asking for another each time would soon leave the host with none.
-type Unsaved = HashMap<String, PemPair>;
+/// What the gateway holds of one automatic certificate: the `ETag` it was handed
+/// with, so an unchanged one is not sent again, and the last thing said about it
+/// in the log.
+#[derive(Default)]
+struct Held {
+    etag: Option<String>,
+    reported: Option<String>,
+}
 
 pub(super) async fn cert_loop(state: Arc<GatewayState>) {
-    let mut unsaved = Unsaved::new();
+    let mut held: HashMap<String, Held> = HashMap::new();
     loop {
         let cfg = state.config();
-        let provider = dns::provider_from_config(&cfg.acme.dns_provider);
         let hosts = cfg.auto_hosts();
-        unsaved.retain(|host, _| hosts.contains(host));
-        let mut failed = false;
-        for host in hosts {
-            if let Err(e) =
-                ensure_certificate(&state, &cfg.acme, provider.as_deref(), &host, &mut unsaved)
-                    .await
-            {
-                log!("certificate for {host} failed: {e:#}");
-                failed = true;
+        held.retain(|host, _| hosts.contains(host));
+        let mut waiting = false;
+        if let Some(source) = &cfg.certificates_from {
+            for host in &hosts {
+                let etag = held.get(host).and_then(|held| held.etag.clone());
+                match fetch(&state, source, host, etag).await {
+                    Ok(Fetched::New { etag, certified }) => {
+                        state.set_cert(host.clone(), certified);
+                        let entry = held.entry(host.clone()).or_default();
+                        entry.etag = etag;
+                        entry.reported = None;
+                        log!("certificate for {host}: fetched from the certificate Service");
+                    }
+                    Ok(Fetched::Unchanged) => {
+                        if let Some(entry) = held.get_mut(host) {
+                            entry.reported = None;
+                        }
+                    }
+                    Ok(Fetched::NotReady) => {
+                        waiting = true;
+                        report(
+                            &mut held,
+                            host,
+                            "the certificate Service has none for it yet",
+                        );
+                    }
+                    Err(e) => {
+                        waiting = true;
+                        report(&mut held, host, &format!("{e:#}"));
+                    }
+                }
             }
         }
-        let wait = if failed {
-            Duration::from_secs(600)
+        let wait = if waiting {
+            RETRY_INTERVAL
         } else {
-            Duration::from_secs(3600)
+            CHECK_INTERVAL
         };
         tokio::select! {
             _ = state.wait_for_cert_notify() => {},
@@ -141,67 +161,243 @@ pub(super) async fn cert_loop(state: Arc<GatewayState>) {
     }
 }
 
-/// Serve a certificate for `host` that is not due for renewal, asking the CA for
-/// one only when there is none.
-async fn ensure_certificate(
-    state: &GatewayState,
-    acme: &ResolvedAcme,
-    provider: Option<&dyn DnsHooks>,
-    host: &str,
-    unsaved: &mut Unsaved,
-) -> Result<()> {
-    let now = SystemTime::now();
-    if let Some(pair) = unsaved.remove(host)
-        && !StoredCert::from_pem(&pair)?.needs_renewal(now)
-    {
-        return serve_and_save(state, &acme.storage_dir, host, pair, unsaved);
+/// Say why a certificate is not being served, once and not at every pass.
+fn report(held: &mut HashMap<String, Held>, host: &str, reason: &str) {
+    let entry = held.entry(host.to_string()).or_default();
+    if entry.reported.as_deref() != Some(reason) {
+        log!("certificate for {host} not updated: {reason}");
+        entry.reported = Some(reason.to_string());
     }
-    match load_stored(&acme.storage_dir, host) {
-        Some(stored) if !stored.needs_renewal(now) => {
-            if !state.has_cert(host) {
-                state.set_cert(host.to_string(), stored.certified);
-            }
-            return Ok(());
-        }
-        Some(stored) => log!(
-            "renewing certificate for {host} (expires at {})",
-            stored.expires_at_unix()
-        ),
-        None => log!("requesting certificate for {host}"),
-    }
-    let issue = acme::issue_certificate(acme, provider, state.challenges(), host);
-    let pair = tokio::time::timeout(ISSUE_TIMEOUT, issue)
-        .await
-        .context("the CA did not finish in time")??;
-    log!("certificate for {host} issued");
-    serve_and_save(state, &acme.storage_dir, host, pair, unsaved)
 }
 
-fn serve_and_save(
+/// What one look at the certificate Service said about one host.
+enum Fetched {
+    /// A certificate the gateway does not hold yet, or another one than it holds.
+    New {
+        etag: Option<String>,
+        certified: Arc<CertifiedKey>,
+    },
+    /// The one it holds already.
+    Unchanged,
+    /// The Service has none for this host yet; it starts issuing on this request.
+    NotReady,
+}
+
+async fn fetch(
     state: &GatewayState,
-    storage_dir: &Path,
+    source: &ResolvedCertificatesFrom,
     host: &str,
-    pair: PemPair,
-    unsaved: &mut Unsaved,
-) -> Result<()> {
-    let issued = StoredCert::from_pem(&pair)?;
-    state.set_cert(host.to_string(), issued.certified);
-    save_cert(storage_dir, host, &pair)
-        .inspect_err(|_| {
-            unsaved.insert(host.to_string(), pair);
-        })
-        .context("serving it from memory, because it could not be stored")
+    etag: Option<String>,
+) -> Result<Fetched> {
+    let url = ServiceAddr::new(&source.service, CERTS_API_PORT).http_url(&format!("/certs/{host}"));
+    tokio::time::timeout(
+        FETCH_TIMEOUT,
+        look(state.client(), &url, &source.token, etag),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("the certificate Service did not answer in {FETCH_TIMEOUT:?}"))?
+}
+
+async fn look(
+    client: &HttpClient,
+    url: &str,
+    token: &str,
+    etag: Option<String>,
+) -> Result<Fetched> {
+    let mut builder = Request::builder()
+        .uri(url)
+        .header(AUTHORIZATION, format!("Bearer {token}"));
+    if let Some(etag) = etag {
+        builder = builder.header(IF_NONE_MATCH, etag);
+    }
+    let request = builder
+        .body(http::full_body(Bytes::new()))
+        .context("building the request")?;
+    let response = client
+        .request(request)
+        .await
+        .with_context(|| format!("asking the certificate Service at {url}"))?;
+    let status = response.status();
+    let etag = response
+        .headers()
+        .get(ETAG)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    match status {
+        StatusCode::OK => {
+            let body = response
+                .into_body()
+                .collect()
+                .await
+                .context("reading the certificate Service's answer")?
+                .to_bytes();
+            let pem = std::str::from_utf8(&body).context("the certificate is not UTF-8")?;
+            let certified = certs::parse_pem_file(pem)
+                .with_context(|| format!("using the certificate from {url}"))?;
+            Ok(Fetched::New { etag, certified })
+        }
+        StatusCode::NOT_MODIFIED => Ok(Fetched::Unchanged),
+        StatusCode::SERVICE_UNAVAILABLE => Ok(Fetched::NotReady),
+        StatusCode::UNAUTHORIZED => bail!("the certificate Service refused the token"),
+        other => bail!("the certificate Service answered {other}"),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::{Ports, resolve};
+    use ::http::Response;
+    use http_body_util::Full;
+    use hyper::server::conn::http1;
+    use hyper::service::service_fn;
+    use hyper_util::client::legacy::Client as HyperClient;
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use std::convert::Infallible;
+    use std::net::SocketAddr;
+    use std::path::Path;
+    use tokio::net::TcpListener;
+
+    const LOCALHOST: &str = include_str!("../../tests/fixtures/localhost.crt");
+    const LOCALHOST_KEY: &str = include_str!("../../tests/fixtures/localhost.key");
+
+    fn combined_pem() -> String {
+        format!("{LOCALHOST}{LOCALHOST_KEY}")
+    }
+
+    fn client() -> HttpClient {
+        HyperClient::builder(TokioExecutor::new()).build(http::upstream_connector())
+    }
+
+    /// A certificate Service that answers one request with `status`, `headers`
+    /// and `body`, and what it was asked for.
+    async fn service(
+        status: StatusCode,
+        headers: Vec<(String, String)>,
+        body: String,
+    ) -> (
+        SocketAddr,
+        tokio::sync::oneshot::Receiver<Request<hyper::body::Incoming>>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (asked_tx, asked_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let asked_tx = Arc::new(std::sync::Mutex::new(Some(asked_tx)));
+            let serve = service_fn(move |request: Request<hyper::body::Incoming>| {
+                let asked_tx = asked_tx.clone();
+                let headers = headers.clone();
+                let body = body.clone();
+                async move {
+                    if let Some(asked_tx) = asked_tx.lock().unwrap().take() {
+                        let _ = asked_tx.send(request);
+                    }
+                    let mut response = Response::builder().status(status);
+                    for (name, value) in &headers {
+                        response = response.header(name, value);
+                    }
+                    Ok::<_, Infallible>(response.body(Full::new(Bytes::from(body))).unwrap())
+                }
+            });
+            let _ = http1::Builder::new()
+                .serve_connection(TokioIo::new(stream), serve)
+                .await;
+        });
+        (addr, asked_rx)
+    }
+
+    async fn look_at(addr: SocketAddr, etag: Option<String>) -> Result<Fetched> {
+        let url = format!("http://{addr}/certs/localhost");
+        look(&client(), &url, "s3cret", etag).await
+    }
+
+    #[tokio::test]
+    async fn a_certificate_is_fetched_with_the_token_and_read_from_one_pem() {
+        let (addr, asked) = service(
+            StatusCode::OK,
+            vec![
+                ("ETag".to_string(), "\"abc\"".to_string()),
+                (
+                    "Content-Type".to_string(),
+                    "application/x-pem-file".to_string(),
+                ),
+            ],
+            combined_pem(),
+        )
+        .await;
+        let fetched = look_at(addr, None).await.unwrap();
+        let Fetched::New { etag, certified } = fetched else {
+            panic!("expected a new certificate");
+        };
+        assert_eq!(etag.as_deref(), Some("\"abc\""));
+        assert_eq!(
+            certified.cert,
+            certs::parse_pem_file(&combined_pem()).unwrap().cert
+        );
+        let request = asked.await.unwrap();
+        assert_eq!(
+            request.headers().get(AUTHORIZATION).unwrap(),
+            "Bearer s3cret"
+        );
+        assert_eq!(request.uri().path(), "/certs/localhost");
+        assert!(request.headers().get(IF_NONE_MATCH).is_none());
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_certificate_is_asked_for_with_its_etag() {
+        let (addr, asked) = service(StatusCode::NOT_MODIFIED, vec![], String::new()).await;
+        let fetched = look_at(addr, Some("\"abc\"".to_string())).await.unwrap();
+        assert!(matches!(fetched, Fetched::Unchanged));
+        let request = asked.await.unwrap();
+        assert_eq!(request.headers().get(IF_NONE_MATCH).unwrap(), "\"abc\"");
+    }
+
+    #[tokio::test]
+    async fn a_host_the_service_has_none_for_yet_is_not_ready() {
+        let (addr, _) = service(StatusCode::SERVICE_UNAVAILABLE, vec![], String::new()).await;
+        assert!(matches!(
+            look_at(addr, None).await.unwrap(),
+            Fetched::NotReady
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_refused_token_is_an_error() {
+        let (addr, _) = service(StatusCode::UNAUTHORIZED, vec![], String::new()).await;
+        let Err(error) = look_at(addr, None).await else {
+            panic!("a refused token was taken as an answer");
+        };
+        assert!(error.to_string().contains("refused the token"), "{error:#}");
+    }
+
+    #[tokio::test]
+    async fn a_certificate_is_kept_when_the_certificate_service_is_unreachable() {
+        // SAFETY: this test is the only one touching this variable.
+        unsafe { std::env::set_var("RODDARE_GATEWAY_TEST_TOKEN", "s3cret") };
+        let yaml = "\
+certificates_from: {service: certs, token_env: RODDARE_GATEWAY_TEST_TOKEN}
+http: {routes: [{host: a.test, service: web, port: 8080}]}
+";
+        let config: crate::config::Config = serde_yaml::from_str(yaml).unwrap();
+        let config = resolve(config, Path::new("/etc/roddare-gateway"), Ports::default()).unwrap();
+        let state = Arc::new(GatewayState::new(config).unwrap());
+        let certified = certs::parse_pem_file(&combined_pem()).unwrap();
+        state.set_cert("a.test".to_string(), certified.clone());
+        let running = tokio::spawn(cert_loop(state.clone()));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        running.abort();
+        assert!(state.has_cert("a.test"));
+        assert_eq!(
+            state.cert_for("a.test").unwrap().cert,
+            certified.cert,
+            "the certificate in memory was dropped while the Service was unreachable"
+        );
+        unsafe { std::env::remove_var("RODDARE_GATEWAY_TEST_TOKEN") };
+    }
 
     #[test]
     fn a_replaced_manual_certificate_is_served_once_it_is_complete() {
-        const LOCALHOST: &str = include_str!("../../tests/fixtures/localhost.crt");
-        const LOCALHOST_KEY: &str = include_str!("../../tests/fixtures/localhost.key");
         let dir =
             std::env::temp_dir().join(format!("roddare-gateway-manual-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -229,33 +425,6 @@ mod tests {
         reload_manual(&state, &mut unusable);
         assert_eq!(chain_length(), 2);
         assert!(unusable.is_empty());
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn a_certificate_that_could_not_be_stored_is_served_and_kept() {
-        let dir =
-            std::env::temp_dir().join(format!("roddare-gateway-unsaved-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let config = resolve(Default::default(), &dir, Ports::default()).unwrap();
-        let state = GatewayState::new(config).unwrap();
-        let pair = PemPair {
-            cert: include_str!("../../tests/fixtures/localhost.crt").to_string(),
-            key: include_str!("../../tests/fixtures/localhost.key").to_string(),
-        };
-        let mut unsaved = Unsaved::new();
-
-        // A file where the directory should be.
-        let storage = dir.join("certs");
-        std::fs::write(&storage, "").unwrap();
-        serve_and_save(&state, &storage, "localhost", pair, &mut unsaved).unwrap_err();
-        assert!(state.has_cert("localhost"));
-        let pair = unsaved.remove("localhost").expect("kept for later");
-
-        std::fs::remove_file(&storage).unwrap();
-        serve_and_save(&state, &storage, "localhost", pair, &mut unsaved).unwrap();
-        assert!(unsaved.is_empty());
-        assert!(load_stored(&storage, "localhost").is_some());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

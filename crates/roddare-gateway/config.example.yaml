@@ -1,43 +1,25 @@
 # Example roddare-gateway configuration.
 # Deliver this file as a Declared File, e.g.
 #   roddare service run gateway ... \
-#     --volume gateway-certs:/etc/roddare-gateway/certs \
 #     --file /etc/roddare-gateway/config.yaml=./gateway.config.yaml
-# Or mount a Volume at /etc/roddare-gateway and put this file there as
-# config.yaml. Paths below are relative to this file's directory when not
-# absolute.
+# Paths below are relative to this file's directory when not absolute.
 
 # Pre-set n-level domain: routes with `subdomain: true` become
 # <service>.<base_domain>. The operator owns the DNS records for those names.
 base_domain: apps.example.com
 
-acme:
-  email: ops@example.com
-  # auto: use DNS-01 when a dns_provider is configured, otherwise HTTP-01.
-  challenge: auto
-  storage_dir: /etc/roddare-gateway/certs
-  # directory_url: https://acme-staging-v02.api.letsencrypt.org/directory
-
-  # Built-in Dynu provider: manages _acme-challenge TXT records for DNS-01.
-  dns_provider:
-    type: dynu
-    api_key_env: DYNU_API_KEY
-    # api_key_file: /etc/roddare-gateway/dynu.key
-
-  # Generic exec hook provider: use any DNS service without recompiling.
-  # dns_provider:
-  #   type: exec
-  #   present: ["/etc/roddare-gateway/dns-present.sh"]
-  #   cleanup: ["/etc/roddare-gateway/dns-cleanup.sh"]
-  #
-  # Environment variables passed to exec commands:
-  #   present/cleanup: RODDARE_DNS_DOMAIN, RODDARE_DNS_RECORD_NAME,
-  #                    RODDARE_DNS_RECORD_VALUE
+# Where the certificates of `tls: auto` routes come from: the certificate Service
+# (docs/certs.md) and the shared token to ask it with. Without this section only
+# `tls: off` and manual certificates are possible.
+certificates_from:
+  service: certs
+  token_env: CERTS_TOKEN
 
 http:
   redirect_https: true
   routes:
-    # Switch-generated host: web.apps.example.com
+    # Switch-generated host: web.apps.example.com. Its certificate is fetched
+    # from the certificate Service.
     - subdomain: true
       service: web
       port: 8080
@@ -70,7 +52,8 @@ http:
         key: /etc/roddare-gateway/certs/example.com.key
 
     # Any domain: the longest path wins, so this answers the verification path
-    # for every domain that has no longer path of its own. `host: "*"` needs
+    # for every domain that has no longer path of its own, which is how the
+    # certificate Service's HTTP-01 challenge reaches it. `host: "*"` needs
     # `tls: off` and is never redirected to HTTPS.
     - host: "*"
       path: /.well-known/acme-challenge/
@@ -85,7 +68,8 @@ tcp:
       service: postgres
       port: 5432
 
-    # HostSNI: presence of `sni` means TLS termination and SNI routing.
+    # HostSNI: presence of `sni` means TLS termination and SNI routing. Its
+    # certificate also comes from the certificate Service.
     - listen: 8443
       subdomain: true
       service: db

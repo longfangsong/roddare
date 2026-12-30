@@ -98,9 +98,10 @@ answers at the Machine's address and forwards to the Instance, so a client
 outside the cluster reaches it (`--port 127.0.0.1:3430` keeps it on the Machine
 itself). See `docs/prd/0002-machine-ports.md`.
 
-For the official ingress gateway (HTTP/HTTPS by domain, TLS/ACME, raw TCP/UDP),
-see `docs/gateway.md` and `crates/roddare-gateway/config.example.yaml`.
-For certificates for a Service that terminates TLS itself, see `docs/certs.md` and
+For the official ingress gateway (HTTP/HTTPS by domain, TLS termination, raw
+TCP/UDP), see `docs/gateway.md` and `crates/roddare-gateway/config.example.yaml`.
+Its certificates come from the certificate Service, which also hands them to a
+Service that terminates TLS itself: see `docs/certs.md` and
 `crates/roddare-certs/config.example.yaml`.
 
 The command line is only a client of the Coordinator's HTTP/JSON API, so everything it does is available programmatically from day one. Point clients at a remote cluster with `--coordinator <addr>` or `RODDARE_COORDINATOR`; on the Coordinator's own Machine, the CLI reads the Access key the Coordinator saved automatically.

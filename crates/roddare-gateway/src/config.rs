@@ -7,7 +7,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_CONFIG_PATH: &str = "/etc/roddare-gateway/config.yaml";
-pub const DEFAULT_CERT_DIR: &str = "/etc/roddare-gateway/certs";
 
 /// The ports the HTTP and HTTPS listeners bind. Defaults to 80/443; overridable
 /// for tests and non-root runs.
@@ -52,7 +51,7 @@ pub struct Config {
     #[serde(default)]
     pub base_domain: Option<String>,
     #[serde(default)]
-    pub acme: AcmeConfig,
+    pub certificates_from: Option<CertificatesFromConfig>,
     #[serde(default)]
     pub http: HttpConfig,
     #[serde(default)]
@@ -61,52 +60,13 @@ pub struct Config {
     pub udp: UdpConfig,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AcmeConfig {
-    #[serde(default)]
-    pub email: Option<String>,
-    #[serde(default)]
-    pub challenge: Option<ChallengeMode>,
-    #[serde(default)]
-    pub storage_dir: Option<PathBuf>,
-    #[serde(default)]
-    pub directory_url: Option<String>,
-    #[serde(default)]
-    pub dns_provider: Option<DnsProviderConfig>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-pub enum ChallengeMode {
-    #[serde(rename = "auto")]
-    Auto,
-    #[serde(rename = "http-01")]
-    Http01,
-    #[serde(rename = "dns-01")]
-    Dns01,
-}
-
+/// The certificate **Service** the gateway asks for the certificates of its
+/// `tls: auto` routes.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
-pub enum DnsProviderConfig {
-    Dynu {
-        #[serde(default)]
-        api_key_env: Option<String>,
-        #[serde(default)]
-        api_key_file: Option<PathBuf>,
-    },
-    Exec {
-        present: Vec<String>,
-        cleanup: Vec<String>,
-    },
-}
-
-/// The commands an `exec` DNS provider runs. Shared by the raw config, the
-/// resolved config and the runtime provider.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExecHooks {
-    pub present: Vec<String>,
-    pub cleanup: Vec<String>,
+#[serde(deny_unknown_fields)]
+pub struct CertificatesFromConfig {
+    pub service: String,
+    pub token_env: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -205,25 +165,18 @@ pub struct UdpRoute {
 #[derive(Debug, Clone)]
 pub struct ResolvedConfig {
     pub ports: Ports,
-    pub acme: ResolvedAcme,
+    pub certificates_from: Option<ResolvedCertificatesFrom>,
     pub http_routes: Vec<ResolvedHttpRoute>,
     pub tcp_routes: Vec<ResolvedTcpRoute>,
     pub udp_routes: Vec<ResolvedUdpRoute>,
 }
 
-#[derive(Debug, Clone)]
-pub struct ResolvedAcme {
-    pub email: Option<String>,
-    pub challenge: ChallengeMode,
-    pub storage_dir: PathBuf,
-    pub directory_url: String,
-    pub dns_provider: Option<ResolvedDnsProvider>,
-}
-
-#[derive(Debug, Clone)]
-pub enum ResolvedDnsProvider {
-    Dynu { api_key: String },
-    Exec(ExecHooks),
+/// Where automatic certificates come from: the certificate **Service**'s name
+/// and the shared token to ask it with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedCertificatesFrom {
+    pub service: String,
+    pub token: String,
 }
 
 #[derive(Debug, Clone)]
@@ -436,18 +389,24 @@ pub fn resolve(config: Config, base_dir: &Path, ports: Ports) -> Result<Resolved
         })
         .transpose()?;
 
-    let acme = resolve_acme(config.acme, base_dir)?;
+    let certificates_from = resolve_certificates_from(config.certificates_from)?;
     let http_routes = resolve_http_routes(config.http, base_dir, base_domain.as_deref())?;
     let tcp_routes = resolve_tcp_routes(config.tcp, base_dir, base_domain.as_deref(), ports)?;
     let udp_routes = resolve_udp_routes(config.udp)?;
 
-    Ok(ResolvedConfig {
+    let resolved = ResolvedConfig {
         ports,
-        acme,
+        certificates_from,
         http_routes,
         tcp_routes,
         udp_routes,
-    })
+    };
+    if resolved.certificates_from.is_none() && !resolved.auto_hosts().is_empty() {
+        bail!(
+            "a tls: auto route needs certificates_from: name the certificate Service that issues its certificates"
+        );
+    }
+    Ok(resolved)
 }
 
 fn resolve_http_routes(
@@ -642,57 +601,26 @@ fn resolve_udp_routes(udp: UdpConfig) -> Result<Vec<ResolvedUdpRoute>> {
     Ok(udp_routes)
 }
 
-fn resolve_acme(acme: AcmeConfig, base_dir: &Path) -> Result<ResolvedAcme> {
-    let storage_dir = acme
-        .storage_dir
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_CERT_DIR));
-    let storage_dir = absolute_or(base_dir, storage_dir);
-    let directory_url = acme
-        .directory_url
-        .unwrap_or_else(|| "https://acme-v02.api.letsencrypt.org/directory".to_string());
-    let dns_provider = match acme.dns_provider {
-        None => None,
-        Some(DnsProviderConfig::Dynu {
-            api_key_env,
-            api_key_file,
-        }) => {
-            let api_key = if let Some(var) = api_key_env {
-                std::env::var(&var).with_context(|| {
-                    format!("Dynu API key environment variable {var} is not set")
-                })?
-            } else if let Some(file) = api_key_file {
-                let file = absolute_or(base_dir, file);
-                std::fs::read_to_string(&file)
-                    .with_context(|| format!("reading Dynu API key {}", file.display()))?
-                    .trim()
-                    .to_string()
-            } else {
-                bail!("Dynu provider needs api_key_env or api_key_file");
-            };
-            if api_key.is_empty() {
-                bail!("Dynu API key must not be empty");
-            }
-            Some(ResolvedDnsProvider::Dynu { api_key })
-        }
-        Some(DnsProviderConfig::Exec { present, cleanup }) => {
-            if present.is_empty() || cleanup.is_empty() {
-                bail!("exec DNS provider needs non-empty 'present' and 'cleanup' commands");
-            }
-            if present.iter().any(|s| s.trim().is_empty())
-                || cleanup.iter().any(|s| s.trim().is_empty())
-            {
-                bail!("exec DNS provider commands must not be empty");
-            }
-            Some(ResolvedDnsProvider::Exec(ExecHooks { present, cleanup }))
-        }
+fn resolve_certificates_from(
+    from: Option<CertificatesFromConfig>,
+) -> Result<Option<ResolvedCertificatesFrom>> {
+    let Some(from) = from else {
+        return Ok(None);
     };
-    Ok(ResolvedAcme {
-        email: acme.email,
-        challenge: acme.challenge.unwrap_or(ChallengeMode::Auto),
-        storage_dir,
-        directory_url,
-        dns_provider,
-    })
+    let service = validate_service(&from.service)?;
+    let token = std::env::var(&from.token_env).with_context(|| {
+        format!(
+            "certificate Service token environment variable {} is not set",
+            from.token_env
+        )
+    })?;
+    if token.trim().is_empty() {
+        bail!(
+            "certificate Service token from {} must not be empty",
+            from.token_env
+        );
+    }
+    Ok(Some(ResolvedCertificatesFrom { service, token }))
 }
 
 fn resolve_tls(spec: Option<TlsSpec>, base_dir: &Path) -> Result<ResolvedTls> {
@@ -757,11 +685,30 @@ fn validate_service(service: &str) -> Result<String> {
 mod tests {
     use super::*;
 
+    /// The environment variable the certificate Service's token is read from in
+    /// tests.
+    const TEST_TOKEN_ENV: &str = "RODDARE_GATEWAY_TEST_TOKEN";
+
+    /// A config as a test writes it, with the certificate Service that a
+    /// `tls: auto` route needs already named.
     fn parse(yaml: &str) -> Result<ResolvedConfig> {
         parse_with_ports(yaml, Ports::default())
     }
 
     fn parse_with_ports(yaml: &str, ports: Ports) -> Result<ResolvedConfig> {
+        // SAFETY: every test that gets here sets it to the same value.
+        unsafe { std::env::set_var(TEST_TOKEN_ENV, "test-token") };
+        parse_as_written_with_ports(
+            &format!("certificates_from: {{service: certs, token_env: {TEST_TOKEN_ENV}}}\n{yaml}"),
+            ports,
+        )
+    }
+
+    fn parse_as_written(yaml: &str) -> Result<ResolvedConfig> {
+        parse_as_written_with_ports(yaml, Ports::default())
+    }
+
+    fn parse_as_written_with_ports(yaml: &str, ports: Ports) -> Result<ResolvedConfig> {
         let config: Config = serde_yaml::from_str(yaml)?;
         resolve(config, Path::new("/etc/roddare-gateway"), ports)
     }
@@ -769,9 +716,9 @@ mod tests {
     #[test]
     fn example_config_parses_and_resolves() {
         // SAFETY: this test sets a process environment variable read only here.
-        unsafe { std::env::set_var("DYNU_API_KEY", "test-key") };
+        unsafe { std::env::set_var("CERTS_TOKEN", "test-token") };
         let yaml = include_str!("../config.example.yaml");
-        let resolved = parse(yaml).unwrap();
+        let resolved = parse_as_written(yaml).unwrap();
         assert_eq!(resolved.http_routes[0].host, "web.apps.example.com");
         assert!(
             resolved
@@ -780,6 +727,64 @@ mod tests {
                 .any(|r| { r.listen == 8443 && r.sni.as_deref() == Some("db.apps.example.com") })
         );
         assert!(resolved.udp_routes.iter().any(|r| r.listen == 5353));
+        assert_eq!(
+            resolved.certificates_from,
+            Some(ResolvedCertificatesFrom {
+                service: "certs".to_string(),
+                token: "test-token".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn automatic_certificates_need_a_certificate_service() {
+        let missing =
+            parse_as_written("http: {routes: [{host: a.example.com, service: web, port: 8080}]}")
+                .unwrap_err();
+        assert!(
+            missing.to_string().contains("certificates_from"),
+            "{missing}"
+        );
+        // Routes with a manual certificate or none at all need no Service.
+        assert!(
+            parse_as_written(
+                "http: {routes: [{host: a.example.com, service: web, port: 8080, tls: off}]}"
+            )
+            .is_ok()
+        );
+        assert!(
+            parse_as_written("tcp: {routes: [{listen: 5432, service: db, port: 5432}]}").is_ok()
+        );
+    }
+
+    #[test]
+    fn the_token_comes_from_the_named_environment_variable() {
+        // SAFETY: this test is the only one touching this variable.
+        unsafe { std::env::set_var("RODDARE_GATEWAY_TEST_TOKEN_TOKEN", "s3cret") };
+        let yaml = "certificates_from: {service: certs, token_env: RODDARE_GATEWAY_TEST_TOKEN_TOKEN}\n\
+                    http: {routes: [{host: a.example.com, service: web, port: 8080}]}";
+        assert_eq!(
+            parse_as_written(yaml)
+                .unwrap()
+                .certificates_from
+                .unwrap()
+                .token,
+            "s3cret"
+        );
+        let missing = parse_as_written(
+            "certificates_from: {service: certs, token_env: RODDARE_GATEWAY_TEST_TOKEN_MISSING}",
+        )
+        .unwrap_err();
+        assert!(missing.to_string().contains("is not set"), "{missing:#}");
+        unsafe { std::env::set_var("RODDARE_GATEWAY_TEST_TOKEN_TOKEN", " ") };
+        assert!(parse_as_written(yaml).is_err());
+        unsafe { std::env::remove_var("RODDARE_GATEWAY_TEST_TOKEN_TOKEN") };
+    }
+
+    #[test]
+    fn the_acme_section_is_refused_as_an_unknown_field() {
+        let refused = parse_as_written("acme: {email: ops@example.com}").unwrap_err();
+        assert!(refused.to_string().contains("acme"), "{refused:#}");
     }
 
     #[test]

@@ -7,7 +7,6 @@ mod listeners;
 mod tcp;
 mod udp;
 
-use crate::acme::Http01Challenges;
 use crate::address::ServiceAddr;
 use crate::certs::{CertMap, SniResolver, lookup_cert};
 use crate::config::{self, Ports, ResolvedConfig};
@@ -43,7 +42,6 @@ struct Rejected {
 pub struct GatewayState {
     config: RwLock<Arc<ResolvedConfig>>,
     certs: CertMap,
-    challenges: Http01Challenges,
     client: HttpClient,
     tls: TlsAcceptor,
     cert_notify: Notify,
@@ -66,7 +64,6 @@ impl GatewayState {
         Ok(GatewayState {
             config: RwLock::new(Arc::new(config)),
             certs,
-            challenges: Http01Challenges::new(),
             client,
             tls: TlsAcceptor::from(Arc::new(tls_config)),
             cert_notify: Notify::new(),
@@ -100,10 +97,6 @@ impl GatewayState {
 
     pub fn set_cert(&self, host: String, certified: Arc<CertifiedKey>) {
         self.certs.write().unwrap().insert(host, certified);
-    }
-
-    pub fn challenges(&self) -> &Http01Challenges {
-        &self.challenges
     }
 
     pub fn client(&self) -> &HttpClient {

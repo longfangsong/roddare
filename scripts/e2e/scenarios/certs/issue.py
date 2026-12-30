@@ -109,17 +109,13 @@ def main() -> None:
         harness.fail(f"an unchanged certificate was sent again ({status})")
     print("PASS: a configured certificate is served over the API, and not twice")
 
-    # A host asked for the first time is issued on demand.
+    # A host asked for the first time is issued on demand: the request waits for
+    # the issuance and answers with the certificate.
     asked = "/certs/asked.example.com"
-    status, _, _ = certs.api(certs_ip, asked, token=TOKEN)
-    if status != 503:
-        harness.fail(f"a host that has no certificate yet returned {status}")
-    harness.retry(
-        60,
-        "the certificate for asked.example.com is issued",
-        lambda: certs.api(certs_ip, asked, token=TOKEN)[0] == 200,
-    )
-    print("PASS: a host asked for the first time is issued on demand")
+    status, _, body = certs.api(certs_ip, asked, token=TOKEN)
+    if status != 200 or "BEGIN CERTIFICATE" not in body:
+        harness.fail(f"a host that has no certificate yet returned {status}: {body[:200]}")
+    print("PASS: a host asked for the first time is issued while the caller waits")
 
 
 if __name__ == "__main__":
