@@ -50,7 +50,9 @@ pub async fn start(cfg: Config) -> Result<LocalAccess> {
         let key = random_token()?;
         desired.create_access_key("default".to_string(), &key)?;
         state_file::save(&state_path, &desired).await?;
-        access_key_file::save(&key)?;
+        if let Err(e) = access_key_file::save(&key) {
+            eprintln!("roddare: could not save the Access key for local CLI use: {e:#}");
+        }
         println!("Access key 'default': {key}");
     }
 
