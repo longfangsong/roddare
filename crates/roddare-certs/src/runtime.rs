@@ -17,7 +17,7 @@ use roddare_sdk::Client;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 
 /// How long getting one certificate may take. Every step that is expected to
 /// wait has its own, shorter limit; this one is for a CA that stops answering,
@@ -45,7 +45,23 @@ pub struct CertsState {
     certs: RwLock<HashMap<String, PemPair>>,
     /// When each host the API was asked for was last asked for.
     requested: Mutex<BTreeMap<String, u64>>,
+    /// Why the last attempt to issue each host failed, until a new one starts or
+    /// the certificate arrives.
+    failures: Mutex<HashMap<String, String>>,
+    /// Bumped whenever a certificate arrives or an attempt ends, so that a
+    /// caller waiting for one looks again.
+    changed: watch::Sender<u64>,
     notify: Notify,
+}
+
+/// What waiting for a certificate ended with.
+pub enum Waited {
+    /// The certificate is there.
+    Ready(PemPair),
+    /// Issuing it failed; this is why.
+    Failed(String),
+    /// It is still not there after the wait.
+    TimedOut,
 }
 
 impl CertsState {
@@ -69,6 +85,8 @@ impl CertsState {
             challenges: Http01Challenges::new(),
             certs: RwLock::new(certs),
             requested: Mutex::new(requested),
+            failures: Mutex::new(HashMap::new()),
+            changed: watch::channel(0u64).0,
             notify: Notify::new(),
         }
     }
@@ -80,6 +98,43 @@ impl CertsState {
 
     pub(crate) fn set_cert(&self, host: &str, pair: PemPair) {
         self.certs.write().unwrap().insert(host.to_string(), pair);
+        self.failures.lock().unwrap().remove(host);
+        self.announce();
+    }
+
+    /// Note that the last attempt to issue `host` failed, so that a caller
+    /// waiting for its certificate hears it instead of waiting on.
+    pub(crate) fn record_failure(&self, host: &str, reason: &str) {
+        self.failures
+            .lock()
+            .unwrap()
+            .insert(host.to_string(), reason.to_string());
+        self.announce();
+    }
+
+    fn announce(&self) {
+        self.changed
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
+    }
+
+    /// Wait until `host` has a certificate, an attempt to issue it fails, or
+    /// `wait` has passed.
+    pub async fn wait_for_cert(&self, host: &str, wait: Duration) -> Waited {
+        let deadline = tokio::time::Instant::now() + wait;
+        let mut changed = self.changed.subscribe();
+        loop {
+            if let Some(pair) = self.cert(host) {
+                return Waited::Ready(pair);
+            }
+            if let Some(reason) = self.failures.lock().unwrap().get(host).cloned() {
+                return Waited::Failed(reason);
+            }
+            match tokio::time::timeout_at(deadline, changed.changed()).await {
+                Ok(Ok(())) => {}
+                // The wait is over, or there is nothing left to hear from.
+                _ => return Waited::TimedOut,
+            }
+        }
     }
 
     /// The token the certificate API asks for; `None` leaves the API off.
@@ -103,6 +158,9 @@ impl CertsState {
         let now = unix_now();
         self.requested.lock().unwrap().insert(host.to_string(), now);
         self.volume.record_request(host, now)?;
+        // Another attempt is about to be made: the last failure no longer
+        // speaks for this host.
+        self.failures.lock().unwrap().remove(host);
         self.notify.notify_one();
         Ok(())
     }
@@ -182,7 +240,9 @@ async fn reconcile(state: &CertsState) -> bool {
     let mut failed = false;
     for host in state.hosts(SystemTime::now()) {
         if let Err(e) = ensure_certificate(state, &host).await {
-            log!("certificate for {host} failed: {e:#}");
+            let reason = format!("{e:#}");
+            log!("certificate for {host} failed: {reason}");
+            state.record_failure(&host, &reason);
             failed = true;
         }
     }

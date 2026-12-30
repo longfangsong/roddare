@@ -1,16 +1,17 @@
 //! The certificate API: a program that knows this Service asks for the
 //! certificate of one host and gets the chain and the private key in one PEM.
 //!
-//! A host asked for the first time is issued on demand and answered "not ready"
-//! until it is there; from then on it keeps being renewed while it is asked
-//! for. The answer carries an `ETag`, and a caller that already holds that one
-//! gets `304` until the certificate changes.
+//! A host asked for the first time is issued on demand: the request waits for
+//! the certificate to be issued and is answered `503` only when it still is not
+//! there, or the attempt failed. From then on the host keeps being renewed while
+//! it is asked for. The answer carries an `ETag`, and a caller that already
+//! holds that one gets `304` until the certificate changes.
 //!
 //! It hands out private keys, so it needs the shared token; without a token it
 //! is not served at all.
 
 use crate::hostname;
-use crate::runtime::CertsState;
+use crate::runtime::{CertsState, Waited};
 use axum::Json;
 use axum::extract::{Path, State as AxumState};
 use axum::http::header::{
@@ -21,9 +22,15 @@ use axum::response::{IntoResponse, Response};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
+use std::time::Duration;
 
 /// Where a host's certificate is fetched: `GET /certs/<host>`.
 pub const PATH: &str = "/certs/{host}";
+
+/// How long a request for a host without a certificate waits for the issuance to
+/// finish before it is answered "not ready". HTTP-01 takes seconds; DNS-01 can
+/// take longer, and the caller comes back for it.
+const ISSUANCE_WAIT: Duration = Duration::from_secs(30);
 
 pub async fn get_cert(
     AxumState(state): AxumState<Arc<CertsState>>,
@@ -51,13 +58,27 @@ pub async fn get_cert(
     if let Err(e) = state.request(&host) {
         log!("cannot record the request for {host}: {e:#}");
     }
-    let Some(pair) = state.cert(&host) else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            [(RETRY_AFTER, "10")],
-            Json(json!({"error": format!("no certificate for {host} yet")})),
-        )
-            .into_response();
+    let pair = match state.cert(&host) {
+        Some(pair) => pair,
+        None => match state.wait_for_cert(&host, ISSUANCE_WAIT).await {
+            Waited::Ready(pair) => pair,
+            Waited::Failed(reason) => {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    [(RETRY_AFTER, "10")],
+                    Json(json!({"error": format!("no certificate for {host} yet: {reason}")})),
+                )
+                    .into_response();
+            }
+            Waited::TimedOut => {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    [(RETRY_AFTER, "10")],
+                    Json(json!({"error": format!("no certificate for {host} yet")})),
+                )
+                    .into_response();
+            }
+        },
     };
     let pem = pair.pem();
     let etag = etag(&pem);
@@ -201,16 +222,50 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_first_request_asks_for_the_certificate_and_waits() {
+    async fn the_first_request_waits_for_the_certificate() {
         let (state, dir) = state("waiting", Some("s3cret"));
+        // The certificate is issued while the request is held open.
+        let issuing = state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            issuing.set_cert("hy.example.com", pair(LOCALHOST, LOCALHOST_KEY));
+        });
         let response = get(&state, "Hy.Example.com", bearer("s3cret")).await;
-        assert_eq!(status(&response), StatusCode::SERVICE_UNAVAILABLE);
-        assert!(response.headers().contains_key(RETRY_AFTER));
+        assert_eq!(status(&response), StatusCode::OK);
         // The host is now one this Service issues for.
         assert_eq!(
             state.asked_hosts().into_keys().collect::<Vec<_>>(),
             vec!["hy.example.com".to_string()]
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_request_that_waited_is_told_why_the_certificate_is_not_there() {
+        let (state, dir) = state("failed", Some("s3cret"));
+        let issuing = state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            issuing.record_failure("hy.example.com", "the CA refused the challenge");
+        });
+        let response = get(&state, "hy.example.com", bearer("s3cret")).await;
+        assert_eq!(status(&response), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(response.headers().contains_key(RETRY_AFTER));
+        assert!(
+            body(response)
+                .await
+                .contains("the CA refused the challenge")
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn waiting_for_a_certificate_gives_up_after_the_wait() {
+        let (state, dir) = state("giveup", Some("s3cret"));
+        let waited = state
+            .wait_for_cert("hy.example.com", Duration::from_millis(20))
+            .await;
+        assert!(matches!(waited, Waited::TimedOut));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

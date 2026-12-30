@@ -19,9 +19,10 @@ use std::time::Duration;
 /// The port the certificate Service's API is on (docs/certs.md).
 const CERTS_API_PORT: u16 = 80;
 
-/// How long one look at the certificate Service may take. It answers from memory
-/// or starts an issuance for later, so it is never slow.
-const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long one look at the certificate Service may take. It holds a request for a
+/// host it has none for yet while it issues (up to 30 seconds), so this is longer
+/// than that.
+const FETCH_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How long until every automatic certificate is looked at again when all is
 /// well. A renewal is due weeks before it is needed, and a certificate that has
