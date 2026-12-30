@@ -693,21 +693,14 @@ fn build_api_client(
     Ok(client)
 }
 
-/// The Access key for a command that was not given one: a key file named by
-/// `RODDARE_ACCESS_KEY_FILE`, or, when the Coordinator is on this Machine, the
-/// key the Coordinator created and saved on disk (ADR 0008).
+/// The Access key for a command that was not given one: when the Coordinator is
+/// on this Machine, the key it created and saved in the standard local key file
+/// (ADR 0008).
 fn local_access_key(coordinator: &str) -> Option<String> {
-    if let Some(path) = std::env::var_os("RODDARE_ACCESS_KEY_FILE").filter(|p| !p.is_empty())
-        && let Some(key) = infra::access_key_file::read(Path::new(&path))
-    {
-        return Some(key);
-    }
     if !is_local_coordinator(coordinator) {
         return None;
     }
-    infra::access_key_file::local_paths()
-        .into_iter()
-        .find_map(|path| infra::access_key_file::read(&path))
+    infra::access_key_file::read()
 }
 
 /// Whether the Coordinator address points at this Machine itself.

@@ -50,7 +50,7 @@ pub async fn start(cfg: Config) -> Result<LocalAccess> {
         let key = random_token()?;
         desired.create_access_key("default".to_string(), &key)?;
         state_file::save(&state_path, &desired).await?;
-        access_key_file::save_initial(&state_path, &key)?;
+        access_key_file::save(&key)?;
         println!("Access key 'default': {key}");
     }
 
