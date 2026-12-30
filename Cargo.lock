@@ -1836,6 +1836,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "roddare-certs"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "clap",
+ "hickory-resolver",
+ "instant-acme",
+ "reqwest 0.13.5",
+ "roddare-sdk",
+ "rustls-pki-types",
+ "sanitise-file-name",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sha2",
+ "tokio",
+ "x509-parser",
+]
+
+[[package]]
 name = "roddare-gateway"
 version = "0.1.0"
 dependencies = [

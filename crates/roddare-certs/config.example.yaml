@@ -1,0 +1,50 @@
+# Example roddare-certs configuration.
+# Deliver this file as a Declared File, e.g.
+#   roddare service run certs \
+#     --image ghcr.io/longfangsong/roddare-certs:latest \
+#     --port 80 \
+#     --volume certs:/var/lib/roddare-certs \
+#     --file /etc/roddare-certs/config.yaml=./certs.config.yaml \
+#     --env-secret CERTS_TOKEN=certs-token
+# Or mount a Volume at /etc/roddare-certs and put this file there as
+# config.yaml. Paths below are relative to this file's directory when not
+# absolute.
+
+acme:
+  # Contact address of the ACME account; the CA writes to it about expiring
+  # certificates.
+  email: ops@example.com
+  # auto: DNS-01 when a dns_provider is configured, otherwise HTTP-01.
+  # http-01 and dns-01 force one.
+  challenge: auto
+  # The Volume: ACME account, certificates, and the record of the Secrets this
+  # Service created.
+  storage_dir: /var/lib/roddare-certs
+  # directory_url: https://acme-staging-v02.api.letsencrypt.org/directory
+
+  # Built-in Dynu provider: manages _acme-challenge TXT records for DNS-01.
+  dns_provider:
+    type: dynu
+    api_key_env: DYNU_API_KEY
+    # api_key_file: /etc/roddare-certs/dynu.key
+
+  # Generic exec hook provider: use any DNS service without recompiling.
+  # dns_provider:
+  #   type: exec
+  #   present: ["/etc/roddare-certs/dns-present.sh"]
+  #   cleanup: ["/etc/roddare-certs/dns-cleanup.sh"]
+  #
+  # Environment variables passed to exec commands:
+  #   present/cleanup: RODDARE_DNS_DOMAIN, RODDARE_DNS_RECORD_NAME,
+  #                    RODDARE_DNS_RECORD_VALUE
+
+# The API other programs fetch certificates from (GET /certs/<host>). It hands
+# out private keys, so it needs a token; without this section it is off.
+api:
+  token_env: CERTS_TOKEN
+
+# Certificates written into Secrets: the chain followed by the private key, in
+# one PEM. A Service mounts it as a file (see docs/certs.md).
+certificates:
+  - host: hy.example.com
+    secret: hy-cert

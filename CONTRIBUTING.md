@@ -40,6 +40,7 @@ The Coordinator and the Keeper are two programs that happen to share a binary. `
 | `roddare-sdk` | The public API: its types and an async client | no other crate here |
 | `roddare` | The cluster: both roles and the command line | `roddare-sdk` |
 | `roddare-gateway` | The ingress gateway, an ordinary Service | `roddare-sdk` |
+| `roddare-certs` | The certificate Service: ACME issuance, renewal, and handing certificates out | `roddare-sdk` |
 
 - A type an operator or a tool sees belongs in `roddare-sdk`.
 - Make a new crate for a separate program or a public contract. To group code, a module is enough.
