@@ -1,0 +1,13 @@
+kind: service
+name: wall
+image: longfangsong/roddare-wall:v0.0.20
+on: intel-mac
+devices: [/dev/dri/card0, /dev/dri/renderD128, /dev/tty0, /dev/tty1]
+ports: [{port: 8090, protocol: tcp, bind: any}]
+shm_size: 1g
+env:
+  WALL_URL: "http://10.1.0.2:3430/"
+  MAGPIE_WEB_KEY: {secret: magpie-web-key}
+  WALL_LOCALE: zh
+  WALL_COMPOSITOR: sway
+  WALL_CONTROL_PORT: "8090"
